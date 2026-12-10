@@ -8,10 +8,10 @@ one-off commands to durable missions running across your machines.
 **Capture → compile → operate.**
 
 [Official website](https://conch-site-gamma.vercel.app/) ·
-[Current release: v1.0.6][release] ·
+[Current release: v1.0.7][release] ·
 [Changelog](CHANGELOG.md) · [MIT License](LICENSE)
 
-[release]: https://github.com/detournement/conch/releases/tag/v1.0.6
+[release]: https://github.com/detournement/conch/releases/tag/v1.0.7
 
 ```bash
 curl -fsSL https://conch-site-gamma.vercel.app/install | sh
@@ -800,9 +800,9 @@ For a read-only launcher inventory, run the installer with `--check`.
 Existing shells retain aliases and command hashes: use the printed absolute
 launcher immediately, then open a new terminal for the repaired startup files.
 
-`conch-shell` is not published on PyPI at v1.0.6. GitHub releases include a
+`conch-shell` is not published on PyPI at v1.0.7. GitHub releases include a
 source distribution, wheel, and SHA-256 sidecars; the website installer follows
-`edge` by default. Set `CONCH_INSTALL_REF=v1.0.6` to install the release sdist.
+`edge` by default. Set `CONCH_INSTALL_REF=v1.0.7` to install the release sdist.
 
 ### Updating
 
@@ -1182,6 +1182,9 @@ a `before` snapshot right before its first change, and an `after` snapshot at th
 turn when the worktree changed. Neither alters your branch, real index,
 stash, or history.
 
+Checkpoints are best-effort: Git or temporary-index failures, including a full
+disk, skip the snapshot rather than end the chat.
+
 ```text
 /checkpoint list
 /checkpoint diff <number>
@@ -1531,6 +1534,12 @@ Only native tool calls are executable; repeated identical call batches stop.
   model and tool output are replaced with `[credential redacted]` before
   a transcript is written or indexed — the running session keeps the
   original; what the user typed is stored as typed.
+- During a running chat, autosave errors (such as a full disk) warn instead of
+  exiting. Unsaved messages stay in memory, and Conch tries saving again after
+  the next turn. Keep the session open, fix the storage error, then send another
+  message before quitting. `/new`, `/fork`, switching conversations, and
+  installing an update require the current conversation to save successfully.
+  Exiting with unsaved changes warns explicitly; those messages may be lost.
 - Foreground chat and `conch "..."` tool turns have no default round limit.
   Conch automatically summarizes history from before your current request as
   it reaches roughly 70% of the context budget; the request and its tool

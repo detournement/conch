@@ -7,6 +7,20 @@ and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Releases before 0.6.0 predate this changelog.
 
+## [1.0.7] - 2026-12-10
+
+### Fixed
+
+- A full disk or another temporary-index filesystem error skips the automatic
+  Git checkpoint instead of terminating the chat.
+- Conversation autosave failures warn and retain the running history in memory,
+  with another save attempted after the next turn. New conversations, forks,
+  switches, and updates cannot discard a conversation that failed to save.
+  Shutdown still releases session resources and does not replace an original
+  turn error with a second save error.
+- Switching to the current conversation after storage recovers preserves the
+  live history instead of reloading a stale saved transcript.
+
 ## [1.0.6] - 2026-11-26
 
 ### Fixed
@@ -890,6 +904,7 @@ Releases before 0.6.0 predate this changelog.
   values in place of private deployment identifiers, and the live-test org
   id is now supplied by the environment rather than a hardcoded default.
 
+[1.0.7]: https://github.com/detournement/conch/releases/tag/v1.0.7
 [1.0.6]: https://github.com/detournement/conch/releases/tag/v1.0.6
 [1.0.5]: https://github.com/detournement/conch/releases/tag/v1.0.5
 [1.0.4]: https://github.com/detournement/conch/releases/tag/v1.0.4

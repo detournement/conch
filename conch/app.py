@@ -708,12 +708,23 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
     _paste_coalesce = get_bool(config, "multiline_paste", True)
     _drain_fn = multiline.drain_pending_input if _paste_coalesce else (lambda: "")
 
-    def _save_current():
+    def _save_current() -> bool:
         current_conv.messages = messages
         current_conv.provider = provider
         current_conv.model = model_name
         current_conv.title = _conversation_title(current_conv, messages)
-        conv_mgr.save(current_conv)
+        try:
+            conv_mgr.save(current_conv)
+        except OSError as exc:
+            print(
+                f"  \033[33m⚠ Conversation {current_conv.id} not saved: {exc}. "
+                "Recent messages remain in memory only; fix the storage error "
+                "before exiting. Saving will be attempted after the next turn."
+                "\033[0m",
+                file=sys.stderr,
+            )
+            return False
+        return True
 
     def _refresh_model(*, normalize_history):
         """Refresh consumers of the route that AgentSession will actually use."""
@@ -730,15 +741,20 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
         builtin_clients["conch_config"].update(provider, model_name)
         builtin_clients["conch_introspect"].update(provider, model_name)
 
-    def _switch_to(conv: Conversation):
+    def _switch_to(conv: Conversation) -> bool:
         nonlocal current_conv, messages
-        _save_current()
+        if not _save_current():
+            return False
+        # The caller may have loaded a stale copy before the save.
+        if conv.id == current_conv.id:
+            return True
         current_conv = conv
         messages = conv.messages
         if messages and messages[0].get("role") == "system":
             messages[0]["content"] = system_prompt
         if provider == "anthropic":
             sanitize_anthropic_messages(messages)
+        return True
 
     # Session-only profile selection (plan 1.6): a `tool_profile` config key
     # wins; otherwise local models default to the minimal profile unless the
@@ -1438,6 +1454,10 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
                     _ui.cancel_update_request(
                         "Send attached images or /image clear before updating")
                     continue
+                if not _save_current():
+                    _ui.cancel_update_request(
+                        "Conversation not saved; fix the storage error before updating")
+                    continue
                 _pending_update = []
                 _restart_update = True
                 break
@@ -1544,6 +1564,8 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
                         server_status=lambda: _tool_loader.statuses(),
                     )
                 if isinstance(result, tuple) and result[0] == "update":
+                    if not _save_current():
+                        continue
                     _pending_update = result[1]
                     break
                 if isinstance(result, tuple) and result[0] == "eval":
@@ -1621,9 +1643,15 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
                     print(f"  \033[2m↻ Retrying: "
                           f"{_custom_prompt.splitlines()[0][:70]}\033[0m")
                 if result == "fork_conversation":
-                    _save_current()
+                    if not _save_current():
+                        continue
                     _parent_id = current_conv.id
-                    current_conv = conv_mgr.fork(current_conv)
+                    try:
+                        current_conv = conv_mgr.fork(current_conv)
+                    except OSError as exc:
+                        print(f"  \033[33m⚠ Could not fork conversation: {exc}\033[0m",
+                              file=sys.stderr)
+                        continue
                     messages = current_conv.messages
                     builtin_clients["todo_list"].clear()
                     print(f"\n  \033[1;32m⑂ Forked into {current_conv.id}; "
@@ -1665,13 +1693,20 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
                           f"\033[2m(~{_before:,} → ~{_after:,} tokens)\033[0m\n")
                     continue
                 if result == "new_conversation":
-                    _save_current()
+                    if not _save_current():
+                        continue
+                    try:
+                        _new_conv = conv_mgr.create(
+                            model=model_name, provider=provider, previous=current_conv)
+                    except OSError as exc:
+                        print(f"  \033[33m⚠ Could not start conversation: {exc}\033[0m",
+                              file=sys.stderr)
+                        continue
                     # Summarize in the background: the LLM call would
                     # otherwise block /new for the full generation time.
                     _summarize_and_save_async(
                         messages, config, raw_fn, memory, session=session)
-                    current_conv = conv_mgr.create(
-                        model=model_name, provider=provider, previous=current_conv)
+                    current_conv = _new_conv
                     messages = [{"role": "system", "content": system_prompt}]
                     current_conv.messages = messages
                     builtin_clients["todo_list"].clear()
@@ -1704,7 +1739,8 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
                 if isinstance(result, tuple) and result[0] == "switch_conversation":
                     conv = conv_mgr.load(result[1])
                     if conv:
-                        _switch_to(conv)
+                        if not _switch_to(conv):
+                            continue
                         from .conversations import is_user_prompt
 
                         _prompts = sum(1 for m in messages if is_user_prompt(m))
@@ -2083,12 +2119,18 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
                     current_conv.previous_context = ""
                     print(f"  \033[1;32m\u2713 Cleared {old_count} messages\033[0m")
                 elif _action[0] == "new_conversation":
-                    _save_current()
-                    current_conv = conv_mgr.create(
-                        model=model_name, provider=provider, previous=current_conv)
-                    messages = [{"role": "system", "content": system_prompt}]
-                    current_conv.messages = messages
-                    print("  \033[1;32m\u2713 New conversation started\033[0m")
+                    if _save_current():
+                        try:
+                            _new_conv = conv_mgr.create(
+                                model=model_name, provider=provider, previous=current_conv)
+                        except OSError as exc:
+                            print(f"  \033[33m⚠ Could not start conversation: {exc}\033[0m",
+                                  file=sys.stderr)
+                        else:
+                            current_conv = _new_conv
+                            messages = [{"role": "system", "content": system_prompt}]
+                            current_conv.messages = messages
+                            print("  \033[1;32m\u2713 New conversation started\033[0m")
             _cfg_client.pending_actions.clear()
 
             _save_current()
@@ -2106,7 +2148,10 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
             if _bg_stopped:
                 print(f"\033[2mStopped {len(_bg_stopped)} background "
                       "process(es).\033[0m")
-        _save_current()
+        _saved_on_exit = _save_current()
+        if not _saved_on_exit:
+            print("  \033[33m⚠ Exiting with unsaved conversation changes.\033[0m",
+                  file=sys.stderr)
         if session_usage["turns"] > 0:
             total_in = session_usage["input_tokens"]
             total_out = session_usage["output_tokens"]
@@ -2132,6 +2177,9 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
         conv_mgr.close()
 
     if _pending_update is not None:
+        if not _saved_on_exit:
+            print("Update cancelled: conversation could not be saved.", file=sys.stderr)
+            return
         if _restart_update:
             raise SystemExit(_restart_after_update(current_conv.id))
         from .update import main as update_main

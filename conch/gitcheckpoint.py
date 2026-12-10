@@ -21,8 +21,8 @@ Mechanism (plumbing only, chosen for non-invasiveness):
   (files created after the snapshot are left alone).
 
 The refs namespace is pruned to ``git_checkpoint_limit`` (default 20).
-Everything here is best-effort: any git failure degrades to "no
-checkpoint this turn", never a broken turn.
+Everything here is best-effort: any git or temporary-file failure degrades
+to "no checkpoint this turn", never a broken turn.
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ from __future__ import annotations
 import hashlib
 import os
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Dict, List, Optional, Tuple
@@ -150,7 +151,7 @@ class GitCheckpoints:
 
     def snapshot(self, label: str, kind: str = "after") -> Optional[Dict[str, str]]:
         """Record one checkpoint; returns ``{sha, ref, stat}`` or None
-        (disabled, nothing new, or any git failure).
+        (disabled, nothing new, or any git or temporary-file failure).
 
         ``kind="after"`` (the post-turn snapshot) is skipped when the tree
         equals the previous checkpoint. ``kind="before"`` is the pre-turn
@@ -164,22 +165,27 @@ class GitCheckpoints:
         if not root or not self.enabled():
             return None
         head = self._head()
-        with tempfile.TemporaryDirectory(prefix="conch-ckpt-") as tmp:
-            index = os.path.join(tmp, "index")
-            env = {"GIT_INDEX_FILE": index}
-            if head:
-                if self._git("read-tree", "HEAD", env=env) is None:
+        try:
+            with tempfile.TemporaryDirectory(prefix="conch-ckpt-") as tmp:
+                index = os.path.join(tmp, "index")
+                env = {"GIT_INDEX_FILE": index}
+                if head:
+                    if self._git("read-tree", "HEAD", env=env) is None:
+                        return None
+                else:
+                    if self._git("read-tree", "--empty", env=env) is None:
+                        return None
+                add_args = ["add", "-A", "--", "."]
+                add_args += [
+                    f":(exclude,glob,icase){spec}" for spec in SECRET_PATHSPECS
+                ]
+                if self._git(*add_args, env=env) is None:
                     return None
-            else:
-                if self._git("read-tree", "--empty", env=env) is None:
-                    return None
-            add_args = ["add", "-A", "--", "."]
-            add_args += [
-                f":(exclude,glob,icase){spec}" for spec in SECRET_PATHSPECS
-            ]
-            if self._git(*add_args, env=env) is None:
-                return None
-            tree = (self._git("write-tree", env=env) or "").strip()
+                tree = (self._git("write-tree", env=env) or "").strip()
+        except OSError as exc:
+            print(f"  \033[33m⚠ Git checkpoint skipped: {exc}\033[0m",
+                  file=sys.stderr)
+            return None
         if not tree:
             return None
         if kind == "after":

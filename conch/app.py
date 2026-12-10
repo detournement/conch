@@ -745,6 +745,9 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
         nonlocal current_conv, messages
         if not _save_current():
             return False
+        # The caller may have loaded a stale copy before the save.
+        if conv.id == current_conv.id:
+            return True
         current_conv = conv
         messages = conv.messages
         if messages and messages[0].get("role") == "system":

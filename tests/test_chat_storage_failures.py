@@ -118,6 +118,7 @@ class ChatStorageFailureTests(unittest.TestCase):
                 self.assertEqual(self.conv.path.read_bytes(), self.saved_bytes)
                 self.assertEqual(self.other.path.read_bytes(), self.other_bytes)
             self.full = False
+            yield f"/switch {self.conv.id}"
             yield "second edit"
             yield "/q"
 

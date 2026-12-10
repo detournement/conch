@@ -18,6 +18,8 @@ Releases before 0.6.0 predate this changelog.
   switches, and updates cannot discard a conversation that failed to save.
   Shutdown still releases session resources and does not replace an original
   turn error with a second save error.
+- Switching to the current conversation after storage recovers preserves the
+  live history instead of reloading a stale saved transcript.
 
 ## [1.0.6] - 2026-11-26
 

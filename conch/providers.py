@@ -16,7 +16,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional
 
-from . import http_transport
+from . import gateway_models, http_transport
 from .render import emit_generation_detail
 from .images import IMAGE_TOKENS, to_provider as _wire_images, without_payloads
 from .seats import PROVIDERS as SEAT_PROVIDERS, complete as seat_complete
@@ -42,53 +42,11 @@ KNOWN_MODELS = {
     # Native CLI aliases, not API model IDs; entitlement is checked on use.
     "claude-code": ["sonnet", "opus", "haiku"],
     "codex": ["default"],
-    # UNVERIFIED as of the 2026-09-14 audit: no CEREBRAS_API_KEY was
-    # available on the audit machine, so this catalog is carried forward
-    # from earlier live checks rather than re-blessed. Re-audit with a key
-    # before relying on it.
-    "cerebras": [
-        "gpt-oss-120b",
-        "gemma-4-31b",
-        "zai-glm-4.7",
-    ],
-    # AWS Bedrock via its OpenAI-compatible endpoint (us-east-2), all
-    # re-verified with forced tool-call probes 2026-11-25. The runtime
-    # endpoint has no /models route; existence was cross-checked against
-    # bedrock-mantle's /v1/models list and the probe is authoritative.
-    # Kimi K3 is on-demand only via the US cross-region inference profile
-    # (bare moonshotai.kimi-k3 returns 400 "on-demand throughput isn't
-    # supported").
-    "bedrock": [
-        "us.moonshotai.kimi-k3",
-        "moonshotai.kimi-k2.5",
-        "moonshot.kimi-k2-thinking",
-        # Z.AI GLM-5 (744B MoE, ~44B active) — biggest GLM on Bedrock,
-        # verified live in us-east-2 (also us-east-1/us-west-2).
-        "zai.glm-5",
-        "minimax.minimax-m2.5",
-        "deepseek.v3.2",
-        "mistral.mistral-large-3-675b-instruct",
-    ],
-    # OpenRouter (openrouter.ai) — OpenAI-compatible gateway to frontier
-    # models not available on other providers here. All listed models
-    # re-verified for native tool calling 2026-11-25. Not listed because
-    # this account's OpenRouter data policy leaves no endpoint (HTTP 404):
-    # z-ai/glm-5.3-prime, qwen/qwen4-max, qwen/qwen3.8-max-*, qwen3.7-max.
-    "openrouter": [
-        "moonshotai/kimi-k3.1-pro",
-        "moonshotai/kimi-k3",
-        "z-ai/glm-5.3",
-        "z-ai/glm-5.2",
-        "deepseek/deepseek-v4-pro",
-        "deepseek/deepseek-v4-flash",
-        "google/gemini-4-neon",
-        "google/gemini-3.8-flash",
-        "qwen/qwen3.8-2.4t-a95b",
-        "x-ai/grok-4.7",
-        "minimax/minimax-m3",
-        "meta/muse-wonder",
-        "mistralai/mistral-large-4-0",
-    ],
+    # Shared Inference: Gemma moved to dedicated endpoints, GLM was
+    # deprecated. Keep their metadata for dedicated users via extra_models.
+    "cerebras": ["gpt-oss-120b"],
+    "bedrock": list(gateway_models.BEDROCK),
+    "openrouter": list(gateway_models.OPENROUTER),
     # Conch requires native tool calling over /v1/chat/completions, so only
     # models that pass the forced-tool probe there are listed (e.g. o1-mini
     # is excluded: it supports neither tools nor system messages).
@@ -125,13 +83,10 @@ KNOWN_MODELS = {
         "gpt-5.4",
         "gpt-5.4-mini",
         "gpt-5.4-nano",
-        "gpt-5-mini",
-        "gpt-5-nano",
         "gpt-4.1",
         "gpt-4.1-mini",
         "gpt-4o",
         "gpt-4o-mini",
-        "o3",
     ],
     # Pruned 2026-09-14 (absent from /v1/models AND 404 on a direct probe):
     #   claude-fable-5, claude-sonnet-4-7
@@ -163,7 +118,6 @@ KNOWN_MODELS = {
         "claude-sonnet-4-6",
         "claude-opus-4-6",
         "claude-haiku-4-5",
-        "claude-sonnet-4-5-20250929",
     ],
     # Ollama models are discovered live from the server's /api/tags
     # (see list_ollama_models); no hardcoded list.
@@ -177,33 +131,10 @@ KNOWN_MODELS = {
 # the live existence + forced-tool-call audit (tools/audit_models.py), or
 # "unverified YYYY-MM-DD (<reason>)" when the audit could not run. A catalog
 # entry without an annotation here fails the test suite.
-_CEREBRAS_UNVERIFIED = "unverified 2026-09-23 (no CEREBRAS_API_KEY on audit machine)"
 MODEL_VERIFIED = {
-    "gpt-oss-120b": _CEREBRAS_UNVERIFIED,
-    "gemma-4-31b": _CEREBRAS_UNVERIFIED,
-    "zai-glm-4.7": _CEREBRAS_UNVERIFIED,
-    # Bedrock, OpenRouter, and OpenAI catalogs re-audited live 2026-11-25
-    # (tools/audit_models.py: existence + forced native tool-call probe).
-    "us.moonshotai.kimi-k3": "2026-11-25 (tools)",
-    "moonshotai.kimi-k2.5": "2026-11-25 (tools)",
-    "moonshot.kimi-k2-thinking": "2026-11-25 (tools)",
-    "zai.glm-5": "2026-11-25 (tools)",
-    "minimax.minimax-m2.5": "2026-11-25 (tools)",
-    "deepseek.v3.2": "2026-11-25 (tools)",
-    "mistral.mistral-large-3-675b-instruct": "2026-11-25 (tools)",
-    "moonshotai/kimi-k3.1-pro": "2026-11-25 (tools)",
-    "moonshotai/kimi-k3": "2026-11-25 (tools)",
-    "z-ai/glm-5.3": "2026-11-25 (tools)",
-    "z-ai/glm-5.2": "2026-11-25 (tools)",
-    "deepseek/deepseek-v4-pro": "2026-11-25 (tools)",
-    "deepseek/deepseek-v4-flash": "2026-11-25 (tools)",
-    "google/gemini-4-neon": "2026-11-25 (tools)",
-    "google/gemini-3.8-flash": "2026-11-25 (tools)",
-    "qwen/qwen3.8-2.4t-a95b": "2026-11-25 (tools)",
-    "x-ai/grok-4.7": "2026-11-25 (tools)",
-    "minimax/minimax-m3": "2026-11-25 (tools)",
-    "meta/muse-wonder": "2026-11-25 (tools)",
-    "mistralai/mistral-large-4-0": "2026-11-25 (tools)",
+    "gpt-oss-120b": "unverified 2026-12-24 (listed, no CEREBRAS_API_KEY)",
+    **{name: spec.verified for name, spec in gateway_models.BEDROCK.items()},
+    **{name: spec.verified for name, spec in gateway_models.OPENROUTER.items()},
     "gpt-6.1-terra": "2026-11-25 (tools)",
     "gpt-6-sol": "2026-11-25 (tools)",
     "gpt-6-luna": "2026-11-25 (tools)",
@@ -214,13 +145,10 @@ MODEL_VERIFIED = {
     "gpt-5.4": "2026-11-25 (tools)",
     "gpt-5.4-mini": "2026-11-25 (tools)",
     "gpt-5.4-nano": "2026-11-25 (tools)",
-    "gpt-5-mini": "2026-11-25 (tools)",
-    "gpt-5-nano": "2026-11-25 (tools)",
     "gpt-4.1": "2026-11-25 (tools)",
     "gpt-4.1-mini": "2026-11-25 (tools)",
     "gpt-4o": "2026-11-25 (tools)",
     "gpt-4o-mini": "2026-11-25 (tools)",
-    "o3": "2026-11-25 (tools)",
     # Anthropic catalog re-audited live 2026-10-09 (existence + native
     # tool-call probe via tools/audit_models.py): all pass. The "(tools…)"
     # suffix records the tool_choice mode the probe used — claude-opus-5-5
@@ -234,7 +162,6 @@ MODEL_VERIFIED = {
     "claude-sonnet-4-6": "2026-10-09 (tools)",
     "claude-opus-4-6": "2026-10-09 (tools)",
     "claude-haiku-4-5": "2026-10-09 (tools)",
-    "claude-sonnet-4-5-20250929": "2026-10-09 (tools)",
 }
 
 DEFAULT_API_KEY_ENVS = {
@@ -288,29 +215,11 @@ MODEL_CONTEXT_WINDOWS = {
     "gpt-oss-120b": 131072,
     "gemma-4-31b": 131072,
     "zai-glm-4.7": 131072,
-    # bedrock (no window in Bedrock's list; per OpenRouter's listing of the
-    # same model, 2026-11-25)
-    "us.moonshotai.kimi-k3": 1048576,
-    "moonshotai.kimi-k2.5": 262144,
-    "moonshot.kimi-k2-thinking": 262144,
-    "zai.glm-5": 202752,  # Bedrock's listed window (model card says 200K-class)
-    "minimax.minimax-m2.5": 65536,  # conservative: OpenRouter's listed window
-    "deepseek.v3.2": 163840,
-    "mistral.mistral-large-3-675b-instruct": 262144,
-    # openrouter (windows per openrouter.ai/api/v1/models, verified 2026-11-25)
-    "moonshotai/kimi-k3.1-pro": 1048576,
-    "moonshotai/kimi-k3": 1048576,
-    "z-ai/glm-5.3": 1048576,
-    "z-ai/glm-5.2": 1048576,
-    "deepseek/deepseek-v4-pro": 1048576,
-    "deepseek/deepseek-v4-flash": 1048576,
-    "google/gemini-4-neon": 1048576,
-    "google/gemini-3.8-flash": 1048576,
-    "qwen/qwen3.8-2.4t-a95b": 1048576,
-    "x-ai/grok-4.7": 500000,
-    "minimax/minimax-m3": 1048576,
-    "meta/muse-wonder": 1048576,
-    "mistralai/mistral-large-4-0": 1048576,
+    # Metadata for extra_models does not admit a model to the tool catalog.
+    "inkling-2-small": 262144,
+    "qwen-3.8-27b": 65536,
+    **{name: spec.context for name, spec in gateway_models.BEDROCK.items()},
+    **{name: spec.context for name, spec in gateway_models.OPENROUTER.items()},
     # openai
     "gpt-6.1-terra": 1050000,
     "gpt-6-sol": 1050000,
@@ -319,17 +228,20 @@ MODEL_CONTEXT_WINDOWS = {
     "gpt-5.6-terra": 1050000,
     "gpt-5.6-luna": 1050000,
     "gpt-5.5": 1050000,
-    "gpt-5.4": 400000,
+    "gpt-5.4": 1050000,
     "gpt-5.4-mini": 400000,
     "gpt-5.4-nano": 400000,
-    "gpt-5-mini": 400000,
-    "gpt-5-nano": 400000,
     "gpt-4.1": 1047576,
     "gpt-4.1-mini": 1047576,
     "gpt-4o": 128000,
     "gpt-4o-mini": 128000,
-    "o3": 200000,
     # anthropic (1M is the default window from Sonnet 4.6 / Opus 4.6 onward)
+    "claude-fable-5-2": 1000000,
+    "claude-fable-5-1": 1000000,
+    "claude-opus-5-6": 1000000,
+    "claude-sonnet-5-6": 1000000,
+    "claude-sonnet-5-5": 1000000,
+    "claude-haiku-5-5": 1000000,
     "claude-opus-5-5": 1000000,
     "claude-opus-5": 1000000,
     "claude-sonnet-5": 1000000,
@@ -338,7 +250,6 @@ MODEL_CONTEXT_WINDOWS = {
     "claude-sonnet-4-6": 1000000,
     "claude-opus-4-6": 1000000,
     "claude-haiku-4-5": 200000,
-    "claude-sonnet-4-5-20250929": 200000,
 }
 
 # Conservative fallbacks when a model isn't in the table. (Ollama windows
@@ -1111,31 +1022,11 @@ MODEL_PRICING = {
     "gpt-oss-120b":                (0.35, 0.75),
     "gemma-4-31b":                 (2.15, 2.70),
     "zai-glm-4.7":                 (0.00, 0.00),
-    "moonshotai.kimi-k2.5":        (0.60, 3.00),
-    "moonshot.kimi-k2-thinking":   (0.60, 2.50),
-    # Bedrock on-demand standard US-region rates (AWS price list API,
-    # AmazonBedrock us-east-2, 2026-11-25).
-    "zai.glm-5":                   (1.00, 3.20),
-    "us.moonshotai.kimi-k3":       (3.30, 16.50),
-    "minimax.minimax-m2.5":        (0.30, 1.20),
-    "deepseek.v3.2":               (0.62, 1.85),
-    "mistral.mistral-large-3-675b-instruct": (0.50, 1.50),
-    # OpenRouter rates (openrouter.ai/api/v1/models, verified 2026-11-25).
-    "moonshotai/kimi-k3.1-pro":    (0.2403, 8.4023),
-    "moonshotai/kimi-k3":          (0.192, 16.00),
-    "z-ai/glm-5.3":                (0.0699, 1.40),
-    "z-ai/glm-5.2":                (0.62, 2.42),
-    "deepseek/deepseek-v4-pro":    (0.72341, 1.5228),
-    "deepseek/deepseek-v4-flash":  (0.09, 0.18),
-    "google/gemini-4-neon":        (3.00, 15.00),
-    "google/gemini-3.8-flash":     (0.825, 4.125),
-    "qwen/qwen3.8-2.4t-a95b":      (2.00, 6.00),
-    "x-ai/grok-4.7":               (2.00, 6.00),
-    "minimax/minimax-m3":          (0.30, 1.20),
-    "meta/muse-wonder":            (4.00, 20.00),
-    "mistralai/mistral-large-4-0": (0.70, 2.10),
-    # GPT-6 rates per developers.openai.com/api/docs/pricing (2026-09-23);
-    # gpt-6.1-terra per OpenRouter's openai/gpt-6.1-terra (2026-11-25).
+    "inkling-2-small":             (0.19, 1.50),
+    "qwen-3.8-27b":                (0.99, 1.49),
+    **{name: spec.price for name, spec in gateway_models.BEDROCK.items()},
+    **{name: spec.price for name, spec in gateway_models.OPENROUTER.items()},
+    # Standard base rates, developers.openai.com/api/docs/pricing (2026-12-24).
     "gpt-6.1-terra":               (1.00, 5.00),
     "gpt-6-sol":                   (2.00, 10.00),
     "gpt-6-luna":                  (0.10, 0.50),
@@ -1146,21 +1037,23 @@ MODEL_PRICING = {
     "gpt-5.4":                     (2.50, 15.00),
     "gpt-5.4-mini":                (0.75, 4.50),
     "gpt-5.4-nano":                (0.20, 1.25),
-    "gpt-5-mini":                  (0.75, 4.50),
-    "gpt-5-nano":                  (0.20, 1.25),
     "gpt-4.1":                     (2.00, 8.00),
     "gpt-4.1-mini":                (0.40, 1.60),
     "gpt-4o":                      (2.50, 10.00),
     "gpt-4o-mini":                 (0.15, 0.60),
-    "o3":                          (2.00, 8.00),
-    # Opus 5.5 per platform.claude.com pricing (2026-09-23).
+    # Base rates from platform.claude.com/docs/en/models/overview (2026-12-24).
+    "claude-fable-5-2":            (8.00, 40.00),
+    "claude-fable-5-1":            (10.00, 50.00),
+    "claude-opus-5-6":             (4.00, 20.00),
+    "claude-sonnet-5-6":           (2.00, 10.00),
+    "claude-sonnet-5-5":           (2.00, 10.00),
+    "claude-haiku-5-5":            (0.10, 0.50),
     "claude-opus-5-5":             (4.00, 20.00),
     "claude-opus-5":               (5.00, 25.00),
     "claude-sonnet-5":             (2.00, 10.00),
     "claude-sonnet-4-6":           (3.00, 15.00),
     "claude-opus-4-6":             (5.00, 25.00),
     "claude-haiku-4-5":            (1.00, 5.00),
-    "claude-sonnet-4-5-20250929":  (3.00, 15.00),
     "claude-opus-4-8":             (5.00, 25.00),
     "claude-opus-4-7":             (5.00, 25.00),
 }
@@ -1184,7 +1077,7 @@ def _openai_is_strict_reasoning_model(model: str) -> bool:
 def _anthropic_max_tokens(model: str) -> int:
     """Gen-5 Claude models think by default; leave room for thinking + reply."""
     name = (model or "").lower()
-    if any(tag in name for tag in ("-opus-5", "-sonnet-5", "-fable-5", "-mythos-5")):
+    if any(tag in name for tag in ("-opus-5", "-sonnet-5", "-haiku-5", "-fable-5", "-mythos-5")):
         return 32768
     return 16384
 
@@ -1300,7 +1193,11 @@ def anthropic_forced_tool_choice_supported(model: str) -> bool:
     both do).
     """
     name = model.lower().strip()
-    return not name.startswith(("claude-opus-5-5", "claude-fable-5-1"))
+    if name.startswith("anthropic/"):  # OpenRouter uses dotted versions
+        name = name.removeprefix("anthropic/").replace(".", "-")
+    return not name.startswith(("claude-opus-5-5", "claude-opus-5-6",
+                                "claude-sonnet-5-5", "claude-sonnet-5-6",
+                                "claude-fable-5-1", "claude-fable-5-2"))
 
 
 # Prompt-cache pricing relative to the base input rate. Reads are 0.1x on
@@ -2109,18 +2006,18 @@ def _openrouter_body(config: dict, messages: List[dict], tools: Optional[List[di
     from .model_tuning import effort_for
 
     model = config.get("chat_model", config.get("model", "moonshotai/kimi-k3"))
+    spec = gateway_models.OPENROUTER.get(model)
+    budget = config["_evaluation_policy"].output_tokens if config.get("_evaluation_policy") else 16384
     body: Dict[str, Any] = {
         "model": model,
         "messages": _wire_images("openrouter", messages),
-        "max_tokens": config["_evaluation_policy"].output_tokens if config.get("_evaluation_policy") else 16384,
-        # Low reasoning effort and NO temperature: at the default (max)
-        # effort with temperature set, Kimi K3 sometimes answers in prose
-        # instead of emitting tool_calls; with effort=low it tool-calls
-        # reliably. OpenRouter normalizes the value for models with other
-        # effort scales (GLM-5.2 verified live with this exact body). An
-        # effort chosen for the model in the picker replaces it.
-        "reasoning_effort": effort_for(config, "openrouter", model) or "low",
+        "max_tokens": min(budget, spec.output_limit) if spec else budget,
     }
+    # Kimi K3 needs low effort and no temperature for reliable tool calls.
+    # Other routes may reject effort entirely, or only offer higher levels.
+    effort = effort_for(config, "openrouter", model)
+    if effort or spec is None or "low" in spec.efforts:
+        body["reasoning_effort"] = effort or "low"
     if tools:
         body["tools"] = _sanitize_tools_for_openai(tools)
     return body

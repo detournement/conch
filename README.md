@@ -8,10 +8,10 @@ one-off commands to durable missions running across your machines.
 **Capture → compile → operate.**
 
 [Official website](https://conch-site-gamma.vercel.app/) ·
-[Current release: v1.0.8][release] ·
+[Current release: v1.0.9][release] ·
 [Changelog](CHANGELOG.md) · [MIT License](LICENSE)
 
-[release]: https://github.com/detournement/conch/releases/tag/v1.0.8
+[release]: https://github.com/detournement/conch/releases/tag/v1.0.9
 
 ```bash
 curl -fsSL https://conch-site-gamma.vercel.app/install | sh
@@ -919,9 +919,9 @@ For a read-only launcher inventory, run the installer with `--check`.
 Existing shells retain aliases and command hashes: use the printed absolute
 launcher immediately, then open a new terminal for the repaired startup files.
 
-`conch-shell` is not published on PyPI at v1.0.8. GitHub releases include a
+`conch-shell` is not published on PyPI at v1.0.9. GitHub releases include a
 source distribution, wheel, and SHA-256 sidecars; the website installer follows
-`edge` by default. Set `CONCH_INSTALL_REF=v1.0.8` to install the release sdist.
+`edge` by default. Set `CONCH_INSTALL_REF=v1.0.9` to install the release sdist.
 
 ### Updating
 
@@ -1396,25 +1396,29 @@ was displayed on screen.
 Conch requires native structured tool calling. It rejects unsupported models
 instead of attempting to execute JSON or XML written as prose.
 
-The OpenAI, OpenRouter, and Bedrock catalogs were live-audited on 2026-11-25
-(Anthropic on 2026-10-09):
+The 2026-12-24 refresh checked native tool calls on OpenRouter and Bedrock.
+Direct OpenAI and Anthropic entries retain their earlier verification dates.
+Prices are base-rate estimates; the chosen endpoint, region and prompt length
+can change what you pay.
 
 <!-- markdownlint-disable MD013 -->
 
 | Provider | Current catalog notes |
 | --- | --- |
-| Anthropic | Includes `claude-opus-5-5`, Opus 5, Sonnet 5, and verified 4.x models. Opus 5.5 uses automatic tool choice plus strict result verification because it rejects forced tool choice. |
-| OpenAI | Includes verified `gpt-6.1-terra`, `gpt-6-sol`, `gpt-6-luna`, GPT-5.6 Sol/Terra/Luna, GPT-5.5/5.4, GPT-4.1/4o, and `o3`. Conch sends the required `reasoning_effort="none"` for GPT-6.x and GPT-5.6 Chat Completions tool calls. `gpt-6-astra`, `gpt-6.1-sol`, and `gpt-6.2-sol`/`-astra` need v1/responses for tools and are not listed. |
-| Bedrock | `us.moonshotai.kimi-k3` (US inference profile), `moonshotai.kimi-k2.5`, `moonshot.kimi-k2-thinking`, `zai.glm-5`, `minimax.minimax-m2.5`, `deepseek.v3.2`, and `mistral.mistral-large-3-675b-instruct` over Bedrock's OpenAI-compatible endpoint. |
-| OpenRouter | Kimi K3.1 Pro/K3, GLM-5.3/5.2, DeepSeek V4 Pro/Flash, Gemini 4 Neon, Gemini 3.8 Flash, Qwen3.8 2.4T, Grok 4.7, MiniMax M3, Meta Muse Wonder, and Mistral Large 4. |
-| Cerebras | The adapter and catalog are present, but the 2026-09-23 audit had no key; treat the carried-forward entries as unverified until re-audited. |
+| Anthropic | Last probed 2026-10-09. Includes Opus 5.5 and Sonnet 5. [Sonnet 4.5 retired](https://platform.claude.com/docs/en/about-claude/model-deprecations). Newer Claude IDs added manually have pricing and context metadata, not a direct API verification. |
+| OpenAI | Last probed 2026-11-25. GPT-6.1 Terra, GPT-6 Sol/Luna and GPT-5.6 variants use `reasoning_effort="none"` with tools. [GPT-5 mini/nano and o3 shut down](https://developers.openai.com/api/docs/deprecations/); GPT-4o and GPT-4.1 families are scheduled for shutdown on 2027-01-14. |
+| Bedrock | 25 tool-tested routes in `us-east-2`, including Kimi K3, Grok 4.7, Ergo, Devstral, GLM, Gemma and Nemotron. Use the listed `us.` profile where shown. Regional access varies. |
+| OpenRouter | 212 tool-tested routes, including `openai/gpt-6.3-astra`, `anthropic/claude-sonnet-5.6`, `z-ai/glm-5.4`, `minimax/minimax-m4` and `google/gemini-helium`. Effort settings and output caps follow the route. Account policies can restrict availability. |
+| Cerebras | GPT OSS 120B is listed but not tool-verified. [Shared Inference changes](https://inference-docs.cerebras.ai/support/deprecation) removed Gemma 4 31B and deprecated GLM 4.7. Dedicated users can add their endpoint's IDs via `extra_models`. Qwen 3.8 27B and Inkling 2 Small have metadata only. |
 | Ollama | Models are discovered from `/api/tags` and shown only when the server advertises native tool support. |
 | Custom | OpenAI-compatible llama.cpp, vLLM, and LM Studio endpoints are discovered and must pass a native tool-call probe. |
 
 <!-- markdownlint-enable MD013 -->
 
-Responses-only models are not advertised because Conch currently uses Chat
-Completions for OpenAI-compatible tools. In the interactive editor, `/models`
+Direct OpenAI uses Chat Completions, not Responses. To use GPT-6.3 Astra
+via OpenRouter, run `/model openai/gpt-6.3-astra --provider openrouter`.
+This uses your OpenRouter key and billing, not a Codex subscription.
+In the interactive editor, `/models`
 and bare `/model` open the [model picker](#model-picker) across every provider,
 seat, local server, the llama-idx registry, and `extra_models`; `/provider`
 selects another provider. `/model <name> [--provider <name>]` accepts an
@@ -2427,9 +2431,13 @@ Useful focused checks:
 .venv/bin/python -m unittest tests.test_compile_browser tests.test_browser_packaging
 ```
 
-Audit cloud model catalogs before releases:
+Check for upstream IDs before releases. `--discover` only lists candidates;
+it does not verify tools. Other modes send billable tool probes, one per
+model plus a possible retry. Use `--model` to limit the scope.
 
 ```bash
+.venv/bin/python tools/audit_models.py --discover
+.venv/bin/python tools/audit_models.py --provider openrouter --model openai/gpt-6.3-astra
 .venv/bin/python tools/audit_models.py
 .venv/bin/python tools/audit_models.py --provider openai
 .venv/bin/python tools/audit_models.py --prune-suggestions

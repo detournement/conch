@@ -6,7 +6,7 @@ ollama/custom are discovered and probed live at runtime), this script:
 
   1. checks existence against the provider's model-list endpoint
      (OpenAI /v1/models, Anthropic /v1/models, OpenRouter /api/v1/models,
-      Cerebras /v1/models, Bedrock's OpenAI-compatible /openai/v1/models);
+      Cerebras /v1/models, Bedrock Mantle /v1/models);
   2. runs one minimal forced-tool-call probe (the conch_probe pattern:
      tiny request, tool_choice-forced single tool, capped output tokens,
      one retry on transient errors) to prove native tool calling.
@@ -18,6 +18,8 @@ without a key is skipped cleanly and reported as unverifiable.
 Usage:
     python tools/audit_models.py                     # audit everything
     python tools/audit_models.py --provider openai   # one provider
+    python tools/audit_models.py --discover          # list only, no inference
+    python tools/audit_models.py --provider openrouter --model openai/gpt-6.3-astra
     python tools/audit_models.py --prune-suggestions # what to remove
 
 Exit status: 0 when every keyed catalog entry passes, 1 otherwise.
@@ -40,6 +42,8 @@ from conch.providers import (  # noqa: E402
     DEFAULT_API_KEY_ENVS,
     DEFAULT_CHAT_MODEL_BY_PROVIDER,
     KNOWN_MODELS,
+    _bedrock_body,
+    _openrouter_body,
     anthropic_forced_tool_choice_supported,
     build_openai_chat_request_body,
     get_bedrock_base_url,
@@ -101,14 +105,17 @@ def list_models(provider: str) -> "list[str] | None":
         if provider == "openai":
             data = _get_json("https://api.openai.com/v1/models", _bearer(provider))
         elif provider == "cerebras":
-            data = _get_json("https://api.cerebras.ai/v1/models", _bearer(provider))
+            data = (_get_json("https://api.cerebras.ai/v1/models", _bearer(provider))
+                    if _key_for(provider) else _get_json("https://api.cerebras.ai/public/v1/models", {}))
         elif provider == "openrouter":
             data = _get_json(
-                "https://openrouter.ai/api/v1/models", _bearer(provider)
+                "https://openrouter.ai/api/v1/models", _bearer(provider) if _key_for(provider) else {}
             )
         elif provider == "bedrock":
+            # The runtime speaks Chat Completions but has no list route.
+            region = get_bedrock_base_url().split(".")[1]
             data = _get_json(
-                f"{get_bedrock_base_url()}/models", _bearer(provider)
+                f"https://bedrock-mantle.{region}.api.aws/v1/models", _bearer(provider)
             )
         elif provider == "anthropic":
             data = _get_json(
@@ -178,6 +185,10 @@ def _probe_body(provider: str, model: str) -> "tuple[str, dict, dict]":
             model, messages, temperature=0,
             max_completion_tokens=2048, tools=tools,
         )
+    elif provider in ("openrouter", "bedrock"):
+        builder = _openrouter_body if provider == "openrouter" else _bedrock_body
+        body = builder({"chat_model": model}, messages, tools)
+        body["max_tokens"] = min(1024, body["max_tokens"])
     else:
         body = {
             "model": model,
@@ -189,7 +200,8 @@ def _probe_body(provider: str, model: str) -> "tuple[str, dict, dict]":
             "max_tokens": 4096,
         }
     # One tool offered → "required" is forced and broadly compatible.
-    body["tool_choice"] = "required"
+    body["tool_choice"] = ("auto" if provider == "openrouter"
+                           and not anthropic_forced_tool_choice_supported(model) else "required")
     return urls[provider], _bearer(provider), body
 
 
@@ -213,9 +225,9 @@ def _extract_tool_ok(provider: str, payload: dict) -> "tuple[bool, str]":
             return False, f"{tag}: {explanation}" if explanation else tag
         for block in payload.get("content") or []:
             if block.get("type") == "tool_use" and block.get("name") == PROBE_TOOL:
-                if (block.get("input") or {}).get("token") == "conch-ok":
+                if block.get("input") == {"token": "conch-ok"}:
                     return True, ""
-                return True, "tool called (arguments differ)"
+                return False, "tool called (arguments differ)"
         return False, "no native tool_use block returned"
     message = (payload.get("choices") or [{}])[0].get("message", {})
     for call in message.get("tool_calls") or []:
@@ -228,9 +240,9 @@ def _extract_tool_ok(provider: str, payload: dict) -> "tuple[bool, str]":
                 arguments = json.loads(arguments)
             except json.JSONDecodeError:
                 arguments = None
-        if isinstance(arguments, dict) and arguments.get("token") == "conch-ok":
+        if arguments == {"token": "conch-ok"}:
             return True, ""
-        return True, "tool called (arguments differ)"
+        return False, "tool called (arguments differ)"
     return False, "no native tool call returned"
 
 
@@ -267,10 +279,11 @@ def probe_model(provider: str, model: str) -> "tuple[bool, str]":
     return False, last_reason
 
 
-def audit_provider(provider: str) -> "list[dict]":
-    """Audit one provider's catalog; returns one row per model."""
+def audit_provider(provider: str, models=None) -> "list[dict]":
+    """Audit one provider's catalog or explicitly requested candidate IDs."""
     rows = []
-    models = KNOWN_MODELS.get(provider, [])
+    if models is None:
+        models = KNOWN_MODELS.get(provider, [])
     if not _key_for(provider):
         key_env = DEFAULT_API_KEY_ENVS.get(provider, "")
         for model in models:
@@ -297,7 +310,7 @@ def audit_provider(provider: str) -> "list[dict]":
         # Record HOW tools were verified so the catalog annotation can carry
         # it: Anthropic's forced-choice-rejecting models (Opus 5.5) are
         # tools-verified via {"type":"auto"}, not forced choice.
-        choice = _anthropic_choice_mode(model) if provider == "anthropic" else ""
+        choice = _anthropic_choice_mode(model) if provider in ("anthropic", "openrouter") else ""
         if ok:
             verdict = "pass"
             why = reason or (
@@ -309,6 +322,10 @@ def audit_provider(provider: str) -> "list[dict]":
                 why += " (unlisted alias)"
             tools_note = f"tools: {choice}-choice" if choice == "auto" else "tools"
             annotation = f'    "{model}": "{today} ({tools_note})",'
+        elif reason.startswith(("HTTP 401", "HTTP 403", "HTTP 429", "HTTP 5")):
+            verdict = "unverifiable"
+            why = reason.split(":", 1)[0]
+            annotation = ""
         else:
             verdict = "PRUNE"
             why = reason
@@ -354,12 +371,34 @@ def main(argv=None) -> int:
         action="store_true",
         help="print the catalog entries that failed and should be removed",
     )
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--discover", action="store_true",
+                       help="list uncatalogued IDs without making inference calls")
+    scope.add_argument("--model", action="append",
+                       help="probe only this model ID (repeatable; requires --provider)")
     args = parser.parse_args(argv)
+    if args.model and not args.provider:
+        parser.error("--model requires --provider")
 
     providers = [args.provider] if args.provider else CLOUD_PROVIDERS
+    if args.discover:
+        for provider in providers:
+            if not _key_for(provider) and provider not in ("openrouter", "cerebras"):
+                print(f"{provider}: no key")
+                continue
+            live = list_models(provider)
+            if live is None:
+                print(f"{provider}: list unavailable")
+                continue
+            candidates = sorted(set(live).difference(KNOWN_MODELS[provider]))
+            print(f"{provider}: {len(candidates)} unverified candidates")
+            for model in candidates:
+                print(f"  {model}")
+        return 0
+
     rows: list[dict] = []
     for provider in providers:
-        rows.extend(audit_provider(provider))
+        rows.extend(audit_provider(provider, args.model))
 
     print_table(rows)
 
@@ -381,7 +420,7 @@ def main(argv=None) -> int:
     # so the catalog annotation is driven by the audit, not written by hand.
     passed = [row for row in rows if row["verdict"] == "pass" and row["annotation"]]
     if passed:
-        print("\nMODEL_VERIFIED annotations (paste into conch/providers.py):")
+        print("\nMODEL_VERIFIED annotations (gateway metadata lives in conch/gateway_models.py):")
         for row in passed:
             print(row["annotation"])
 
@@ -392,13 +431,13 @@ def main(argv=None) -> int:
             for row in failures:
                 print(f"  {row['provider']}: {row['model']}  ({row['why']})")
         else:
-            print("No prune suggestions: every keyed catalog entry passed.")
+            print("No prune suggestions.")
         if unverifiable:
-            print("Unverifiable (no key — do not prune blindly):")
+            print("Unverifiable (do not prune blindly):")
             for row in unverifiable:
                 print(f"  {row['provider']}: {row['model']}")
 
-    return 1 if failures else 0
+    return 1 if failures or any(row["tools"] != "no-key" for row in unverifiable) else 0
 
 
 if __name__ == "__main__":

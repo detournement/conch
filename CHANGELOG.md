@@ -9,6 +9,19 @@ Releases before 0.6.0 predate this changelog.
 
 ## [Unreleased]
 
+## [1.0.9] - 2026-12-24
+
+### Changed
+
+- Refreshed OpenRouter and US Bedrock models, prices and context windows.
+  OpenRouter now offers route-specific reasoning levels and respects lower
+  output limits. Claude routes that reject forced tool choice use automatic
+  choice and still require a structured command in ask mode.
+- Removed retired direct OpenAI and Anthropic models and outdated Cerebras
+  shared routes. Provider defaults and saved settings are unchanged.
+- `tools/audit_models.py --discover` lists upstream candidates without
+  inference; `--provider NAME --model ID` checks a single route.
+
 ## [1.0.8] - 2026-12-24
 
 ### Added
@@ -936,6 +949,7 @@ Releases before 0.6.0 predate this changelog.
   values in place of private deployment identifiers, and the live-test org
   id is now supplied by the environment rather than a hardcoded default.
 
+[1.0.9]: https://github.com/detournement/conch/releases/tag/v1.0.9
 [1.0.8]: https://github.com/detournement/conch/releases/tag/v1.0.8
 [1.0.7]: https://github.com/detournement/conch/releases/tag/v1.0.7
 [1.0.6]: https://github.com/detournement/conch/releases/tag/v1.0.6

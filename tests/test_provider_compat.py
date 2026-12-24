@@ -621,7 +621,6 @@ class TestModelCatalog(unittest.TestCase):
         openai_models = KNOWN_MODELS["openai"]
         self.assertIn("gpt-4o", openai_models)
         self.assertIn("gpt-4o-mini", openai_models)
-        self.assertIn("o3", openai_models)
         self.assertIn("gpt-6.1-terra", openai_models)
         self.assertIn("gpt-5.4", openai_models)
         self.assertIn("gpt-5.5", openai_models)
@@ -640,6 +639,7 @@ class TestModelCatalog(unittest.TestCase):
             "gpt-5.6", "gpt-5.3-codex", "gpt-5.4-pro", "o3-pro", "o1-pro",
             "gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra",
             "gpt-4.1-nano", "o4-mini", "o3-mini", "o1",
+            "gpt-5-mini", "gpt-5-nano", "o3",
         ):
             self.assertNotIn(model, openai_models)
             self.assertNotIn(model, MODEL_PRICING)
@@ -656,15 +656,15 @@ class TestModelCatalog(unittest.TestCase):
     def test_anthropic_pruned_models_stay_out(self):
         """Pruned 2026-09-14: absent from /v1/models and 404 on direct probe."""
         anthropic_models = KNOWN_MODELS["anthropic"]
-        for model in ("claude-fable-5", "claude-sonnet-4-7"):
+        for model in ("claude-fable-5", "claude-sonnet-4-7", "claude-sonnet-4-5-20250929"):
             self.assertNotIn(model, anthropic_models)
             self.assertNotIn(model, MODEL_PRICING)
 
     def test_cerebras_has_current_models(self):
         cerebras_models = KNOWN_MODELS["cerebras"]
         self.assertIn("gpt-oss-120b", cerebras_models)
-        self.assertIn("gemma-4-31b", cerebras_models)
-        self.assertIn("zai-glm-4.7", cerebras_models)
+        self.assertNotIn("gemma-4-31b", cerebras_models)
+        self.assertNotIn("zai-glm-4.7", cerebras_models)
 
 
 class TestModelVerificationAnnotations(unittest.TestCase):

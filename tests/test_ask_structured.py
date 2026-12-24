@@ -18,6 +18,7 @@ from conch.llm import (
     call_custom,
     call_ollama,
     call_openai,
+    call_openrouter,
     command_from_tool_calls,
     parse_command_json,
 )
@@ -73,6 +74,17 @@ class TestParseCommandJson(unittest.TestCase):
 
 
 class TestCommandFromToolCalls(unittest.TestCase):
+    def test_openrouter_auto_choice_never_executes_prose(self):
+        response = _FakeHTTPResponse({"choices": [{"message": {"content": "echo not-a-tool"}}]})
+        with patch.dict("os.environ", {"OPENROUTER_API_KEY": "test"}), \
+                patch("urllib.request.urlopen", return_value=response) as send:
+            command = call_openrouter({"model": "anthropic/claude-sonnet-5.6",
+                                       "chat_model": "moonshotai/kimi-k3"}, MESSAGES)
+        body = json.loads(send.call_args.args[0].data)
+        self.assertEqual(body["model"], "anthropic/claude-sonnet-5.6")
+        self.assertEqual(body["tool_choice"], "auto")
+        self.assertEqual(command, "")
+
     def test_string_arguments(self):
         msg = {"tool_calls": [{"function": {
             "name": "shell_command", "arguments": '{"command": "df -h"}',

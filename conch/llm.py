@@ -208,7 +208,7 @@ def call_bedrock(config: dict, messages: list) -> str:
         "temperature": 0.2,
         "max_tokens": 2048,
         "tools": [SHELL_COMMAND_TOOL],
-        "tool_choice": {"type": "function", "function": {"name": "shell_command"}},
+        "tool_choice": "required",
     }
     req = urllib.request.Request(
         f"{get_bedrock_base_url(config)}/chat/completions",
@@ -237,7 +237,7 @@ def call_openrouter(config: dict, messages: list) -> str:
     import urllib.error
     import urllib.request
 
-    from .providers import OPENROUTER_BASE_URL
+    from .providers import OPENROUTER_BASE_URL, _openrouter_body, anthropic_forced_tool_choice_supported
 
     api_key = os.environ.get(
         config.get("api_key_env", "OPENROUTER_API_KEY"), ""
@@ -245,19 +245,11 @@ def call_openrouter(config: dict, messages: list) -> str:
     if not api_key:
         print("conch: OPENROUTER_API_KEY not set", file=sys.stderr)
         sys.exit(1)
-    body = {
-        "model": config.get("model", "moonshotai/kimi-k3"),
-        "messages": messages,
-        "max_tokens": 2048,
-        # Same rationale as chat mode (_openrouter_body): low effort, no
-        # temperature keeps Kimi K3 tool-calling reliably.
-        "reasoning_effort": "low",
-        "tools": [SHELL_COMMAND_TOOL],
-        # Kimi K3's upstream 400s on the named {"type":"function",...} form;
-        # "required" is equivalent here since only one tool is offered
-        # (verified live on both K3 and GLM-5.2).
-        "tool_choice": "required",
-    }
+    model = config.get("model", "moonshotai/kimi-k3")
+    body = _openrouter_body(dict(config, chat_model=model), messages, [SHELL_COMMAND_TOOL])
+    body["max_tokens"] = min(body["max_tokens"], 2048)
+    # Some Claude routes reject forced choice. Never accept prose as a command.
+    body["tool_choice"] = "required" if anthropic_forced_tool_choice_supported(model) else "auto"
     req = urllib.request.Request(
         f"{OPENROUTER_BASE_URL}/chat/completions",
         data=json.dumps(body).encode(),

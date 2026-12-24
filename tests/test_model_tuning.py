@@ -96,10 +96,16 @@ class RequestTests(unittest.TestCase):
                                               tools=TOOLS, reasoning_effort="high")
         self.assertEqual(body["reasoning_effort"], "none")
 
-    def test_openrouter_keeps_low_unless_a_model_has_its_own(self):
+    def test_openrouter_sends_only_supported_effort_and_caps_output(self):
         from conch.providers import _openrouter_body
 
-        self.assertEqual(_openrouter_body({"chat_model": "z-ai/glm-5.2"}, [], None)["reasoning_effort"], "low")
+        config = {"chat_model": "cohere/command-r7b-12-2024",
+                  "model_effort": "openrouter/cohere/command-r7b-12-2024=high"}
+        body = _openrouter_body(config, [], TOOLS)
+        self.assertNotIn("reasoning_effort", body)
+        self.assertEqual(body["max_tokens"], 4000)
+        self.assertNotIn("reasoning_effort", _openrouter_body({"chat_model": "z-ai/glm-5.2"}, [], None))
+        self.assertIn("xhigh", mt.effort_levels("openrouter", "openai/gpt-6.3-astra"))
         config = {"chat_model": "moonshotai/kimi-k3", "model_effort": "openrouter/moonshotai/kimi-k3=high"}
         self.assertEqual(_openrouter_body(config, [], None)["reasoning_effort"], "high")
 

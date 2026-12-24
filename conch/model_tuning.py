@@ -14,7 +14,7 @@ Where each one goes on the wire:
 - anthropic: ``output_config.effort``, with the levels each model documents
 - openai: ``reasoning_effort`` on reasoning models that tool-call with it
   (GPT-6 and GPT-5.6 must send "none" with tools, so they have no choice)
-- openrouter: ``reasoning_effort`` (unset stays "low", see _openrouter_body)
+- openrouter: ``reasoning_effort`` where supported (prefer "low" if offered)
 - ollama: ``think`` (off/on, or low/medium/high on gpt-oss) and ``num_ctx``
 
 Every other provider fixes both on the server, so it offers no choice.
@@ -132,7 +132,10 @@ def effort_levels(provider: str, model: str, config: Optional[dict] = None,
             return _BASIC_LEVELS
         return ()
     if provider == "openrouter":
-        return _BASIC_LEVELS
+        from .gateway_models import OPENROUTER
+
+        spec = OPENROUTER.get(name)
+        return spec.efforts if spec else _BASIC_LEVELS
     if provider == "ollama":
         if not probe:
             return _THINK_TOGGLE + _BASIC_LEVELS

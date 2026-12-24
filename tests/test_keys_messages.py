@@ -11,6 +11,7 @@ import urllib.error
 from unittest.mock import patch
 
 from conch import providers
+from tests.plugin_support import enabled
 
 
 def http_error(status: int, body: dict, url: str = "https://api.example/v1"):
@@ -132,19 +133,21 @@ class TestModelCheckMessages(unittest.TestCase):
 
 
 class TestComponentMessages(unittest.TestCase):
+    @enabled("works", "ebay")
     def test_status_export_401(self):
-        from conch.capitol.status_export import StatusExporterService
+        from conch.ebay.status_export import StatusExporterService
 
         logs = []
         service = StatusExporterService(None, {"status_page_url": "https://s.example"}, log=logs.append)
         with patch.dict(os.environ, {"CONCH_STATUS_WRITE_TOKEN": "t"}), \
-                patch("conch.capitol.status_export.build_snapshot", return_value={"schema": "x", "listings": []}):
+                patch("conch.ebay.status_export.build_snapshot", return_value={"schema": "x", "listings": []}):
             service._post = lambda url, headers, body: 401
             service.tick({})
         self.assertTrue(logs, "nothing logged")
         self.assertIn("CONCH_STATUS_WRITE_TOKEN was rejected by the status page (401)", logs[-1])
         self.assertIn("conch keys set CONCH_STATUS_WRITE_TOKEN", logs[-1])
 
+    @enabled("works")
     def test_capitol_registry_vs_env_bearer_fix(self):
         from conch.capitol.credentials import registry_bearer_fix
 
@@ -156,6 +159,7 @@ class TestComponentMessages(unittest.TestCase):
         self.assertIn("re-bootstrap", reg)
         self.assertIn("no automatic re-auth", reg)
 
+    @enabled("works")
     def test_capitol_runtime_401_includes_fix(self):
         from conch.capitol.client import CapitolRuntime
         from conch.capitol.errors import CapitolAuthError

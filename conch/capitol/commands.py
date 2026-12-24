@@ -747,7 +747,7 @@ def _cmd_packs(tokens: List[str], config: dict):
         directories = pack_dirs()
         problems = list_pack_errors()
         if not directories:
-            _print("\n  \033[2mNo flow packs found (built-in or in "
+            _print("\n  \033[2mNo flow packs found (active plugins or "
                    "~/.config/conch/packs/).\033[0m\n")
             return
         _print(f"\n  \033[1;36mFlow packs ({len(directories)}):\033[0m")
@@ -812,14 +812,17 @@ def _verify_pack(name: str, config: Optional[dict] = None):
                "only\n")
         return
     if kind == "golden_scenarios":
-        module_name = str(acceptance.get("module") or "")
-        try:
-            import importlib
+        from ..plugins import extensions
 
-            module = importlib.import_module(module_name)
+        # A data-only pack must never cause arbitrary Python imports.
+        drill = dict(extensions("pack_acceptance")).get(pack.name)
+        if drill is None:
+            raise CapitolError(f"no registered acceptance drill for {pack.name}")
+        try:
+            module = drill()
         except ImportError:
             _print(
-                f"    acceptance: SKIPPED — drill module {module_name!r} "
+                "    acceptance: SKIPPED — the drill module "
                 "is not importable here (the golden-scenario suite ships "
                 "with the source checkout's tests/, not the installed "
                 "package)\n"

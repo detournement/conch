@@ -39,7 +39,7 @@
         "media": [
           {
             "artifact_id": "art-1",
-            "digest": "<sha-3>",
+            "digest": "<sha-4>",
             "filename": "front.jpg",
             "order": 0
           }
@@ -84,7 +84,7 @@
           "media": [
             {
               "artifact_id": "art-1",
-              "digest": "<sha-2>",
+              "digest": "<sha-3>",
               "order": 0
             }
           ],
@@ -146,6 +146,8 @@
           "kind": "ebay_publish",
           "payload": {
             "draft_hash": "<sha-1>",
+            "effect_digest": "<sha-2>",
+            "effect_nonce": "<nonce-1>",
             "revision": 1,
             "session_id": "slack-59f9719d90485b69",
             "thread_key": "slack:100.0"
@@ -329,7 +331,7 @@
               "media": [
                 {
                   "artifact_id": "art-1",
-                  "digest": "<sha-2>",
+                  "digest": "<sha-3>",
                   "order": 0
                 }
               ],

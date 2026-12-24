@@ -98,9 +98,10 @@ class TestSummaryWrites(unittest.TestCase):
             return {"content": "- said hi"}
 
         memory = MemoryStore()
+        memory.bind("summary-test")
         _summarize_and_save(_turns(2), {"provider": "ollama"}, raw_fn, memory)
         self.assertEqual(calls, [])
-        self.assertEqual(MemoryStore().get_all(), [])
+        self.assertEqual(memory.get_all(), [])
         self.assertIsNone(_summarize_and_save_async(_turns(2), {"provider": "ollama"}, raw_fn, memory))
 
     def test_near_identical_summary_is_not_written_twice(self):
@@ -111,10 +112,13 @@ class TestSummaryWrites(unittest.TestCase):
             return {"content": "• sorted the downloads folder by date\n• removed empty dirs"}
 
         memory = MemoryStore()
+        memory.bind("summary-test")
         _summarize_and_save(_turns(3), {"provider": "ollama"}, raw_fn, memory)
         _summarize_and_save(_turns(3), {"provider": "ollama"}, raw_fn, memory)
         _summarize_and_save(_turns(3), {"provider": "ollama"}, raw_fn_variant, memory)
-        entries = MemoryStore().get_all()
+        reopened = MemoryStore()
+        reopened.bind("summary-test")
+        entries = reopened.get_all()
         self.assertEqual(len(entries), 1, entries)
         self.assertEqual(entries[0]["source"], "summary")
 
@@ -128,19 +132,21 @@ class TestSummaryWrites(unittest.TestCase):
             return {"content": next(replies)}
 
         memory = MemoryStore()
+        memory.bind("summary-test")
         _summarize_and_save(_turns(3), {"provider": "ollama"}, raw_fn, memory)
         _summarize_and_save(_turns(3), {"provider": "ollama"}, raw_fn, memory)
-        self.assertEqual(len(MemoryStore().get_all()), 2)
+        self.assertEqual(len(memory.get_all()), 2)
 
     def test_dedupe_only_looks_at_summaries(self):
         memory = MemoryStore()
+        memory.bind("summary-test")
         memory.add("[Session summary] Sorted the Downloads folder by date.", source="user")
 
         def raw_fn(config, msgs, tools):
             return {"content": "Sorted the Downloads folder by date."}
 
         _summarize_and_save(_turns(3), {"provider": "ollama"}, raw_fn, memory)
-        self.assertEqual(len(MemoryStore().get_all()), 2,
+        self.assertEqual(len(memory.get_all()), 2,
                          "a user-written memory never suppresses a summary")
 
 
@@ -154,6 +160,7 @@ class TestNearDuplicate(unittest.TestCase):
 
     def test_similarity_threshold(self):
         memory = MemoryStore()
+        memory.bind("summary-test")
         memory.add("[Session summary] - Installed ripgrep and fd via brew.", source="summary")
         self.assertIsNotNone(
             memory.near_duplicate("[Session summary] • installed ripgrep and fd via brew", source="summary")

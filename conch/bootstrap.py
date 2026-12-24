@@ -259,18 +259,18 @@ def make_builtin_clients(
 
     clients.update({name: local_shell for name in PROCESS_TOOL_NAMES})
     clients["skill_manage"].configure(interactive=interactive)
-    # Product tools plug in through the session-tool seam: each provider
-    # owns its config gate (capitol_control needs capitol_base_url,
-    # fleet_delegate needs fleet_controller) and lazy-imports its product
-    # code, so unconfigured sessions never load the adapters. Mission
-    # sessions swap these clients out for envelope-scoped ones (kernel
-    # engine); remote turns swap capitol_control for an origin-bound
-    # variant whose start proposes an approval.
+    # Providers own their config gates; only enabled plugins contribute clients.
     from .plugins import load_builtin_plugins, session_tool_providers
 
     load_builtin_plugins()
     for name, provider in session_tool_providers():
-        client = provider.build_session_client(config)
+        if name in clients or name in {"api_layer", "llamaidx_registry", "mission_control"}:
+            raise ValueError(f"Reserved session tool: {name}")
+        try:
+            client = provider.build_session_client(config)
+        except (Exception, SystemExit) as exc:
+            print(f"  Skipping session tool {name} ({type(exc).__name__}).", file=sys.stderr)
+            continue
         if client is not None:
             clients[name] = client
     backend_kind = str(config.get("exec_backend") or "").strip().lower()
@@ -374,8 +374,7 @@ def load_runtime_tools(builtin_clients: Dict[str, Any], use_cache: bool = True,
     client's own timeouts, servers discovered in parallel) and the cache
     is refreshed.
 
-    ``config`` is the conch config; it contributes config-keyed MCP
-    endpoints (``capitol_docs_url``) on top of ``mcp.json``.
+    Enabled plugins may contribute configured endpoints alongside ``mcp.json``.
     """
     fingerprints = mcp_mod.server_fingerprints(config)
     if use_cache and fingerprints:

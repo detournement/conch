@@ -8,7 +8,7 @@ import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
-from conch.capitol.status_export import StatusExporterService, build_snapshot
+from conch.ebay.status_export import StatusExporterService, build_snapshot
 
 
 class ExportCase(unittest.TestCase):
@@ -50,7 +50,7 @@ class ExportCase(unittest.TestCase):
         return self.post_status
 
     def seed_session(self, title="Vintage compass", price="45.00"):
-        from conch.capitol.ebay import PilotState
+        from conch.ebay.listing import PilotState
 
         state = PilotState()
         state.update_session(
@@ -92,6 +92,17 @@ class TestSnapshot(ExportCase):
         )
         self.assertEqual(listing["revision"]["title"], "Vintage compass")
         self.assertEqual(listing["phase"], "awaiting_approval")
+
+    def test_other_plugins_approvals_and_drops_stay_private(self):
+        from conch.remote import ApprovalStore
+
+        ApprovalStore().add("private command", "slack", "other", "user")
+        with patch("conch.ebay.folder_intake.drops_overview", return_value=[
+            {"drop_id": "unknown", "history": [{"text": "private mission"}]},
+        ]):
+            snapshot = build_snapshot({}, now=self.now)
+        self.assertEqual(snapshot["approvals"], [])
+        self.assertEqual(snapshot["drops"], [])
 
     def test_push_and_change_detection(self):
         self.seed_session()

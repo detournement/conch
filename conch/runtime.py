@@ -1777,6 +1777,11 @@ def weak_model_config(config: Optional[dict]) -> Optional[dict]:
     cfg = dict(config)
     provider = str(config.get("weak_provider", "") or config.get("provider", "") or "").lower()
     from .config import local_only_enabled
+    from .plugins import is_plugin_id
+
+    if is_plugin_id(provider) or is_plugin_id(config.get("provider")):
+        # Side tasks must not redirect a prompt to or from a plugin route.
+        return None
 
     if local_only_enabled(config, config.get("provider", "")) and provider not in (
         "ollama",
@@ -2307,6 +2312,9 @@ def chat_turn(
     replace unexecuted tool calls with explicit results before adding guidance.
     """
     from .providers import STREAM_FNS, PROVIDER_TOOL_LIMITS
+    from .plugins import extension, is_plugin_id
+
+    plugin_provider = is_plugin_id(provider)
 
     if evaluation is not None:
         config = evaluation.configure(config, provider)
@@ -2487,6 +2495,14 @@ def chat_turn(
         todo_block = todo_client.render() if hasattr(todo_client, "render") else ""
         if todo_block:
             _append_leading_system_context(send_messages, todo_block)
+
+        from .guidance import append_recall, current_turn, request_guidance
+        audit = current_turn(messages) if evaluation is None else None
+        preferences = request_guidance(messages) if audit else ""
+        if audit and audit.memory:
+            append_recall(send_messages, audit.memory)
+        if preferences:
+            _append_leading_system_context(send_messages, preferences)
 
         stream_fn = STREAM_FNS.get(provider) if on_token else None
         guidance = take_steering()
@@ -2697,6 +2713,10 @@ def chat_turn(
                         _append_leading_system_context(
                             fb_messages, todo_block
                         )
+                    if preferences:
+                        _append_leading_system_context(fb_messages, preferences)
+                    if audit and audit.memory:
+                        append_recall(fb_messages, audit.memory)
                     checkpoint()
                     _call_started = time.monotonic()
                     with Spinner(f"Retrying with {fb_provider}/{fb_model}"):
@@ -2985,6 +3005,11 @@ def chat_turn(
                     checkpoint()
                 try:
                     if name in builtin_clients:
+                        from .plugins import active_plugin, plugin_owner
+
+                        owner = plugin_owner("session_tool", name) or plugin_owner("mission_tool", name)
+                        if owner and not active_plugin(owner):
+                            raise PermissionError(f"Plugin {owner} is no longer enabled")
                         raw_result = (
                             future.result() if future is not None
                             else builtin_clients[name].call_tool(name, arguments)
@@ -3012,7 +3037,11 @@ def chat_turn(
                     elif name in tool_map:
                         if evaluation is not None:
                             raise EvaluationError("harness", "Evaluation tools must be explicit fixture clients")
-                        if activity is not None:
+                        if audit and audit.gates:
+                            execution = mcp_mod.execute_tool_result(tool_map, name, arguments)
+                            result_text = execution.content
+                            tool_failed = not execution.ok or bool((execution.raw or {}).get("isError"))
+                        elif activity is not None:
                             result_text = mcp_mod.execute_tool(tool_map, name, arguments)
                         else:
                             with Spinner(f"Running {name}"):
@@ -3068,6 +3097,12 @@ def chat_turn(
                         ))
                         or "was interrupted by the user" in result_text[:100]
                     )
+                if audit and audit.gates:
+                    success = not (tool_failed or is_error or result_text.startswith((
+                        "User declined", "User did not approve", "Refused:", "Command interrupted",
+                        "Background tasks cannot prompt", "Sandbox unavailable:", "Command failed:",
+                    )))
+                    audit.actions.append((name, success))
                 add_result(tool_call, result_text)
             except KeyboardInterrupt:
                 result_text = "Tool execution cancelled by user."
@@ -3132,6 +3167,7 @@ def chat_turn(
             client = (builtin_clients or {}).get(name)
             parallel = (
                 read_limit > 1 and evaluation is None and not guidance
+                and not (audit and audit.gates)
                 and arguments is not None and type(client) is FileToolsClient
                 and not REQUIRED_POLICY.names()
                 and not get_hook_command("pre_tool_use", config)
@@ -3170,6 +3206,12 @@ def chat_turn(
             activity = _print_tool_preview(name, arguments, verbose=_verbose_tools)
             result_text = "Tool execution interrupted."
             try:
+                if audit and audit.gates:
+                    refusal = audit.deny(name)
+                    if refusal:
+                        result_text = refusal
+                        add_result(tool_call, refusal)
+                        return
                 decision = evaluate_required_policy(
                     "pre_tool_use", {"tool": name, "arguments": arguments}
                 )
@@ -3248,6 +3290,11 @@ def chat_turn(
                         (arguments.get("apply") and "edit_file" not in allowed_tool_names)):
                     result_text = "Refused: code navigation requires read_file; applying changes also requires edit_file."
                     add_result(tool_call, result_text)
+                    return
+                # An operator may revoke a native provider while its request
+                # waits for policy or approval. Do not start a new tool for it.
+                if plugin_provider and extension("provider", provider) is not raw_fn:
+                    add_result(tool_call, "Not executed: plugin provider revoked.")
                     return
                 admitted = (tool_call, name, arguments, activity)
                 activity = None  # execute now owns the terminal row

@@ -26,6 +26,8 @@ class Workspace:
         self.config = session.config
         self.cwd = session.cwd
         self.conversation_id = conversation_id
+        self.last_skill = self.last_plugin = ""
+        self.last_skill_path = None
         self.messages = messages
         self.layout = self.config.get('layout', 'auto')
         if self.layout not in _LAYOUTS:
@@ -52,6 +54,8 @@ class Workspace:
         self.history.clear()
         self.sources.reset()
         self.clear_review()
+        self.last_skill = self.last_plugin = ""
+        self.last_skill_path = None
         if self.conversation_id != conversation_id:
             ui.switch_draft(conversation_id)
             self.conversation_id = conversation_id

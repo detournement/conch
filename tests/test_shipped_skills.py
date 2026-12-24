@@ -1,6 +1,6 @@
-"""The shipped-skills convention and the capitol-family skills.
+"""The Works plugin's shipped skills.
 
-Proven here: built-in package skills (conch/skills_data/<name>/SKILL.md)
+Proven here: skills registered by the plugin
 are discovered by the same loader as user skills, with user skills
 winning by name (the flow-pack registry rule); the shipped skills
 carry valid trigger-rich frontmatter, scope the capitol_control tool,
@@ -36,16 +36,26 @@ from conch.capitol.tool import CapitolSessionClient, derive_idempotency_key
 from conch.skills import (
     SKILL_BODY_MAX_CHARS,
     build_skills_context,
-    builtin_skills_dir,
     get_skill,
     load_skills,
     render_skill,
 )
 from conch.tooling import DelegateTaskClient, ToolRuntimeState
 
+from tests.plugin_support import enabled
 from tests.test_capitol_client import AGENT, BEARER, ORG, FakeGateway
 
 SHIPPED = ("capitol", "pack-author", "capitol-frontend", "capitol-docs")
+
+
+def setUpModule():
+    works = enabled("works")
+    works.__enter__()
+    unittest.addModuleCleanup(works.__exit__, None, None, None)
+
+
+def skill_dir(name):
+    return Path(get_skill(name)["dir"])
 
 
 class IsolatedDirsCase(unittest.TestCase):
@@ -86,7 +96,7 @@ class TestBuiltinSkillLoading(IsolatedDirsCase):
 
     def test_companion_files_ship_beside_each_skill(self):
         for name in SHIPPED:
-            directory = builtin_skills_dir() / name
+            directory = skill_dir(name)
             for companion in ("reference.md", "cookbook.md"):
                 path = directory / companion
                 self.assertTrue(path.is_file(), f"{name}/{companion}")
@@ -108,12 +118,6 @@ class TestBuiltinSkillLoading(IsolatedDirsCase):
         context = build_skills_context()
         for name in SHIPPED:
             self.assertIn(name, context)
-
-    def test_package_data_globs_cover_the_files(self):
-        pyproject = Path(builtin_skills_dir()).parent.parent / "pyproject.toml"
-        text = pyproject.read_text()
-        self.assertIn('skills_data/*/*.md', text)
-        self.assertIn('skills_data/*/templates/**/*', text)
 
 
 class TestFrontmatter(IsolatedDirsCase):
@@ -242,7 +246,7 @@ class TestFrontmatter(IsolatedDirsCase):
         self.assertNotIn("push origin main", body)
 
     def test_capitol_docs_ships_doc_templates(self):
-        templates = builtin_skills_dir() / "capitol-docs" / "templates"
+        templates = skill_dir("capitol-docs") / "templates"
         for name in ("concept.md", "howto.md", "faq.md", "runbook.md"):
             text = (templates / name).read_text()
             self.assertTrue(text.startswith("---\n"), name)
@@ -259,7 +263,7 @@ class TestFrontmatter(IsolatedDirsCase):
     def test_capitol_docs_reference_matches_the_docs_server_tools(self):
         """The reference documents the 13 tools of capitol-docs-server
         (mcp-servers-runner PR #325) with their exact argument names."""
-        reference = (builtin_skills_dir() / "capitol-docs" / "reference.md").read_text()
+        reference = (skill_dir("capitol-docs") / "reference.md").read_text()
         for tool in ("search_capitol_docs", "get_doc", "explain_concept",
                      "how_do_i", "list_capabilities", "list_node_reference",
                      "get_node_reference", "list_tool_reference",
@@ -287,7 +291,7 @@ class TestPackAuthorReferenceMatchesEngine(IsolatedDirsCase):
     the manifest module's own constants so doc drift fails a test."""
 
     def _reference(self) -> str:
-        return (builtin_skills_dir() / "pack-author" /
+        return (skill_dir("pack-author") /
                 "reference.md").read_text()
 
     def test_every_top_level_section_documented(self):
@@ -326,7 +330,7 @@ class TestFrontendReferenceMatchesAdapter(IsolatedDirsCase):
     def test_catalog_skill_ids_exist_in_the_adapter(self):
         import re
 
-        reference = (builtin_skills_dir() / "capitol-frontend" /
+        reference = (skill_dir("capitol-frontend") /
                      "reference.md").read_text()
         catalog = reference.split("### Gateway skill catalog", 1)[1]
         catalog = catalog.split("###", 1)[0]
@@ -347,7 +351,7 @@ class TestFrontendReferenceMatchesAdapter(IsolatedDirsCase):
                           "adapter never sends it")
 
     def test_reference_covers_the_frontend_surfaces(self):
-        reference = (builtin_skills_dir() / "capitol-frontend" /
+        reference = (skill_dir("capitol-frontend") /
                      "reference.md").read_text()
         for anchor in ("agent-card.json", "message/send", "message/stream",
                        "tasks/resubscribe", "since_sequence",
@@ -359,7 +363,7 @@ class TestFrontendReferenceMatchesAdapter(IsolatedDirsCase):
         # Verified against the gateway source and a live replay: a repeated
         # idempotency_key returns the stored original response (same run_id,
         # no flag), so the skill must not promise `replayed: true`.
-        reference = (builtin_skills_dir() / "capitol-frontend" /
+        reference = (skill_dir("capitol-frontend") /
                      "reference.md").read_text()
         self.assertNotIn("`replayed: true`", reference)
         self.assertIn("stored original response", reference)
@@ -368,7 +372,7 @@ class TestFrontendReferenceMatchesAdapter(IsolatedDirsCase):
     def test_template_client_speaks_only_adapter_skill_ids(self):
         import re
 
-        templates = builtin_skills_dir() / "capitol-frontend" / "templates"
+        templates = skill_dir("capitol-frontend") / "templates"
         ids = set()
         for path in (templates / "console" / "js").glob("*.js"):
             ids.update(re.findall(r'skill_id:\s*"([a-z_]+)"', path.read_text()))
@@ -410,7 +414,7 @@ class TestFrontendTemplates(IsolatedDirsCase):
 
     def setUp(self):
         super().setUp()
-        self.templates = builtin_skills_dir() / "capitol-frontend" / "templates"
+        self.templates = skill_dir("capitol-frontend") / "templates"
 
     def test_every_archetype_ships_its_files(self):
         for archetype, files in FRONTEND_TEMPLATE_FILES.items():
@@ -478,16 +482,12 @@ class TestFrontendTemplates(IsolatedDirsCase):
         rendered = render_skill(skill)
         self.assertIn("[Skill assets:", rendered)
         self.assertIn("templates/", rendered)
-        cookbook = (builtin_skills_dir() / "capitol-frontend" / "cookbook.md").read_text()
+        cookbook = (skill_dir("capitol-frontend") / "cookbook.md").read_text()
         for anchor in ("verify-run.mjs", "verify-page.mjs", "verify-portal.mjs",
                        "preflight: PASS", "verify: PASS", "--expect-source baseline"):
             self.assertIn(anchor, cookbook, anchor)
         for marker in ("~/composer", "~/cg-worktrees"):
             self.assertNotIn(marker, cookbook, "cookbook must not depend on machine paths")
-
-    def test_package_data_glob_covers_the_templates(self):
-        pyproject = Path(builtin_skills_dir()).parent.parent / "pyproject.toml"
-        self.assertIn('skills_data/*/templates/**/*', pyproject.read_text())
 
     def test_default_ports_avoid_the_llama_cpp_and_dev_server_conventions(self):
         """:8080 is the local llama.cpp convention and :3000 every dev
@@ -552,7 +552,7 @@ class TestFrontendCatalogAndAuthoring(IsolatedDirsCase):
 
     def setUp(self):
         super().setUp()
-        root = builtin_skills_dir() / "capitol-frontend"
+        root = skill_dir("capitol-frontend")
         self.skill = get_skill("capitol-frontend")
         self.cookbook = (root / "cookbook.md").read_text()
         self.reference = (root / "reference.md").read_text()
@@ -613,7 +613,7 @@ class TestFrontendCatalogAndAuthoring(IsolatedDirsCase):
             self.assertIn(anchor, self.reference, anchor)
 
     def test_no_machine_paths_anywhere_in_the_skill(self):
-        root = builtin_skills_dir() / "capitol-frontend"
+        root = skill_dir("capitol-frontend")
         for path in root.rglob("*"):
             if path.is_file():
                 text = path.read_text(errors="replace")
@@ -823,7 +823,7 @@ class TestCookbookSmoke(IsolatedDirsCase):
         self.assertEqual(data["response"], "2024 vintage, per the user")
 
 
-class TestJsonExamplesParse(unittest.TestCase):
+class TestJsonExamplesParse(IsolatedDirsCase):
     """Every ```json block in the shipped skills parses — a cookbook
     with unparseable examples is the bug."""
 
@@ -838,7 +838,7 @@ class TestJsonExamplesParse(unittest.TestCase):
     def test_all_json_blocks_parse(self):
         for name in SHIPPED:
             for doc in ("SKILL.md", "reference.md", "cookbook.md"):
-                path = builtin_skills_dir() / name / doc
+                path = skill_dir(name) / doc
                 if not path.is_file():
                     continue
                 for index, block in enumerate(self._blocks(path)):

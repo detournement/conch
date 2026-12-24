@@ -717,10 +717,19 @@ def normalize_spec(spec: Dict[str, Any],
         "cadence_seconds", "channel", "dry_run", "kind", "prompt",
         "run_once", "misfire_policy", "catch_up_limit",
         "session_wall_seconds", "session_max_tool_rounds",
-        "session_token_budget", "principal", "notify", "capitol",
+        "session_token_budget", "principal", "notify",
         "review", "allow_model_completion", "fleet",
     }
+    extra = {}
     unknown = set(spec) - known
+    if unknown:
+        from ..plugins import extensions, load_builtin_plugins
+
+        load_builtin_plugins()
+        validators = dict(extensions("mission_spec"))
+        for key in unknown.intersection(validators):
+            extra[key] = validators[key](spec[key])
+        unknown -= extra.keys()
     if unknown:
         raise KernelError(
             f"mission spec has unknown field(s) {sorted(unknown)} — "
@@ -778,51 +787,6 @@ def normalize_spec(spec: Dict[str, Any],
         raise KernelError("catch_up_limit must be an integer")
     if catch_up_limit < 1:
         raise KernelError("catch_up_limit must be at least 1")
-
-    capitol_raw = spec.get("capitol") or {}
-    if not isinstance(capitol_raw, dict):
-        raise KernelError("mission spec capitol must be a dict")
-    capitol_known = {"workflows", "allow_start", "allow_respond",
-                     "max_runs", "bind_scheduled"}
-    capitol_unknown = set(capitol_raw) - capitol_known
-    if capitol_unknown:
-        raise KernelError(
-            f"mission spec capitol has unknown field(s) "
-            f"{sorted(capitol_unknown)} — failing closed"
-        )
-    capitol: Dict[str, Any] = {}
-    if capitol_raw:
-        workflows = capitol_raw.get("workflows") or []
-        if not isinstance(workflows, (list, tuple)) or any(
-            not isinstance(item, str) or not item.strip()
-            for item in workflows
-        ):
-            raise KernelError(
-                "capitol.workflows must be a list of workflow id strings"
-            )
-        try:
-            max_runs = int(capitol_raw.get("max_runs", 3))
-        except (TypeError, ValueError):
-            raise KernelError("capitol.max_runs must be an integer")
-        if max_runs < 0:
-            raise KernelError("capitol.max_runs must not be negative")
-        capitol = {
-            "workflows": list(workflows),
-            "allow_start": bool(capitol_raw.get("allow_start", False)),
-            "allow_respond": bool(capitol_raw.get("allow_respond", False)),
-            "max_runs": max_runs,
-            "bind_scheduled": bool(capitol_raw.get("bind_scheduled", False)),
-        }
-        if capitol["allow_start"] and not capitol["workflows"]:
-            raise KernelError(
-                "capitol.allow_start requires a non-empty "
-                "capitol.workflows allowlist"
-            )
-        if capitol["bind_scheduled"] and not capitol["workflows"]:
-            raise KernelError(
-                "capitol.bind_scheduled requires a non-empty "
-                "capitol.workflows allowlist"
-            )
 
     fleet_raw = spec.get("fleet") or {}
     if not isinstance(fleet_raw, dict):
@@ -912,7 +876,7 @@ def normalize_spec(spec: Dict[str, Any],
 
     normalized: Dict[str, Any] = {
         "goal": goal,
-        "capitol": capitol,
+        **extra,
         "fleet": fleet,
         "review": review,
         "success_criteria": _str_list("success_criteria"),

@@ -22,7 +22,9 @@ client is the normative wire reference.
 
 Submodules are imported lazily (fleet convention): importing
 ``conch.capitol`` alone — as loading the plugin registrations does —
-pulls in nothing beyond this docstring. Import ``CapitolRuntime`` and
-the error types from :mod:`conch.capitol.client` /
-:mod:`conch.capitol.errors` directly.
+does not load the runtime. Import ``CapitolRuntime`` and the error types
+from :mod:`conch.capitol.client` / :mod:`conch.capitol.errors` directly.
 """
+
+#: The channel approval action shared by the registration and the session tool.
+REMOTE_START_KIND = "capitol_start"

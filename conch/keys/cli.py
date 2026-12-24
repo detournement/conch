@@ -274,9 +274,9 @@ def _required_ok(credentials: List[Credential], daemon_state: str) -> Tuple[bool
     """Exit-code rule: no required credential may be rejected or missing
     in the shell column, and — when the daemon is enabled and answering —
     the daemon must hold the same value for each required key. A service
-    that is unreachable (the local Capitol stack is down) or answers an
-    unexpected error is reported but does not make the run red: nothing
-    about the *credential* is known to be wrong."""
+    that is unreachable or answers an unexpected error is reported but
+    does not make the run red: nothing about the *credential* is known
+    to be wrong."""
     problems: List[str] = []
     daemon_flagged = False
     for c in credentials:
@@ -394,9 +394,14 @@ def cmd_required(ctx: Context, args) -> int:
     out = ctx.out
     out.say(out.c("1", "Credentials the active config needs (ask your key admin for these):"))
     for c in required:
-        how = "conch keys set " + c.env_name if c.env_name else (
-            "re-bootstrap (Capitol registry)" if c.service.startswith("capitol") else
-            ("conch keys migrate-mcp --apply" if c.service == "mcp-inline" else "configured in mcp.json"))
+        if c.env_name:
+            how = f"conch keys set {c.env_name}"
+        elif c.service == "mcp-inline":
+            how = "conch keys migrate-mcp --apply"
+        elif c.service == "mcp-server":
+            how = "configured in mcp.json"
+        else:
+            how = c.extra.get("setup_hint") or f"configured by {c.service}"
         state = out.c("1;32", "present") if c.present or c.service == "mcp-server" else out.c("31", "missing")
         out.say(f"  {c.name:<32} {state:<18} {'; '.join(c.consumers)}")
         out.say(f"  {'':<32} {out.c('2', how)}")

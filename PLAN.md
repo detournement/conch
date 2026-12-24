@@ -41,16 +41,16 @@ one model do not establish a general advantage.
    valid credentials before promoting models. Keep routing opt-in until
    measured gains hold without permission violations or false passes.
 
-### 1.2 — Model intelligence (unreleased)
+### 1.2 — Model intelligence
 
 Interactive `/routing` is opt-in. Manual selection stays the default.
-[Modes and configuration](README.md#intelligent-routing-unreleased-opt-in)
+[Modes and configuration](README.md#intelligent-routing-opt-in)
 cover private, economy, balanced, performance and custom profiles, the six
 roles, named registry endpoints, native providers, cached metadata, failure
 cooldowns and verified outcome counters. Local rules or an explicitly chosen
 Jev or OpenAI classifier determine role and effort; Conch authorizes routes.
 
-Before release, compare manual, local and separately authorized hosted
+Before promoting routing to the default, compare manual, local and separately authorized hosted
 classification on the same held-out tasks. Record role accuracy, verified
 completion, latency, total cost including decisions and errors, and the
 fraction of turns pinned or downgraded. Require zero unauthorized routes,
@@ -143,7 +143,166 @@ live routing proof.
    and a usable previous version after **every** failed upgrade. Publish
    matrix results and explicit skips; don’t promote `edge` on a gap.
 
+### Before Show HN — plugins that can extend the shell
+
+**An independent author should be able to build an integration as deep as
+Capitol without changing Conch.** Use one plugin system. Accept existing
+Claude Code plugins where their behavior can be reproduced, and expose a
+versioned Conch API for deeper integrations. A flow pack is workflow data
+a plugin can supply, not another installation format.
+
+#### What belongs where
+
+| Owner | Responsibilities |
+| --- | --- |
+| Conch core | Generic `/plan` steps, editing and worker assignment; sessions, models, durable jobs, local capture, permissions, approvals, credential storage and recovery. No vendor-specific planning rules. |
+| Works plugin | Capitol sign-in and credential checks, `/capitol`, `/compile`, Architecture Cards, procedure and workflow planning, materialization, approval handlers and run supervision. Capture supplies evidence; Works turns it into a Capitol process. |
+| eBay plugin | `/ebay`, listing drafts, media and folder intake, the `ebay-listing` flow pack and publish rules. Declare the Works capabilities required by the current backend. Installing Works alone must not enable eBay or grant publish access. |
+
+The [plugin manager and compatibility table](README.md#plugins)
+cover both authoring paths. `conch.plugins` owns the registry; checkouts
+and wheels start without either integration. The optional sources live in
+`conch/capitol` and `conch/ebay`. `/install works` uses the same installer.
+The [acceptance tests](#plugin-acceptance-tests) remain launch gates.
+
+#### One authoring and installation path
+
+1. **Load existing plugins unchanged.** Follow the [Claude Code manifest
+   reference](https://code.claude.com/docs/en/plugins/manifest-reference)
+   and [component layout](https://code.claude.com/docs/en/plugins/components).
+   Read `.claude-plugin/plugin.json` when present; support the standard
+   layout without it. Start with `skills/*/SKILL.md`, legacy `commands/*.md`,
+   `agents/*.md`, `.mcp.json` and `hooks/hooks.json`. Resolve declared paths
+   and `${CLAUDE_PLUGIN_ROOT}` inside the pinned plugin root. Preserve
+   `/plugin-name:command` names and distinguish equal names from different
+   sources. Keep standalone skills, MCP servers and Python `conch.plugins`
+   entry points usable together.
+2. **Show compatibility before enabling.** Accept a local directory, a
+   pinned Git source or an entry from a [Claude Code marketplace](https://code.claude.com/docs/en/plugin-marketplaces).
+   Inspect without running code. List the resolved source, version, digest,
+   dependencies, requested access and unsupported components. Publish a
+   tested compatibility table for fields, hook events, tool names and model
+   mappings. Never silently drop a required hook, weaken a restriction or
+   substitute a paid provider. Block incompatible activation with a reason.
+3. **Expose the same API to everyone.** Add an optional Conch-specific
+   descriptor alongside the Claude layout, not required edits to upstream
+   manifests. Define versioned registrations for commands and help, session
+   and mission tools, plan proposals and progress, capture and folder events,
+   remote channel intake, typed approval actions, credential checks and daemon
+   services. Let plugins declare dependencies by capability and API version.
+   Route every contribution through the same registry, including first-party
+   ones. A plugin may propose steps and report results; only Conch commits
+   plan changes and authorizes execution.
+4. **Make trust and removal explicit.** Provide `conch plugin` and `/plugin`
+   for inspect, install, list, enable, disable, update, rollback and uninstall.
+   Reject path escapes, dependency cycles and silent command overrides.
+   Never auto-enable code from a checkout or marketplace. Require explicit
+   trust before importing native Python: it has the host process's access,
+   not a sandbox. Run external hooks and servers with scoped credentials
+   and enforceable filesystem, network and execution limits, or refuse them.
+   Require fresh approval on expanded access. Stage updates atomically;
+   disabling stops new work and services without erasing user data.
+
+#### Plugin acceptance tests
+
+- In clean checkout, wheel, uv and pipx installs, use `/plan` and run a
+  local task without Capitol, eBay, private Git access or product credentials.
+  Verify the base distribution contains neither integration nor its assets.
+- Install an unmodified, pinned third-party Claude Code plugin beside a
+  public example built outside this repo. The example must add a command,
+  propose a plan, request approval, run a job and resume after a restart
+  using only documented APIs. Demonstrate this on a fresh machine for Show HN.
+- Install Works, then eBay. Verify that only the expected capabilities
+  appear, drafts cannot publish without approval, and approvals bind the
+  sender, thread, plugin version and exact payload. Reject replay and stale
+  approvals after upgrades. Preserve existing configuration and resumable
+  work; block unsafe removal while dependents or active jobs still need it.
+- Exercise permission denial, an unsupported required hook, a broken plugin
+  and a failed upgrade. Restore the prior version, then remove both plugins
+  in dependency order. Core planning and unrelated plugins must still work,
+  with no dangling commands, tools, credential requests or daemon services.
+
+### Before Show HN — feedback that changes the next run (in progress)
+
+`/feedback` finds candidate instructions, proposes a
+reviewable change, checks the original example when available and retrieves
+approved guidance on matching tasks. Project, personal and plugin preferences
+support review and undo. Named tool prerequisites gate execution. Text
+assertions measure replies, not real-world results; `/feedback stats`
+separates repeated corrections, passes, blocked attempts and regressions.
+See [the workflow](README.md#correcting-a-runbook).
+
+Offline report export is local, not upstream submission. The following are
+launch criteria, not measured performance on a production replay corpus.
+
+**A correction should fix today's task and, when the user wants, improve
+the instructions Conch follows tomorrow.** This belongs in plain Conch.
+Plugins can supply meaningful checkpoints and editable procedure targets,
+but collecting feedback must not require a plugin, an account or telemetry.
+
+1. **Make work legible.** On `/activity`, `/plan` and a job's detail view,
+   show the current step and owner, last progress and time, what is waiting
+   on whom, cost when metered (otherwise “unknown”), and the next safe
+   action. Show pause, redirect, stop, retry or resume only when available.
+   Separate proposed, approved, executed and verified. A failure should say
+   what changed, what didn't, and how to recover without duplicating an effect.
+2. **Accept feedback where it happens.** Let the user mark a response,
+   tool result, worker proposal, plan step or completed run as helpful,
+   wrong or blocked. Accept a plain-language correction inline or through
+   `/feedback` on the last result or a chosen ID. Include “what should have
+   happened?” and “keep doing this” without forcing a survey. Allow
+   corrections on a resumed conversation. Show which item received the
+   feedback. A correction can revise remaining work; it is not approval
+   to rerun a command, spend money, publish or change future instructions.
+3. **Offer a concrete fix.** Distinguish “this time only” (default), a
+   personal preference, a project instruction, a skill, a runbook, a
+   plugin procedure, and a Conch bug. Locate the actual source used by
+   the run. Prefer a check, test or automation that prevents recurrence
+   over adding more prose. For a procedure change propose the smallest
+   diff to a named step, with the triggering example, scope, owner,
+   verification command and rollback. Let the user edit, apply or dismiss
+   it. If there's no writable source, offer a local override or an
+   exportable patch for the maintainer; never edit an installed snapshot.
+4. **Verify and remember deliberately.** Recheck the target revision
+   before writing, preserve unrelated edits and use normal file permissions
+   and review. Run the relevant check or a side-effect-free walkthrough.
+   Show the result, resulting revision, and undo. Record provenance and
+   surface the changed instruction on the next matching task, not in
+   unrelated projects. Consolidate duplicates, flag contradictory guidance,
+   and support listing, editing, forgetting and reverting accepted changes.
+   Rejection, silence, tool output and model guesses are not standing rules.
+5. **Close the loop with authors.** Store private, credential-checked
+   feedback locally, separate from chat and shared memory. A bug report
+   can include Conch version, plugin name/version/digest, stage, error
+   class and minimal reproduction. Exclude raw prompts, outputs, paths,
+   environment, secrets and customer data by default. Preview and edit
+   the exact payload and destination before any export or submission.
+   Keep reports usable offline. Track issue, fix and retest against the
+   original example. No automatic uploads or background inference.
+
+#### Feedback acceptance tests
+
+- Tell Conch “check inventory before drafting, not after” on a failed step.
+  Correct the current plan without repeating a completed effect. Choose
+  “update runbook”, review a one-step diff, apply and verify it. Restart:
+  the next matching run uses that revision, a different project does not,
+  and undo restores the prior behavior without discarding unrelated edits.
+- Decline the suggestion, edit the target concurrently, revoke a plugin,
+  or fail verification. No silent overwrite, stale approval, repeated
+  side effect or success claim. Recover the pending feedback after restart.
+- Report a broken plugin with a seeded secret offline. Demonstrate a
+  useful redacted report, zero outbound traffic until explicit submission,
+  and deletion. Confirm that a plain installation supports the same flow.
+- Measure repeat corrections per task, time from correction to verified
+  fix, successful reuse, reversions and regressions on local replay cases.
+  Count unresolved and rejected suggestions separately; acceptance alone
+  is not evidence that an instruction improved the outcome.
+
 ### Subsequent milestones
+
+The 1.3–1.5 workstreams shipped together in v1.1.1. See [team controls](README.md#persistent-teams),
+[scoped memory](README.md#conversations-memory-and-context), the [typed SDK](README.md#author-a-native-plugin)
+and [editor protocol](README.md#editor-connections) for supported boundaries.
 
 - **1.3 — Agent teams.** Persistent specialists, typed results, direct
   messaging, live steering, pause/reassign/resume and independent review.
@@ -152,10 +311,12 @@ live routing proof.
 - **1.4 — Memory and context.** Branchable session tree and semantic search;
   separate session, project, personal and operational memory. Retrieve only
   relevant context. Keep provenance, detect conflicts, expire stale facts and
-  allow correction, export, deletion and local embeddings.
-- **1.5 — Developer platform.** Stable Python SDK, JSON-RPC and ACP editor
-  connections. Package tools, commands, agents, providers, themes, context
-  strategies and workflows with explicit permissions and trust boundaries.
+  allow correction, export, deletion and local embeddings. Reuse the
+  [feedback review and undo flow](README.md#correcting-a-runbook)
+  for durable changes.
+- **1.5 — Developer platform.** Stabilize the public plugin SDK introduced
+  before Show HN. Extend it to providers, themes and context strategies;
+  add JSON-RPC and ACP editor connections. Keep one permission model.
 - **1.6 — Autonomous execution.** Unify durable missions, checkpoints, fleet
   scheduling, remote approval and outage recovery. Isolate file access,
   commands and worker checks together. Turn repeat successes into reviewed,
@@ -826,27 +987,16 @@ payload/version matching is provable; adopted assets remain protected on
 rollback. Procedure-linked schedules remain disabled because current Capitol
 starts/schedules address workflow ids rather than immutable versions.
 
-The packaging phase turns the private history-filtered `conch-works` seed into
-an optional `conch-works` 0.7.x distribution depending on
-`conch-shell>=0.7,<0.8`. It uses a `conch.plugins` entry point and a separate
-`conch_works` top-level package so uninstall cannot remove or overlap shell
-files. The public monorepo remains the immediate canonical source while a
-deterministic export/check script prevents drift. Source checkouts retain the
-bundled compatibility plugin; installed shell-only environments do not
-activate Works. `/install works` installs into the current uv/pipx/venv
-environment from a package-spec override or private GitHub SSH, stores only
-credential environment-variable references, and reports absent,
-installed-unconfigured, configured, or healthy. The bundled compatibility tree
-must not be removed from the public edge artifact until shell-only,
-shell+Works, and uninstall E2E gates remain green.
+The private `conch-works` 0.7.x distribution and automatic checkout
+activation were an earlier packaging experiment. They are superseded by
+the explicit, pinned plugin installer above.
 
 **Explicit follow-ups:** Capitol still needs version-addressed workflow starts
 and schedules before non-shadow promotion can be unambiguous; Procedure health
 is an operational overlay rather than immutable SOP content; Procedure
 accreditation remains explicit human/admin work and is not exposed as a Conch
 mutation; workflow updates remain blocked until `persist_prior_version`
-rollback is implemented and proven. Removing bundled `conch.capitol` from the
-shell distribution is a later packaging cutover, not part of this transition.
+rollback is implemented and proven.
 
 ---
 

@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from conch.capitol.channel_flow import ChannelListingFlow
+from conch.ebay.channel_flow import ChannelListingFlow
 from conch.capitol.errors import CapitolError
 from conch.capitol.packs.state import PackState
 

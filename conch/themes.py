@@ -8,19 +8,23 @@ NO_COLOR/TERM=dumb retain emphasis and selection without specifying any colors.
 from __future__ import annotations
 
 import os
+from collections import ChainMap
+from dataclasses import asdict
 from functools import lru_cache
 
 from prompt_toolkit.styles import Style
 
+from . import plugins
 
-SCHEMES = {
+
+SCHEMES = ChainMap({
     "default": "Conch's original colors on your terminal background",
     "dark": "High-contrast dark background with cool accents",
     "light": "White background with dark, readable accents",
     "dracula": "Dracula's dark purple background and bright accents",
     "solarized": "Solarized dark with blue-green and warm accents",
     "monochrome": "Terminal-native text with emphasis, without colors",
-}
+}, plugins.ExtensionMap("theme", lambda entry: entry[0]))
 
 # Palette entries describe meaning, not individual panels. Every panel consumes
 # the same class mapping below, so an error or selection always looks the same.
@@ -70,12 +74,22 @@ def current_scheme(config: dict) -> str:
 def style_for(name: str) -> Style:
     """Resolve a scheme without changing config; environment overrides win."""
     name = current_scheme({"colorscheme": name})
-    return _style_for("monochrome" if colors_disabled() else name)
+    if colors_disabled():
+        return _style_for("monochrome")
+    if plugins.is_plugin_id(name):
+        entry = plugins.extension("theme", name)
+        return _style_for(name, entry[1]) if entry else _style_for("default")
+    return _style_for(name)
 
 
-@lru_cache(maxsize=len(SCHEMES))
-def _style_for(name: str) -> Style:
-    palette = _PALETTES.get(name, {})
+@lru_cache(maxsize=32)
+def _style_for(name: str, theme=None) -> Style:
+    # Cache the immutable palette, not just a name whose owner can be revoked.
+    if theme:
+        palette = asdict(theme)
+        palette["base"] = f"fg:{palette.pop('foreground')} bg:{palette.pop('background')}"
+    else:
+        palette = _PALETTES.get(name, {})
 
     def semantic(role: str, emphasis: str = "") -> str:
         return " ".join(part for part in (emphasis, palette.get(role, "")) if part)

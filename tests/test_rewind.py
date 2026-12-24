@@ -94,11 +94,18 @@ class RewindTests(_RepoCase):
     def test_deleting_saved_map_keeps_fork_and_shared_checkpoints(self):
         self.turn("one", lambda: self.app.write_text("one"))
         fork = self.manager.fork(self.conv)
-        self.rw.inherit(self.conv.id, fork.id)
+        self.rw.inherit(self.conv, fork)
         self.assertTrue(Rewind.delete_saved(self.conv.id))
         with self.assertRaisesRegex(ValueError, "Missing"):
             self.confirmed("code")
         self.assertEqual(self.rw.preview(fork, 1, "code").plan.changes[0].path, "app.py")
+
+    def test_partial_branch_does_not_inherit_a_later_repeat(self):
+        self.turn("again")
+        self.turn("again", lambda: self.app.write_text("later"))
+        fork = self.manager.fork(self.conv, turn=1)
+        self.rw.inherit(self.conv, fork)
+        self.assertEqual(self.rw.turns(fork)[0].record, self.rw.turns(self.conv)[0].record)
 
     def test_unrelated_edit_to_same_path_between_turns_is_not_undone(self):
         self.turn("one", lambda: self.app.write_text("one"))

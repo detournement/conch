@@ -103,7 +103,10 @@ class ActivityPanel:
             info = f"Lines {self.offset + 1}–{min(len(self.lines), self.offset + self.page_size)}/{len(self.lines)}"
         else:
             info = clip(event.result, max(1, width - 2)) or "(no output)"
+        progress = f"{event.recorded_at} · {event.status} · cost: unknown · owner: {event.name}"
         return [_highlight(_fit(" " + info, width), "class:failed" if event.failed else "class:muted", self.pattern),
+                [("class:muted", _fit(" " + progress, width))],
+                [("class:muted", _fit(" " + event.next_action, width))],
                 [("class:current", _fit(" " + action, width))]]
 
     def _body(self, width, height):
@@ -179,7 +182,7 @@ class ActivityPanel:
             Window(_Pane(self._header), height=1),
             ConditionalContainer(self.search, editing),
             body,
-            Window(_Pane(self._details), height=2),
+            Window(_Pane(self._details), height=4),
             Window(_Pane(self._footer), height=1),
         ])
 

@@ -24,6 +24,7 @@ from pathlib import Path
 
 from tests import capitol_live_support as live
 from tests.compiler_fixtures import candidate_card
+from tests.compiler_fixtures import enable_compiler as setUpModule  # noqa: F401
 
 
 class TestCompilerLiveProof(unittest.TestCase):

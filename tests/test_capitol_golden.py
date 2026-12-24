@@ -26,6 +26,14 @@ from tests.capitol_golden_scenarios import (
 )
 
 
+def setUpModule():
+    from tests.plugin_support import enabled
+
+    context = enabled("works", "ebay")
+    context.__enter__()
+    unittest.addModuleCleanup(context.__exit__, None, None, None)
+
+
 class GoldenEquivalenceTests(unittest.TestCase):
     maxDiff = None
 

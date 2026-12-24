@@ -10,7 +10,7 @@
     },
     {
       "channel": "slack",
-      "text": "Draft r1 \u2014 Used Reference Book with Light Shelf Wear\n  Price 19.95 USD \u00b7 Category 377 \u00b7 Condition USED_GOOD \u00b7 Qty 1\n  Photos 1 \u00b7 Hash \u2026<sha-1-tail>\n  About: An honest sandbox test listing.\nPublish approval needed [#1]:\n  \u2022 channel auto-publish is off (set ebay_channel_auto_publish=true to publish within caps automatically)\nChallenge: POST r1 <sha-1-tail>\nReply 'approve 1' to publish to the eBay sandbox, 'deny 1' to stop, or reply with feedback to revise the draft (which voids this approval).",
+      "text": "Draft r1 \u2014 Used Reference Book with Light Shelf Wear\n  Price 19.95 USD \u00b7 Category 377 \u00b7 Condition USED_GOOD \u00b7 Qty 1\n  Photos 1 \u00b7 Hash \u2026<sha-1-tail>\n  About: An honest sandbox test listing.\nPublish approval needed [#1]:\nChallenge: POST r1 <sha-1-tail>\nReply 'approve 1' to publish to the eBay sandbox, 'deny 1' to stop, or reply with feedback to revise the draft (which voids this approval).",
       "thread_id": "100.0"
     },
     {
@@ -75,7 +75,7 @@
           "media": [
             {
               "artifact_id": "promoted-0",
-              "digest": "<sha-2>",
+              "digest": "<sha-3>",
               "order": 0
             }
           ],
@@ -137,6 +137,8 @@
           "kind": "ebay_publish",
           "payload": {
             "draft_hash": "<sha-1>",
+            "effect_digest": "<sha-2>",
+            "effect_nonce": "<nonce-1>",
             "revision": 1,
             "session_id": "slack-59f9719d90485b69",
             "thread_key": "slack:100.0"
@@ -146,7 +148,7 @@
           "timeout": 60
         }
       },
-      "reply": "Draft r1 \u2014 Used Reference Book with Light Shelf Wear\n  Price 19.95 USD \u00b7 Category 377 \u00b7 Condition USED_GOOD \u00b7 Qty 1\n  Photos 1 \u00b7 Hash \u202640e46afe96d7\n  About: An honest sandbox test listing.\nPublish approval needed [#1]:\n  \u2022 channel auto-publish is off (set ebay_channel_auto_publish=true to publish within caps automatically)\nChallenge: POST r1 40e46afe96d7\nReply 'approve 1' to publish to the eBay sandbox, 'deny 1' to stop, or reply with feedback to revise the draft (which voids this approval)."
+      "reply": "Draft r1 \u2014 Used Reference Book with Light Shelf Wear\n  Price 19.95 USD \u00b7 Category 377 \u00b7 Condition USED_GOOD \u00b7 Qty 1\n  Photos 1 \u00b7 Hash \u202640e46afe96d7\n  About: An honest sandbox test listing.\nPublish approval needed [#1]:\nChallenge: POST r1 40e46afe96d7\nReply 'approve 1' to publish to the eBay sandbox, 'deny 1' to stop, or reply with feedback to revise the draft (which voids this approval)."
     },
     {
       "action": "approve 1",
@@ -278,7 +280,7 @@
               "media": [
                 {
                   "artifact_id": "promoted-0",
-                  "digest": "<sha-2>",
+                  "digest": "<sha-3>",
                   "order": 0
                 }
               ],

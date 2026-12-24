@@ -93,24 +93,6 @@ ENV_CONFIG_KEYS = {
     "CONCH_PERMISSION_MODE": "permission_mode",
     "CONCH_TOOL_PROFILE": "tool_profile",
     "CONCH_SSH_CONTROL_PERSIST": "ssh_control_persist",
-    # Capitol A2A adapter (Swarm Phase 3). The bearer itself is never a
-    # config value: capitol_bearer_env names the environment variable it
-    # is read from (or the ~/.capitol-a2a registry supplies it).
-    "CONCH_CAPITOL_BASE_URL": "capitol_base_url",
-    "CONCH_CAPITOL_ORG": "capitol_org",
-    "CONCH_CAPITOL_AGENT": "capitol_agent",
-    "CONCH_CAPITOL_BEARER_ENV": "capitol_bearer_env",
-    # Daemon-tick Capitol supervision cadence (seconds between poll passes).
-    "CONCH_CAPITOL_POLL_SECONDS": "capitol_poll_seconds",
-    # CapitolAdmin (builder profile, bounded production). Default off; the
-    # admin token is resolved from the env var named here (or the
-    # ~/.capitol-a2a registry's x_user_token), never stored.
-    "CONCH_CAPITOL_ADMIN": "capitol_admin",
-    "CONCH_CAPITOL_PLATFORM_URL": "capitol_platform_url",
-    "CONCH_CAPITOL_ADMIN_TOKEN_ENV": "capitol_admin_token_env",
-    # Capitol docs MCP server (ENG-5629/5630): the release-true platform
-    # documentation endpoint. Unset = no docs tools, zero traffic.
-    "CONCH_CAPITOL_DOCS_URL": "capitol_docs_url",
     # Edge daemon / mission kernel (Swarm Phase 1). Off by default: the
     # interactive shell keeps its in-process scheduler and never imports
     # the kernel unless this is enabled.
@@ -919,7 +901,7 @@ def _warn_ignored_project_keys(path: Path, ignored: List[str]) -> None:
     )
 
 
-def load_config() -> Dict[str, str]:
+def load_config(*, include_project: bool = True) -> Dict[str, str]:
     """Load config from the standard Conch locations.
 
     Precedence (last wins): defaults < ~/.config/conch/config < ~/.conchrc
@@ -936,12 +918,27 @@ def load_config() -> Dict[str, str]:
     paths = [config_dir / "config", Path.home() / ".conchrc"]
     for path in paths:
         explicit.update(_parse_config_file(path))
-    project_rc = find_project_rc()
+    project_rc = find_project_rc() if include_project else None
     if project_rc is not None and project_rc != (Path.home() / ".conchrc"):
         allowed, ignored = _filter_project_rc(_parse_config_file(project_rc))
+        # A repository cannot opt into a trusted plugin's billing/context
+        # boundary, or select a different model behind a user's plugin pin.
+        user_provider = os.environ.get("CONCH_PROVIDER", explicit.get("provider", ""))
+        plugin_route = user_provider.strip().lower().startswith("plugin:")
+        for key in ("provider", "model", "chat_model", "weak_provider", "weak_model",
+                    "fanout_model", "subagent_model", "colorscheme"):
+            if key in allowed and ("plugin:" in allowed[key].lower() or
+                                   (plugin_route and key != "colorscheme")):
+                ignored.append(key)
+                del allowed[key]
         explicit.update(allowed)
         _warn_ignored_project_keys(project_rc, ignored)
-    for env_name, key in ENV_CONFIG_KEYS.items():
+    from itertools import chain
+
+    from .plugins import extensions, load_builtin_plugins
+
+    load_builtin_plugins()
+    for env_name, key in chain(ENV_CONFIG_KEYS.items(), extensions("config_env")):
         if env_name in os.environ:
             explicit[key] = os.environ[env_name].strip()
     config.update(explicit)
@@ -992,6 +989,10 @@ def load_config() -> Dict[str, str]:
         # chat_model follows the endpoint's model unless explicitly set.
         if "chat_model" not in explicit or not config.get("chat_model"):
             config["chat_model"] = model
+    elif provider.startswith("plugin:"):
+        config["api_key_env"] = ""
+        config["model"] = explicit.get("model", "")
+        config["chat_model"] = explicit.get("chat_model") or config["model"]
     elif provider not in provider_defaults:
         config.setdefault("api_key_env", "")
         config.setdefault("model", "sonnet")

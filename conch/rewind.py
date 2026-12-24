@@ -169,9 +169,12 @@ class Rewind:
             return False
         return True
 
-    def inherit(self, parent_id, child_id):
-        rows = _records(parent_id)
-        return not rows or _store(child_id, rows)
+    def inherit(self, parent, child):
+        # Resolve against the full parent first. Looking up a repeated prompt
+        # in the truncated branch could select a later, unrelated checkpoint.
+        rows = [t.record for t in self.turns(parent)
+                if t.index < len(child.messages) and t.record is not None]
+        return not rows or _store(child.id, rows)
 
     def turns(self, conversation) -> List[Turn]:
         rows = _records(conversation.id)

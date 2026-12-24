@@ -59,6 +59,30 @@ class TimelineCase(unittest.TestCase):
         self.assertIn("#5", self.history.describe("again"))
         self.assertIn("assertion failed", self.history.latest(errors=True))
 
+    def test_progress_and_feedback_follow_the_selected_result_not_group_or_turn(self):
+        self.read("old")
+        self.history.clear()
+        self.shell("publish", "network failure", True)
+        self.read("one")
+        self.read("two")
+        panel = ActivityPanel(self.history)
+
+        def details():
+            return "\n".join("".join(text for _, text in line) for line in panel._details(80, 4))
+
+        self.assertIn("/feedback wrong @tool:4", details())
+        panel._enter()
+        panel._move(2)
+        self.assertIn("/feedback wrong @tool:3", details())
+        self.assertNotIn("verified", details())
+        panel._move(1)
+        self.assertRegex(details(), r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d · failed")
+        for text in ("partial effects", "cost: unknown", "/feedback wrong @tool:2"):
+            self.assertIn(text, details())
+            self.assertIn(text, self.history.describe("publish"))
+        self.assertIn("owner: local_shell", details())
+        self.assertEqual(self.history.latest(errors=True), "network failure")
+
     def test_stateful_cells_never_become_shell_commands(self):
         args = {"interpreter": "python", "command": "print('not a shell command')"}
         self.history.record("local_shell", args, "result", False)

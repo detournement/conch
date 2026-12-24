@@ -35,6 +35,7 @@ from conch.kernel.patterns import (
 from conch.kernel.store import MissionStore
 
 from tests.compiler_fixtures import candidate_card, fake_discovery
+from tests.compiler_fixtures import enable_compiler as setUpModule  # noqa: F401
 
 CONFIG = {"capture_enabled": "true", "capture_browser": "true"}
 

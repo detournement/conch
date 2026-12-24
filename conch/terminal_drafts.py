@@ -9,6 +9,7 @@ import stat
 import tempfile
 from pathlib import Path
 
+from .multiline import private_command
 from .secretguard import credential_findings
 
 
@@ -24,7 +25,7 @@ _SENSITIVE = re.compile(
 def private_text(text: str) -> bool:
     # Restored queue entries or a failed provider preflight can contain a
     # previously assembled shell payload, even if the user didn't type '!'.
-    return (text.lstrip().startswith('!') or 'Shell command:' in text
+    return (bool(private_command(text)) or text.lstrip().startswith('!') or 'Shell command:' in text
             or bool(_SENSITIVE.search(text)) or bool(credential_findings(text)))
 
 

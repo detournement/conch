@@ -12,7 +12,7 @@ Sources, in the order the precedence rule weighs them (see
   and "this export shadows the saved key" are both decidable;
 * ``~/.config/conch/mcp.json`` — ``${NAME}`` references (good) and
   inline secrets (flagged; ``conch keys migrate-mcp`` moves them);
-* product credential providers (the Capitol registry bearers).
+* active plugins' credential providers.
 
 Values are read only to fingerprint them and to hand them to the live
 verifiers; nothing here formats a value into any string.
@@ -386,11 +386,6 @@ class InventoryBuilder:
 
     def _declare_components(self) -> None:
         config = self.config
-        status_url = str(config.get("status_page_url") or "").strip()
-        if status_url:
-            env = str(config.get("status_page_token_env") or "CONCH_STATUS_WRITE_TOKEN").strip()
-            self.declare(env, "status", f"status page {status_url} (write token)", required=True,
-                         extra={"url": status_url})
         backend = str(config.get("exec_backend") or "local").strip().lower()
         e2b_env = str(config.get("e2b_api_key_env") or "E2B_API_KEY").strip()
         if backend == "e2b":
@@ -516,7 +511,10 @@ class InventoryBuilder:
                 required=bool(entry.get("required")),
             )
             credential.notes.extend(entry.get("notes") or [])
-            credential.extra["plugin_verify"] = entry.get("verify")
+            if entry.get("verify_value"):
+                credential.extra["plugin_verify_value"] = entry["verify_value"]
+            elif entry.get("verify"):
+                credential.extra["plugin_verify"] = entry["verify"]
             return
         credential = Credential(
             name=name, env_name="", service=str(entry.get("service") or "plugin"),
@@ -525,8 +523,8 @@ class InventoryBuilder:
             effective_fp=str(entry.get("fingerprint") or ""),
             notes=list(entry.get("notes") or []), verify=entry.get("verify"),
         )
-        if credential.effective.startswith("registry:"):
-            credential.effective = f"capitol registry ({credential.effective[len('registry:'):]})"
+        if entry.get("setup_hint"):
+            credential.extra["setup_hint"] = str(entry["setup_hint"])
         key = name
         suffix = 2
         while key in self.by_name:

@@ -40,6 +40,14 @@ from conch.policy import register_required_policy, unregister_required_policy
 from tests.test_capitol_client import AGENT, BEARER, ORG, FakeGateway, _event
 
 
+def setUpModule():
+    from tests.plugin_support import enabled
+
+    context = enabled("works")
+    context.__enter__()
+    unittest.addModuleCleanup(context.__exit__, None, None, None)
+
+
 def _hitl_event(sequence, request_id, *, kind="intervention",
                 node_id="node-hitl", prompt="Continue this run?"):
     data = {"request_id": request_id, "prompt": prompt}

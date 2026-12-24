@@ -315,6 +315,14 @@ class HistoryTests(unittest.TestCase):
             self._items(), ["first" + multiline.HISTORY_NEWLINE_MARK + "second"]
         )
 
+    def test_feedback_is_not_recallable_even_after_readline_auto_add(self):
+        readline.add_history("keep")
+        for command in ("  /Feedback wrong internal note", "/memory add session private",
+                        "/agents send j2 private", "/subagents profile guide private", "/remember private"):
+            readline.add_history(command)
+            multiline.record_history_entry(1, command)
+            self.assertEqual(self._items(), ["keep"])
+
     def test_single_line_auto_add_left_untouched(self):
         readline.add_history("hello")
         multiline.record_history_entry(0, "hello")

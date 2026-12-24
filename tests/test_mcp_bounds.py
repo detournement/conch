@@ -21,6 +21,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from tests.plugin_support import enabled
 from conch import mcp as mcp_mod
 from conch.mcp import (
     HttpMcpClient,
@@ -375,6 +376,7 @@ class TestMcpJsonTimeoutOptions(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._clients({"docs": {"type": "http", "url": "http://h/mcp", "timeout": 0}})
 
+    @enabled("works")
     def test_configured_server_names_needs_no_process(self):
         servers = {
             "fs": {"command": "/definitely/not/installed"},

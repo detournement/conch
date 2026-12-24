@@ -23,6 +23,15 @@ from conch.tooling import (
 )
 
 
+from tests.plugin_support import enabled
+
+
+def setUpModule():
+    works = enabled("works")
+    works.__enter__()
+    unittest.addModuleCleanup(works.__exit__, None, None, None)
+
+
 SKILL_MD = """---
 name: deploy-check
 description: Verify a deployment is healthy

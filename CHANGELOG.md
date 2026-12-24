@@ -9,7 +9,33 @@ Releases before 0.6.0 predate this changelog.
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-24
+
 ### Added
+
+- `conch plugin browse` and `/plugin browse` search the public
+  [Conch directory](https://github.com/detournement/conch-plugins) on demand.
+  Results include commit-pinned inspection commands. Browsing never enables code.
+
+- `/feedback` finds likely instructions, previews a correction and rechecks it.
+  Approved guidance can match future tasks by project, plugin or personal
+  scope. Tool-order checks can prevent out-of-order calls; `/feedback stats`
+  distinguishes reuse, regressions and unknown outcomes from file changes.
+  Includes undo, offline issue reports and progress and recovery views.
+- Persistent specialist teams, typed results, messaging and steering,
+  checkpoint recovery, independent review and verified patch dependencies
+  and conflict resolution under `/agents`.
+- `/tree`, turn-specific `/fork`, local semantic search and `/memory` for
+  scoped, reviewable facts with provenance, expiry, export and undo.
+- Typed plugin SDK v1 provider, theme and context-ranking extensions.
+  `conch acp` and `conch rpc` serve permission-gated editor sessions over stdio.
+- `conch plugin` and `/plugin` for inspected, explicitly trusted snapshots,
+  Claude-style prompt plugins and native integrations with resumable plan jobs.
+  Unsupported executable hooks and plugin MCP servers block activation.
+- Works and eBay are now opt-in plugins, not part of the base distribution.
+  Existing configuration is retained. Enable Works for `/compile` and
+  `/capitol`, then eBay for `/ebay`. Channel and folder publication always
+  requires approval, even with legacy automatic publishing settings.
 
 - Read-only install preflight, staged self-updates, `conch update --rollback`
   and a standalone recovery command for broken launchers. Checkout updates
@@ -986,6 +1012,7 @@ Releases before 0.6.0 predate this changelog.
   values in place of private deployment identifiers, and the live-test org
   id is now supplied by the environment rather than a hardcoded default.
 
+[1.1.1]: https://github.com/detournement/conch/releases/tag/v1.1.1
 [1.1.0]: https://github.com/detournement/conch/releases/tag/v1.1.0
 [1.0.9]: https://github.com/detournement/conch/releases/tag/v1.0.9
 [1.0.8]: https://github.com/detournement/conch/releases/tag/v1.0.8

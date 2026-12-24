@@ -9,18 +9,38 @@ load the adapter and the shell-first invariant holds.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 from ..plugins import (
-    register_folder_handler,
     Component,
     SlashCommand,
     register_component,
     register_credential_provider,
+    extensions,
     register_daemon_service,
+    register_extension,
     register_mission_tool_provider,
     register_session_tool_provider,
+    register_skill_directory,
     register_slash_command,
+)
+from . import docs_plugin, mission_plugin, remote_plugin  # noqa: F401
+
+
+# Only the names of credential environment variables are configuration.
+for key in (
+    "capitol_base_url", "capitol_org", "capitol_agent", "capitol_bearer_env",
+    "capitol_poll_seconds", "capitol_admin", "capitol_platform_url",
+    "capitol_admin_token_env", "capitol_docs_url",
+):
+    register_extension("config_env", f"CONCH_{key.upper()}", key)
+
+register_skill_directory("works", lambda: Path(__file__).parent / "skills_data")
+register_extension(
+    "tool_hint", "capitol_control",
+    "the Capitol runtime tool: `/install works`, then set capitol_base_url "
+    "(+ capitol_org, capitol_agent) in the conch config and restart conch",
 )
 
 
@@ -155,24 +175,13 @@ class CapitolDaemonService:
 
 
 # ---------------------------------------------------------------------------
-# Slash commands: /ebay, /capitol, /compile (dispatcher seam).
+# Slash commands: /capitol and /compile.
 # ---------------------------------------------------------------------------
-
-def _run_ebay(arg: str, config: dict):
-    # eBay pilot (Capitol A2A): deterministic driver, no model in the
-    # loop — imported lazily so sessions without Capitol config pay
-    # nothing at startup. The flow itself is the ebay-listing flow pack
-    # run by the generic engine (conch.capitol.packs).
-    from .ebay import run_ebay_command
-
-    run_ebay_command(arg, config)
-    return None
-
 
 def _run_capitol(arg: str, config: dict):
     # Generic Capitol control surface (A2Actrl parity): runtime reads
     # and steering over CapitolRuntime, gated admin over CapitolAdmin,
-    # and the flow-pack surface — imported lazily like /ebay.
+    # and the flow-pack surface.
     from .commands import run_capitol_command
 
     run_capitol_command(arg, config)
@@ -199,10 +208,10 @@ def _component_status(config: dict) -> str:
         for key in ("capitol_base_url", "capitol_org", "capitol_agent")
     ):
         return (
-            "source module present, installed-unconfigured — "
+            "installed-unconfigured — "
             "/install works to connect a Capitol org"
         )
-    return (f"healthy (source module) — {config.get('capitol_org') or '?'} at"
+    return (f"healthy — {config.get('capitol_org') or '?'} at"
             f" {config.get('capitol_base_url')}")
 
 
@@ -280,160 +289,6 @@ register_component(Component(
 ))
 
 
-# ---------------------------------------------------------------------------
-# Component: /install capture (capture → cards/plans/workflows).
-# ---------------------------------------------------------------------------
-
-def _capture_enabled(config: dict) -> bool:
-    from ..config import get_bool
-
-    return get_bool(config, "capture_enabled", False)
-
-
-def _capture_status(config: dict) -> str:
-    if not _capture_enabled(config):
-        return ("disabled — /install capture enables capture→card"
-                " drafting")
-    sources = ["sessions", "missions", "shell history"]
-    if str(config.get("capture_email_folder") or "").strip():
-        sources.append(
-            f"email ({config['capture_email_folder']})"
-        )
-    from ..config import get_bool
-
-    if get_bool(config, "capture_browser", False):
-        from ..kernel.browser_capture import handshake_line
-
-        sources.append(f"browser ({handshake_line()})")
-    line = "enabled — sources: " + ", ".join(sources)
-    if not get_bool(config, "capture_browser", False):
-        line += "; browser off (/install capture browser)"
-    return line
-
-
-def _capture_browser_setup(config: dict) -> None:
-    """``/install capture browser``: write the native-host manifests,
-    enable the gates, print the load-unpacked instructions, and show
-    the extension → host → kernel handshake status."""
-    from ..config import set_config_values
-    from ..kernel.browser_capture import (
-        EXTENSION_ID,
-        BrowserEventRejected,
-        handshake_line,
-        install_extension_files,
-        install_native_host,
-    )
-
-    print(
-        "\n  \033[1mBrowser capture\033[0m — the satellite extension"
-        " records DOM interaction\n  (semantic clicks, navigation, form"
-        " submits by field NAME only, copy\n  events without content) on"
-        " origins you explicitly allowlist, and\n  nothing else. Events"
-        " travel over browser-sanctioned native messaging\n  (stdio — no"
-        " listening ports), are secretguard-scrubbed by the host,\n  and"
-        " land only in your local kernel journal."
-    )
-    try:
-        extension_path = install_extension_files()
-        outcome = install_native_host(
-            str(config.get("capture_browser_extension_id") or "")
-        )
-    except BrowserEventRejected as exc:
-        print(f"\n  \033[31m{exc}\033[0m\n")
-        return
-    updates = {"capture_enabled": "true", "capture_browser": "true"}
-    path = set_config_values(updates)
-    config.update(updates)
-    if outcome["written"]:
-        print("\n  \033[1;32m✓ Native host manifest written\033[0m"
-              f" \033[2m(host: {outcome['command']})\033[0m")
-        for browser, manifest in sorted(outcome["written"].items()):
-            print(f"    {browser:<9} {manifest}")
-    else:
-        print("\n  \033[33mNo Chromium-family browser profile found\033[0m"
-              " \033[2m(Chrome/Chromium/Brave/Edge) — install one and"
-              " re-run /install capture browser.\033[0m")
-    if outcome["skipped"]:
-        print(f"    \033[2mskipped (not installed):"
-              f" {', '.join(outcome['skipped'])}\033[0m")
-    print(f"\n  \033[1;32m✓ Extension files installed\033[0m"
-          f" \033[2m(stable copy — survives conch upgrades; re-run this"
-          " step after upgrading to refresh it)\033[0m\n"
-          f"    {extension_path}")
-    print(
-        "\n  \033[1mOne manual step left — load the extension (once per"
-        " browser):\033[0m\n"
-        "    1. Open chrome://extensions and enable Developer mode.\n"
-        "    2. Click \"Load unpacked\" and pick:\n"
-        f"       {extension_path}\n"
-        f"    3. The extension id must read {EXTENSION_ID}\n"
-        "       (it is pinned by the manifest key).\n"
-        "    4. Open the extension's Options page and add the origins"
-        " you\n       want captured — nothing is captured until you do.\n"
-        f"\n  \033[2mconfig: {path} (capture_browser=true; Firefox is a"
-        " follow-up)\033[0m"
-    )
-    print(f"  \033[2mverify: /install shows the capture line —"
-          f" currently: {handshake_line()}\033[0m\n")
-
-
-def _capture_setup(config: dict, args=()) -> None:
-    from ..config import set_config_values
-
-    args = [str(token).lower() for token in (args or ())]
-    if args and args[0] == "browser":
-        _capture_browser_setup(config)
-        return
-    if args:
-        print(f"\n  \033[31mUnknown capture step {args[0]!r}\033[0m"
-              " \033[2m(/install capture, /install capture browser)"
-              "\033[0m\n")
-        return
-
-    print(
-        "\n  \033[1mCapture\033[0m — turn work that already happened"
-        " into governed processes:\n  journaled sessions and missions"
-        " (and optionally a designated email\n  folder or your shell"
-        " history) become draft Architecture Cards for\n  /compile"
-        " review; approved cards materialize into workflows. Capture\n"
-        "  never approves or provisions anything itself."
-    )
-    updates = {"capture_enabled": "true"}
-    if str(config.get("email_imap_host") or "").strip():
-        current = str(config.get("capture_email_folder") or "").strip()
-        prompt = ("IMAP capture folder (Enter to "
-                  + (f"keep {current!r}" if current else "skip email"
-                     " capture") + "): ")
-        try:
-            folder = input(f"  {prompt}").strip()
-        except (EOFError, KeyboardInterrupt):
-            folder = ""
-            print()
-        if folder:
-            updates["capture_email_folder"] = folder
-    path = set_config_values(updates)
-    config.update(updates)
-    print(
-        f"\n  \033[1;32m✓ Capture enabled.\033[0m \033[2m({path})\033[0m"
-        " \033[2mTry /compile from-session, /compile from-mission <id>,"
-        " /compile from-history N \"goal\""
-        + (", or /compile from-email"
-           if updates.get("capture_email_folder")
-           or str(config.get("capture_email_folder") or "").strip()
-           else "")
-        + ".\033[0m\n"
-        "  \033[2mBrowser capture (the satellite extension) is a"
-        " separate opt-in step:\n  /install capture browser.\033[0m\n"
-    )
-
-
-register_component(Component(
-    "capture", "Capture",
-    "capture→card drafting: sessions, missions, email, and shell"
-    " history become /compile drafts",
-    _capture_status, _capture_setup,
-))
-
 register_session_tool_provider(
     "capitol_control", CapitolSessionToolProvider()
 )
@@ -443,25 +298,9 @@ register_mission_tool_provider(
 register_daemon_service(CapitolDaemonService)
 
 
-def _pack_folder_handler(target: str, store, config: dict, log=print):
-    from .folder_intake import pack_folder_handler_factory
-
-    return pack_folder_handler_factory(target, store, config, log=log)
-
-
-def _status_exporter_service(store, config: dict, log=print, clock=None):
-    from .status_export import StatusExporterService
-
-    return StatusExporterService(store, config, log=log, clock=clock)
-
-
-register_folder_handler("pack", _pack_folder_handler)
-register_daemon_service(_status_exporter_service)
-
-
 # ---------------------------------------------------------------------------
 # Credentials (``conch keys``): the Capitol bearers — the configured
-# runtime agent, the eBay agent when set, and the admin token — resolved
+# runtime agent, agents added by plugins, and the admin token — resolved
 # exactly the way the adapter resolves them (env var first, then the
 # A2Actrl registry), verified with the cheapest authenticated call (the
 # agent card). Values never leave this module; the inventory gets names,
@@ -480,9 +319,10 @@ class CapitolCredentialProvider:
         runtime_agent = str(config.get("capitol_agent") or "").strip()
         if runtime_agent:
             agents.append(("capitol runtime", runtime_agent))
-        ebay_agent = str(config.get("ebay_agent") or "").strip()
-        if ebay_agent and ebay_agent != runtime_agent:
-            agents.append(("ebay agent", ebay_agent))
+        for label, key in extensions("works_agent"):
+            agent = str(config.get(key) or "").strip()
+            if agent and agent != runtime_agent:
+                agents.append((label, agent))
         for label, agent in agents:
             entries.append(self._bearer_entry(config, label, org, agent, base_url))
         from ..config import get_bool
@@ -551,7 +391,8 @@ class CapitolCredentialProvider:
         return {
             "name": display, "env_name": env_name if from_env else "",
             "service": "capitol", "consumers": [consumer], "required": True,
-            "source": source, "fingerprint": fingerprint,
+            "source": source if from_env else display, "fingerprint": fingerprint,
+            "setup_hint": "" if from_env else "re-bootstrap (Capitol registry)",
             "notes": [] if from_env else [
                 "registry bearer: rotated by re-bootstrapping/re-minting the agent"
                 " (A2Actrl or `/capitol bootstrap`), not by conch keys set"
@@ -586,7 +427,8 @@ class CapitolCredentialProvider:
         return {
             "name": display, "env_name": env_name if from_env else "",
             "service": "capitol-admin", "consumers": [consumer],
-            "required": True, "source": source,
+            "required": True, "source": source if from_env else display,
+            "setup_hint": "" if from_env else "re-bootstrap (Capitol registry)",
             "fingerprint": "sha256:" + bearer_fingerprint(token)[len("sha256:"):][:8],
             "notes": [],
             "verify": lambda timeout: (
@@ -596,15 +438,6 @@ class CapitolCredentialProvider:
 
 
 register_credential_provider(CapitolCredentialProvider())
-register_slash_command(SlashCommand(
-    "/ebay",
-    "/ebay <photo...> [-- notes]",
-    "eBay pilot: draft + publish a sandbox listing from photos (Capitol A2A)",
-    _run_ebay,
-    help_lines=(
-        "  \033[1m/ebay <photo...> [-- notes]\033[0m  Draft + publish a sandbox eBay listing (Capitol A2A)\n",
-    ),
-))
 register_slash_command(SlashCommand(
     "/capitol",
     "/capitol <subcommand> [...]",

@@ -26,7 +26,7 @@ _ROUTE_ENV = {
     *(f"CONCH_{provider.upper()}_API_BASE" for provider in modelcheck.CLOUD_PROVIDERS),
 }
 _OPTIONAL_KEYS = {
-    "TYPESAFE_API_KEY", "E2B_API_KEY", "COMPOSIO_API_KEY", "CONCH_STATUS_WRITE_TOKEN",
+    "TYPESAFE_API_KEY", "E2B_API_KEY", "COMPOSIO_API_KEY",
     "TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", *(row[2] for row in CHANNEL_TOKENS),
 }
 
@@ -269,7 +269,9 @@ def report() -> str:
     for name in state.refs:
         lines.append(f"  MCP reference: {state.credential(name)}")
     optional = _OPTIONAL_KEYS | set(providers.DEFAULT_API_KEY_ENVS.values())
-    declared = {value for key, value in settings.items() if key.endswith("_env") and value}
+    # A retained, inactive plugin's *_env setting is not a request for a key.
+    fields = {"api_key_env", "e2b_api_key_env", "llamaidx_token_env", *(row[1] for row in CHANNEL_TOKENS)}
+    declared = {settings[field] for field in fields if settings.get(field)}
     for name in sorted((optional | declared) - used - set(state.refs) - {""}):
         if name in declared or state.resolve(name)[0]:
             lines.append(f"  optional: {state.credential(name)}")

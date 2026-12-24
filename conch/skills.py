@@ -8,11 +8,9 @@ commands: a slash command is a one-shot prompt template; a skill also scopes
 *tools* and *model*, can be invoked by the model itself (skill_manage tool,
 in-context), and drives skill-scoped subagents (plan 4.2).
 
-Built-in skills (the flow-pack precedent, ``conch/capitol/packs/data``):
-``conch/skills_data/<name>/SKILL.md`` ships with the package, discovered
-by the same loader, with companion documents (reference.md, cookbook.md)
-beside the SKILL.md that the rendered block points the model at. A user
-skill of the same name in ~/.config/conch/skills/ wins.
+Package and plugin skills can ship companion documents beside SKILL.md.
+A user skill of the same name in ~/.config/conch/skills/ wins. Installed
+plugin prompts use a distinct, namespaced key.
 """
 
 from __future__ import annotations
@@ -33,19 +31,6 @@ SKILLS_CONTEXT_MAX = 12  # skills listed in the system prompt
 SKILLS_CONTEXT_DESC_MAX = 260
 # The one-liner /skills and the introspect report show.
 SKILL_ONE_LINER_MAX = 140
-
-# Tools a shipped skill may declare that belong to an optional product
-# module or a config gate — the message a user sees when a skill needs
-# one that this install/session does not have.
-SKILL_TOOL_HINTS = {
-    "capitol_control": (
-        "the Capitol runtime tool: `/install works`, then set "
-        "capitol_base_url (+ capitol_org, capitol_agent) in the conch "
-        "config and restart conch"
-    ),
-    "fleet_delegate": "the fleet task plane: `/install fleet`",
-    "personal_items": "personal items: enable personal_items in the conch config",
-}
 
 
 def skill_one_liner(skill: Dict[str, Any],
@@ -108,10 +93,13 @@ def describe_missing_skill_tools(skill_name: str, missing: List[str]) -> str:
         + ", ".join(missing)
         + "."
     ]
+    from .plugins import extensions, load_builtin_plugins
+
+    load_builtin_plugins()
+    hints = dict(extensions("tool_hint"))
+    hints.setdefault("personal_items", "personal items: enable personal_items in the conch config")
     for tool in missing:
-        hint = SKILL_TOOL_HINTS.get(
-            tool, "not loaded here — /tools lists what this session has"
-        )
+        hint = hints.get(tool, "not loaded here — /tools lists what this session has")
         lines.append(f"  {tool} — {hint}")
     return "\n".join(lines)
 
@@ -187,22 +175,12 @@ def _load_skill_file(path: Path, default_name: str) -> Optional[Dict[str, Any]]:
 
 
 def load_skills() -> Dict[str, Dict[str, Any]]:
-    """Return {name: skill} — built-in package skills
-    (``skills_data/<name>/SKILL.md``) first, then every *.md file in the
-    user skills dir; a user skill wins by name (the pack-registry rule).
-    """
-    skills: Dict[str, Dict[str, Any]] = {}
-    roots = [builtin_skills_dir()]
-    try:
-        from .plugins import (
-            load_builtin_plugins,
-            skill_directories,
-        )
+    """Load package and registered skills, then user *.md overrides."""
+    from .plugins import extensions, load_builtin_plugins, skill_directories
 
-        load_builtin_plugins()
-        roots.extend(skill_directories())
-    except ImportError:
-        pass
+    load_builtin_plugins()
+    skills: Dict[str, Dict[str, Any]] = {}
+    roots = [builtin_skills_dir(), *skill_directories()]
     seen_roots = set()
     for builtin_root in roots:
         try:
@@ -224,6 +202,7 @@ def load_skills() -> Dict[str, Dict[str, Any]]:
             skill["dir"] = str(entry)
             skill["builtin"] = True
             skills[skill["name"]] = skill
+    skills.update(extensions("skill"))
     directory = skills_dir()
     if directory.is_dir():
         for path in sorted(directory.glob("*.md")):
@@ -241,7 +220,9 @@ def get_skill(name: str) -> Optional[Dict[str, Any]]:
 def render_skill(skill: Dict[str, Any]) -> str:
     """The block injected into context when a skill is used."""
     body = skill["body"]
-    if len(body) > SKILL_BODY_MAX_CHARS:
+    # Installed prompts have their own inspection limit; never silently
+    # omit the end of an approved prompt (which may include restrictions).
+    if not skill.get("plugin") and len(body) > SKILL_BODY_MAX_CHARS:
         body = body[:SKILL_BODY_MAX_CHARS] + "\n... [skill truncated]"
     header = f"[Skill: {skill['name']}]"
     if skill.get("description"):

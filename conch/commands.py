@@ -47,9 +47,9 @@ BUILTIN_SLASH_COMMANDS = (
     "/deny", "/disable", "/ebrake", "/edit", "/enable", "/eval", "/export", "/fact", "/facts", "/fanout",
     "/find", "/fork", "/forget", "/grep", "/h", "/help", "/image", "/infobar", "/install", "/keys",
     "/list", "/llamaidx",
-    "/ls", "/mem", "/memories", "/mission", "/missions", "/model",
+    "/ls", "/mem", "/memories", "/memory", "/mission", "/missions", "/model", "/tree",
     "/models", "/new", "/note", "/notes", "/notifications", "/paste", "/permissions",
-    "/profile", "/profiles",
+    "/feedback", "/plugin", "/profile", "/profiles",
     "/provider", "/ps", "/queue", "/registry", "/reload", "/remember", "/rename", "/reset",
     "/resettools", "/retry", "/rounds", "/routing", "/s", "/sandbox", "/schedule", "/search",
     "/shortcuts", "/skill", "/skills", "/ssh", "/status", "/subagents", "/switch", "/tasks",
@@ -60,16 +60,6 @@ BUILTIN_SLASH_COMMANDS = (
 
 # Handled by the shell loop before the dispatcher sees them.
 _LOOP_SLASH_COMMANDS = ("/q",)
-
-# Commands an optional product contributes. When the product is not
-# installed its plugin never registers, so the dispatcher would otherwise
-# fall through to "unknown" — point at the component instead.
-_OPTIONAL_PRODUCT_COMMANDS = {
-    "/compile": ("Works", "/install works"),
-    "/capitol": ("Works", "/install works"),
-    "/ebay": ("Works", "/install works"),
-}
-
 
 def known_slash_commands() -> List[str]:
     """Every command the shell currently answers to: builtins, loop
@@ -87,12 +77,6 @@ def unknown_slash_command_message(command: str,
     """Operator-facing text for a command nothing claimed."""
     import difflib
 
-    if command in _OPTIONAL_PRODUCT_COMMANDS:
-        product, remedy = _OPTIONAL_PRODUCT_COMMANDS[command]
-        return (
-            f"{command} needs the {product} module, which isn't installed "
-            f"— run {remedy} to add it."
-        )
     candidates = known if known is not None else known_slash_commands()
     matches = difflib.get_close_matches(command, candidates, n=3, cutoff=0.6)
     hint = f" — did you mean {', '.join(matches)}?" if matches else ""
@@ -166,7 +150,8 @@ SLASH_COMMANDS = [
     ("/facts", "Show the always-loaded facts"),
     ("/skills", "List saved skills"),
     ("/skill <name> [task]", "Run a skill's procedure on a task"),
-    ("/search <query>", "Search conversations, memories, and config"),
+    ("/search [--semantic] <query>", "Search conversations by text or local semantic similarity"),
+    ("/memory [action]", "Review, correct, expire or export scoped memories"),
     ("/new", "Start a new conversation"),
     ("/convos", "Browse, search, and resume conversations; see their cost"),
     ("/switch [id]", "Switch conversation (no id: open the conversations page)"),
@@ -175,7 +160,8 @@ SLASH_COMMANDS = [
     ("/rename <title>", "Rename the current conversation"),
     ("/export [path]", "Write the current conversation to a Markdown file"),
     ("/retry", "Drop the last reply and run your last message again"),
-    ("/fork", "Continue in a copy of this conversation; the original stays as it is"),
+    ("/fork [turn]", "Branch at a user turn or the current end; leave the original unchanged"),
+    ("/tree", "Show saved branches and fork points; /switch ID resumes one"),
     ("/compact [focus]", "Summarize older history now to free context"),
     ("/image [path|clear]", "Attach an image (default: the clipboard) to your next message"),
     ("/agent", "Toggle agent mode (auto-execute shell)"),
@@ -188,10 +174,11 @@ SLASH_COMMANDS = [
     ("/tks [on|off]", "Toggle the per-message token stats line (tokens, cost, tok/s)"),
     ("/fanout [auto|default|<provider/model>]",
      "Show or set the model parallel fan-out workers use"),
-    ("/agents [job-id]", "Manage workers or jump directly to live details for a job"),
+    ("/agents [job-id|help]", "Manage workers, specialist profiles, review and patch integration"),
     ("/layout [auto|focus|code|swarm]", "Pick a workspace layout"),
     ("/quiet [on|off]", "Toggle routine activity without hiding decisions and errors"),
     ("/plan", "Edit task steps, reorder pending work and assign workers"),
+    ("/feedback [wrong|helpful|blocked] [@target] text", "Correct a result, review a runbook edit or report a bug locally"),
     ("/diff", "Review changes by file and hunk; integrate verified worker patches"),
     ("/activity [query]", "Search and expand groups of tool calls and results"),
     ("/context", "Inspect token use; manage, pin or refresh @ attachments"),
@@ -214,7 +201,9 @@ SLASH_COMMANDS = [
     ("/mission <show|new|pause|resume|abort|input|verify> ...",
      "Manage a mission; verify checks the journal hash chain"),
     ("/install [component]",
-     "List conch components or set one up (edge, fleet, works)"),
+     "List Conch components or set one up"),
+    ("/plugin [list|browse|inspect|install|enable|disable|update|rollback|uninstall|jobs]",
+     "Browse and manage plugins, approvals and resumable work"),
     ("/keys [check|set NAME|rotate|doctor|import|required|reload]",
      "See, verify, and rotate every credential conch uses (hot-reloads this session)"),
     ("/update [--check|--rollback] [--merge|--rebase]",
@@ -250,8 +239,7 @@ SLASH_COMMANDS = [
 
 def all_slash_commands() -> List[tuple]:
     """(spec, description) for every command: shell builtins plus the
-    product commands registered through the plugin seam (/capitol,
-    /fleet, ...). Single source for completion and conch_introspect."""
+    enabled plugins. Single source for completion and conch_introspect."""
     from .plugins import load_builtin_plugins, slash_commands
 
     load_builtin_plugins()
@@ -621,13 +609,7 @@ def _handle_mission_command(command: str, arg: str, config: dict, sched):
 
 
 # ---------------------------------------------------------------------------
-# Component install (/install): list, enable, and set up the product
-# components. v1 reality: everything ships inside the conch-shell
-# distribution behind config gates, so installing means flipping the
-# gate, writing config, and running the existing daemon installers.
-# Fleet and works register their components through the plugin seam;
-# edge is wired here (the kernel is a foundation library, and its lazy
-# import below follows the mission-commands pattern).
+# /install lists core components plus setup handlers from enabled plugins.
 # ---------------------------------------------------------------------------
 
 _INSTALL_USAGE = (
@@ -637,14 +619,8 @@ _INSTALL_USAGE = (
     " daemon\n"
     "    /install fleet               trusted SSH workers (controller +"
     " enrollment)\n"
-    "    /install works [--package SPEC]   optional governed Capitol"
-    " workflows module\n"
-    "    /install capture             capture→card drafting (sessions,"
-    " missions, email, history)\n"
-    "  \033[2mWorks is an optional distribution; the installer targets"
-    " this\n  Conch Python environment and uses existing private Git/gh"
-    " auth. Daemons\n  install supervised (launchd/systemd user units)"
-    " — no sudo.\033[0m\n"
+    "    /install capture             local evidence capture\n"
+    "    /plugin browse               search the public Conch plugin directory\n"
 )
 
 
@@ -709,25 +685,11 @@ def _handle_install_command(arg: str, config: dict) -> None:
         "durable mission daemon (missions, timers, approvals, channels)",
         _edge_status, _edge_setup,
     )] + components()
-    if not any(entry.name == "works" for entry in entries):
-        from .optional_packages import setup_works, works_status
-
-        entries.append(Component(
-            "works", "Works",
-            "optional conch-works module: Capitol runtime, compiler, "
-            "Procedures, packs, and supervision",
-            works_status, setup_works,
-        ))
-    if not any(entry.name == "capture" for entry in entries):
-        from .optional_packages import capture_status, setup_capture
-
-        entries.append(Component(
-            "capture", "Capture",
-            "local evidence capture; Works adds Capture→Card compilation "
-            "and Capitol materialization",
-            capture_status, setup_capture,
-        ))
-    tokens = (arg or "").strip().split()
+    try:
+        tokens = shlex.split(arg or "")
+    except ValueError as exc:
+        print(f"  /install: {exc}")
+        return
     sub = tokens[0].lower() if tokens else "list"
     if sub in ("list", "status", "help"):
         from . import __version__
@@ -739,11 +701,14 @@ def _handle_install_command(arg: str, config: dict) -> None:
             print(f"    \033[1m{entry.name:<8}\033[0m"
                   f" {entry.status(config)}")
             print(f"      \033[2m{entry.summary}\033[0m")
-        print("\n  \033[2m/install <name> sets a component up. Optional"
-              " product packages\n  report absent / installed-unconfigured"
-              " / configured / healthy here.\033[0m\n")
+        print("\n  \033[2m/install <name> sets a component up."
+              " Use /plugin to manage extensions.\033[0m\n")
         return
     match = next((entry for entry in entries if entry.name == sub), None)
+    if match is None and sub == "works":
+        from .plugin_cli import install_works
+        install_works(tokens[1:], config)
+        return
     if match is None:
         print(f"\n  \033[31mUnknown component {sub!r}.\033[0m")
         print(_INSTALL_USAGE)
@@ -1527,6 +1492,7 @@ def handle_slash_command(
     session_usage=None,
     messages=None,
     server_status=None,
+    workspace=None,
 ) -> Optional[tuple]:
     """*server_status*: per-MCP-server discovery status for ``/tools`` — a
     ``{name: mcp.ServerStatus}`` dict or a callable returning one (the
@@ -1546,6 +1512,23 @@ def handle_slash_command(
 
     if command == "/routing":
         return ("routing", arg)
+
+    if command == "/feedback":
+        from .feedback import command as feedback_command
+
+        feedback_command(arg, conversation=getattr(current_conv, "id", ""),
+                         messages=messages or (), clients=tool_map, workspace=workspace)
+        return None
+
+    if command == "/plugin":
+        from types import SimpleNamespace
+        from .plugin_cli import slash
+
+        state = None
+        if current_conv is not None and tool_map and "todo_list" in tool_map:
+            state = SimpleNamespace(todo=tool_map["todo_list"], conversation_id=current_conv.id)
+        slash(arg, config, state)
+        return None
 
     if command == "/notifications":
         return ("notifications", arg)
@@ -1595,7 +1578,8 @@ def handle_slash_command(
             "  \033[1m/facts\033[0m               Show the always-loaded facts\n"
             "  \033[1m/skills\033[0m              List saved skills\n"
             "  \033[1m/skill <name> [task]\033[0m Run a skill's procedure on a task\n"
-            "  \033[1m/search <query>\033[0m      Search conversations, memories, and config\n"
+            "  \033[1m/search [--semantic] <query>\033[0m  Search past conversations locally\n"
+            "  \033[1m/memory [action]\033[0m     Review, correct, expire or export scoped memory\n"
             "  \033[1m/new\033[0m                 Start a new conversation\n"
             "  \033[1m/convos\033[0m              Browse, search, and resume conversations; see their cost\n"
             "  \033[1m/switch [id]\033[0m         Switch conversation (no id: open the conversations page)\n"
@@ -1604,7 +1588,7 @@ def handle_slash_command(
             "  \033[1m/rename <title>\033[0m      Rename the current conversation\n"
             "  \033[1m/export [path]\033[0m       Write the current conversation to a Markdown file\n"
             "  \033[1m/retry\033[0m               Drop the last reply and run your last message again\n"
-            "  \033[1m/fork\033[0m                Continue in a copy of this conversation\n"
+            "  \033[1m/fork [turn]\033[0m         Branch after a turn; /tree shows branches\n"
             "  \033[1m/compact [focus]\033[0m     Summarize older history now to free context\n"
             "  \033[1m/image [path|clear]\033[0m  Attach an image (default: clipboard) to your next message\n"
             "  \033[1m/agent\033[0m, \033[1m/yolo\033[0m       Toggle agent mode (auto-execute shell)\n"
@@ -1626,7 +1610,9 @@ def handle_slash_command(
             "  \033[1m/cancel <id>\033[0m         Cancel a scheduled task\n"
             "  \033[1m/missions\033[0m            List durable missions (edge daemon)\n"
             "  \033[1m/mission show|new|pause|resume|abort|input|verify\033[0m  Manage a mission / verify the journal\n"
-            "  \033[1m/install [component]\033[0m List or set up components (edge, fleet, works, capture)\n"
+            "  \033[1m/install [component]\033[0m List or configure components\n"
+            "  \033[1m/feedback [help]\033[0m      Correct a result or propose a runbook edit locally\n"
+            "  \033[1m/plugin [--help]\033[0m       Manage plugins, approvals and jobs\n"
             "  \033[1m/update [--check|--rollback] [--merge|--rebase]\033[0m  Preview, update or restore Conch\n"
             "  \033[1m/keys [check|set NAME|rotate|doctor]\033[0m  See, verify, rotate credentials (hot-reloads this session)\n"
             "  \033[1m/todo\033[0m                Today's personal todos (due, overdue, most urgent)\n"
@@ -1972,7 +1958,14 @@ def handle_slash_command(
         if not arg:
             print("\n  \033[2mUsage: /search <query>\033[0m\n")
             return None
-        results = conv_mgr.search(arg)
+        if arg.split()[0] == "--semantic":
+            arg = arg[len("--semantic"):].strip()
+            if not arg:
+                print("Usage: /search --semantic QUERY")
+                return None
+            results = conv_mgr.semantic_search(arg)
+        else:
+            results = conv_mgr.search(arg)
         if not results:
             print(f"\n  \033[2mNo results for '{arg}'.\033[0m\n")
             return None
@@ -2044,8 +2037,18 @@ def handle_slash_command(
     if command == "/retry":
         return "retry_last_prompt"
 
+    if command == "/tree" and conv_mgr is not None:
+        print("\n".join(conv_mgr.tree(getattr(current_conv, "id", ""))))
+        print("Resume with /switch ID. Branch with /fork [turn].")
+        return None
+
     if command == "/fork" and conv_mgr is not None:
-        return "fork_conversation"
+        if not arg:
+            return "fork_conversation"
+        if not re.fullmatch(r"[1-9][0-9]{0,8}", arg):
+            print("Use /fork [turn number], counting from 1.")
+            return None
+        return ("fork_conversation", int(arg))
 
     if command == "/compact":
         return ("compact_conversation", arg)
@@ -2197,6 +2200,11 @@ def handle_slash_command(
 
         return handle_notes_command(arg, config, tool_map=tool_map)
 
+    if command == "/memory" and memory is not None:
+        from .memory import command as memory_command
+        memory_command(arg, memory=memory)
+        return None
+
     if command == "/remember" and memory is not None:
         if not arg:
             print("\n  \033[2mUsage: /remember <text>\033[0m\n")
@@ -2212,6 +2220,9 @@ def handle_slash_command(
                 "instead (which env var / keychain item / config file "
                 "holds it).\033[0m\n"
             )
+            return None
+        except (ValueError, OSError):
+            print("Memory not saved. Check the entry and local memory store.")
             return None
         print(f"\n  \033[1;32m✓ Saved memory #{entry['id']}:\033[0m {entry['content']}\n")
         return None
@@ -2325,7 +2336,12 @@ def handle_slash_command(
         except ValueError:
             print(f"\n  \033[31mInvalid ID: {arg}\033[0m\n")
             return None
-        if memory.forget(entry_id):
+        try:
+            removed = memory.forget(entry_id)
+        except (ValueError, OSError):
+            print("Memory not removed. Check the local memory store.")
+            return None
+        if removed:
             print(f"\n  \033[1;32m✓ Forgot memory #{entry_id}\033[0m\n")
         else:
             print(f"\n  \033[31mNo memory with ID #{entry_id}\033[0m\n")
@@ -2336,6 +2352,11 @@ def handle_slash_command(
         from .convo_browser import can_browse
 
         jobs = (tool_map or {}).get("fan_out")
+        if jobs and arg:
+            response = jobs.agents_command(arg)
+            if response is not None:
+                print(response)
+                return None
         if can_browse():
             from .model_picker import pick_model
 
@@ -2417,6 +2438,11 @@ def handle_slash_command(
                 prefix = "\033[1;32m●\033[0m" if current else "\033[2m○\033[0m"
                 suffix = "  \033[2m(current)\033[0m" if current else ""
                 print(f"    {prefix} {model}{suffix}")
+        from .providers import plugin_models
+        for name, models in plugin_models().items():
+            print(f"  {name} (plugin-declared, not live-tested; cost unknown)")
+            for model in models:
+                print(f"    /model {model} --provider {name}")
         from .llamaidx import get_llamaidx_url, list_llamaidx_models
 
         registry_url = get_llamaidx_url(config)
@@ -2507,9 +2533,13 @@ def handle_slash_command(
             return _switch_to_llamaidx_model(
                 new_model, config, provider, messages
             )
+        from .plugins import is_plugin_id
         new_provider = explicit_provider or (
-            provider if provider in ("claude-code", "codex") else None
+            provider if provider in ("claude-code", "codex") or is_plugin_id(provider) else None
         )
+        if is_plugin_id(new_provider) and config.get("routing_mode", "off") != "off":
+            print("Use /routing off before choosing a plugin provider.")
+            return None
         if new_provider is None:
             from .model_catalog import provider_for
 
@@ -2622,6 +2652,9 @@ def handle_slash_command(
             print(f"\n  \033[2mCurrent provider:\033[0m \033[1m{provider}\033[0m\n")
             return None
         new_provider = arg.lower()
+        if new_provider.startswith("plugin:") and config.get("routing_mode", "off") != "off":
+            print("Use /routing off before choosing a plugin provider.")
+            return None
         if new_provider not in RAW_FNS:
             print(f"\n  \033[31mUnknown provider '{new_provider}'\033[0m\n")
             return None
@@ -2950,16 +2983,17 @@ def handle_slash_command(
         print(f"\n  {color}{prefix} {message}\033[0m\n")
         return None
 
-    # Product commands (/fleet, /ebay, /capitol, /compile, ...) dispatch
-    # through the plugin seam: products register handlers instead of
-    # being imported by the shell. Handlers keep their product imports
-    # lazy, so unconfigured sessions pay nothing at startup.
+    # Dispatch only registrations from enabled plugins.
     from .plugins import load_builtin_plugins, slash_handler
 
     load_builtin_plugins()
     plugin_handler = slash_handler(command)
     if plugin_handler is not None:
-        return plugin_handler(arg, config)
+        try:
+            return plugin_handler(arg, config)
+        except (Exception, SystemExit) as exc:
+            print(f"  {command} failed ({type(exc).__name__}). No retry attempted.")
+            return None
 
     # User-defined slash commands (builtins above always take precedence)
     user_commands = load_user_commands()

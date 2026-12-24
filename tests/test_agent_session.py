@@ -218,6 +218,13 @@ class TestAgentSessionObject(unittest.TestCase):
         child.attach_clients({"local_shell": shell}, bind=False)
         self.assertIs(shell.permissions(), parent_state)
 
+    def test_inactive_plugin_fails_in_place_without_fallback(self):
+        session = AgentSession({"provider": "plugin:absent:words", "model": "words"})
+        reply, usage = session.run_turn([{"role": "user", "content": "test"}])
+        self.assertFalse(reply)
+        self.assertIn("unavailable", usage["error"])
+        self.assertEqual(session.provider, "plugin:absent:words")
+
     def test_run_turn_unknown_provider_raises(self):
         session = AgentSession({"provider": "not-a-provider"})
         with self.assertRaises(RuntimeError):

@@ -41,6 +41,7 @@ class DraftTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             store = DraftStore(os.path.join(directory, 'history'), directory)
             for text in ('!echo secret', 'password="hidden"', 'sk-' + 'a' * 22,
+                         '/feedback wrong private detail',
                          'Shell command: pwd\nOutput:\nprivate', 'API_KEY=abcdef'):
                 store.save('id', 'earlier', 2)
                 store.save('id', text, 0)

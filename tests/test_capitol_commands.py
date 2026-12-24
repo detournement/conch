@@ -38,6 +38,14 @@ from tests.test_capitol_client import (
 )
 
 
+def setUpModule():
+    from tests.plugin_support import enabled
+
+    context = enabled("works", "ebay")
+    context.__enter__()
+    unittest.addModuleCleanup(context.__exit__, None, None, None)
+
+
 def _run(arg, config):
     buffer = io.StringIO()
     with contextlib.redirect_stdout(buffer):

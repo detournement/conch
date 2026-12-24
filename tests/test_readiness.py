@@ -165,6 +165,15 @@ class TestReadiness(unittest.TestCase):
         self.assertNotIn("canary", text)
         self.assertNotIn("\033", text)
 
+    def test_retained_plugin_settings_do_not_request_keys(self):
+        self.put("config", "provider=ollama\ncapitol_bearer_env=TEAM_BEARER\n"
+                 "status_page_token_env=LISTING_TOKEN\nslack_token_env=MY_SLACK_TOKEN\n")
+        os.environ["CONCH_STATUS_WRITE_TOKEN"] = "synthetic-status-token"
+        text = readiness.report()
+        self.assertIn("MY_SLACK_TOKEN missing", text)
+        for name in ("TEAM_BEARER", "LISTING_TOKEN", "CONCH_STATUS_WRITE_TOKEN"):
+            self.assertNotIn(name, text)
+
     def test_local_only_and_keyless_custom(self):
         self.put("config", "provider=custom\ncustom_model=local\nbase_url=http://localhost/v1\n"
                  "fallback_models=anthropic/remote\nmodel_check=off\n")

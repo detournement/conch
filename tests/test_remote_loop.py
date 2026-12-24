@@ -3,6 +3,7 @@ safe_auto permission cap, approval-over-channel flow, tool exclusions, and
 scheduled-output routing."""
 
 import io
+import json
 import os
 import tempfile
 import time
@@ -10,12 +11,17 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from conch import plugins
 from conch.channels import InboundMessage
+from conch.policy import register_required_policy, unregister_required_policy
 from conch.remote import (
     REMOTE_EXCLUDED_TOOLS,
+    ApprovalAction,
     ApprovalStore,
+    ChannelIntake,
     RemoteLoop,
     RemoteShellClient,
+    RemoteTool,
 )
 from conch.tooling import ToolRuntimeState, set_agent_mode
 
@@ -283,6 +289,123 @@ class TestApprovalFlow(RemoteTestCase):
         loop, sent = self._loop()
         reply = loop.handle_inbound(_msg("approve 999"))
         self.assertIn("No pending approval", reply)
+
+
+class TestRemotePlugins(RemoteTestCase):
+    def setUp(self):
+        super().setUp()
+        registry = patch.multiple(
+            plugins, _entries={}, _active={}, _loaded=True, _generation=None,
+            _stamp=lambda: None,
+        )
+        registry.start()
+        self.addCleanup(registry.stop)
+        self.record = {"name": "parcel", "version": "1.0", "digest": "a" * 64}
+        self.payload = {"label": {"destination": "Boston"}}
+        self.dispatched = []
+        self.sent = []
+
+        def intake(ctx):
+            if ctx.message.text == "dispatch":
+                return f"pending {ctx.request('ship', 'Ship parcel', self.payload)}"
+            return None
+
+        def action(ctx, rid, entry, verb):
+            self.dispatched.append((verb, entry["payload"], ctx.message.sender))
+            return f"{verb} #{rid}"
+
+        def register(record):
+            plugins.register_extension("approval", "ship", ApprovalAction("parcel", action))
+            plugins.register_extension("channel", "parcel", ChannelIntake("parcel", intake))
+            plugins.register_session_tool_provider("shipments", object())
+            plugins.register_session_tool_provider("private", object())
+            plugins.register_extension(
+                "remote_tool", "shipments", RemoteTool("parcel", lambda ctx: ctx.message)
+            )
+
+        plugins._activate(self.record, register)
+        self.loop = self.make_loop()
+
+    def make_loop(self):
+        loop = RemoteLoop({})
+        loop.manager.notify = lambda text, channel, thread_id: self.sent.append(
+            (text, channel, thread_id)
+        )
+        loop.manager.push_interrupt = lambda *args, **kwargs: None
+        return loop
+
+    def test_channel_request_survives_restart_and_only_origin_may_consume_once(self):
+        self.assertEqual(self.loop.handle_inbound(_msg("dispatch")), "pending 1")
+        self.assertIn("approve 1", self.sent[0][0])
+        self.assertEqual(self.sent[0][1:], ("slack", "99.1"))
+        self.payload["label"]["destination"] = "Denver"
+        loop = self.make_loop()
+        for other in ({"sender": "U222"}, {"thread": "other"}, {"channel": "sms"}):
+            reply = loop.handle_inbound(_msg("approve 1", **other))
+            self.assertIn("different sender or conversation", reply)
+        self.assertEqual(loop.handle_inbound(_msg("approve 1")), "approve #1")
+        self.assertIn("No pending", self.loop.handle_inbound(_msg("approve 1")))
+        self.assertEqual(self.dispatched, [
+            ("approve", {"label": {"destination": "Boston"}}, "U111")
+        ])
+
+    def test_policy_denial_consumes_without_dispatch(self):
+        register_required_policy(
+            "no-shipping",
+            lambda event, data: event != "remote.approval" or data["kind"] != "ship",
+        )
+        self.addCleanup(unregister_required_policy, "no-shipping")
+        self.loop.handle_inbound(_msg("dispatch"))
+        reply = self.loop.handle_inbound(_msg("approve 1"))
+        self.assertIn("denied by required policy", reply)
+        self.assertEqual(self.dispatched, [])
+        self.assertEqual(self.loop.approvals.pending(), {})
+
+    def test_version_digest_or_revocation_invalidates_pending_action(self):
+        for rid, (key, value) in enumerate((("version", "1.1"), ("digest", "b" * 64)), 1):
+            self.loop.handle_inbound(_msg("dispatch"))
+            self.record[key] = value
+            self.assertIn("stale", self.loop.handle_inbound(_msg(f"approve {rid}")))
+        self.loop.handle_inbound(_msg("dispatch"))
+        plugins._active.clear()
+        self.assertIn("stale", self.loop.handle_inbound(_msg("approve 3")))
+        self.assertEqual(self.dispatched, [])
+        self.assertEqual(self.loop.approvals.pending(), {})
+        with self.assertRaises(ValueError):
+            self.loop.approvals.add("Ship", "slack", "99.1", "U111", kind="ship", payload={})
+
+    def test_changed_payload_or_removed_kind_cannot_dispatch_or_fall_back_to_shell(self):
+        path = self.loop.approvals._path
+        for rid in (1, 2):
+            self.loop.handle_inbound(_msg("dispatch"))
+            data = json.loads(path.read_text())
+            entry = data["pending"][str(rid)]
+            if rid == 1:
+                entry["payload"]["label"]["destination"] = "Denver"
+            else:
+                del entry["kind"]
+            path.write_text(json.dumps(data))
+            with patch("conch.remote.LocalShellClient.call_tool") as run:
+                self.assertIn("stale", self.loop.handle_inbound(_msg(f"approve {rid}")))
+                run.assert_not_called()
+        self.assertEqual(self.dispatched, [])
+
+    def test_only_explicit_active_remote_clients_reach_both_dispatch_paths(self):
+        pool = {name: object() for name in ("shipments", "private", "edit_file")}
+        state = ToolRuntimeState(
+            all_tools=[], tool_map=pool,
+            tools=[{"function": {"name": name}} for name in pool],
+        )
+        clients = self.loop._remote_clients(pool, "slack", "99.1", "U111")
+        tools, tool_map = self.loop._remote_tools(state, clients)
+        self.assertEqual(set(clients), {"local_shell", "shipments"})
+        self.assertEqual(tools, [{"function": {"name": "shipments"}}])
+        self.assertEqual(tool_map, {"shipments": _msg("")})
+        plugins._active.clear()
+        clients = self.loop._remote_clients(pool, "slack", "99.1", "U111")
+        self.assertEqual(set(clients), {"local_shell"})
+        self.assertEqual(self.loop._remote_tools(state, clients), (None, {}))
+        self.assertIsNone(self.loop._maybe_channel_intake(_msg("dispatch")))
 
 
 class TestScheduledOutputRouting(RemoteTestCase):

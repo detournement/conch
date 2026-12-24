@@ -342,6 +342,21 @@ class TestHostLoop(IsolatedCase):
         self.assertTrue(key.startswith("browser:github.com:"))
         self.assertEqual(payload["kind"], "click")
 
+    def test_observers_only_receive_accepted_scrubbed_events(self):
+        from unittest.mock import patch
+        from conch import plugins
+
+        events = []
+        plugins.load_builtin_plugins()
+        with patch.dict(plugins._entries, {"capture": {}}):
+            plugins.register_extension("capture", "observer", events.append)
+            _, out = self.run_host([
+                click_message(detail={"role": "input", "label": "AKIAIOSFODNN7EXAMPLE"}),
+                click_message(),
+            ], poster=RecordingPoster())
+        self.assertEqual([item["ok"] for item in out], [False, True])
+        self.assertEqual([event["kind"] for event in events], ["click"])
+
     def test_invalid_and_credential_events_ack_with_reason(self):
         poster = RecordingPoster()
         _code, out = self.run_host([

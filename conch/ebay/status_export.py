@@ -30,7 +30,7 @@ import urllib.request
 from typing import Any, Dict, List, Optional
 
 from ..secretguard import credential_findings
-from .packs.engine import clean_text
+from ..capitol.packs.engine import clean_text
 
 __all__ = ["StatusExporterService", "build_snapshot"]
 
@@ -64,7 +64,7 @@ def build_snapshot(config: dict, *, now: Optional[float] = None
                    ) -> Dict[str, Any]:
     """Allowlisted snapshot of the sales state. Every field below is
     chosen by hand; nothing copies whole session records."""
-    from .ebay import PilotState
+    from .listing import PilotState
     from .folder_intake import drops_summary
 
     now = now if now is not None else time.time()
@@ -111,8 +111,12 @@ def build_snapshot(config: dict, *, now: Optional[float] = None
     approvals: List[Dict[str, Any]] = []
     try:
         from ..remote import ApprovalStore
+        from .channel_flow import APPROVAL_KIND
 
         for request_id, entry in sorted(ApprovalStore().pending().items()):
+            if (entry.get("kind") != APPROVAL_KIND
+                    or (entry.get("plugin") or {}).get("name") != "ebay"):
+                continue
             approvals.append({
                 "id": int(request_id),
                 "kind": clean_text(entry.get("kind") or "command", 30),

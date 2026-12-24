@@ -6,6 +6,7 @@ import re
 import threading
 from collections import deque
 from dataclasses import dataclass
+from datetime import datetime
 from itertools import islice
 from pathlib import Path
 
@@ -35,11 +36,25 @@ class Event:
     declined: bool
     command: str
     location: str
+    recorded_at: str = "unknown"
+
+    @property
+    def status(self):
+        return "declined" if self.declined else "failed" if self.failed else "done"
 
     @property
     def label(self):
-        status = "declined" if self.declined else "failed" if self.failed else "done"
-        return f"{self.name} · {status}" + (f" · {clip(self.detail)}" if self.detail else "")
+        return f"{self.name} · {self.status}" + (f" · {clip(self.detail)}" if self.detail else "")
+
+    @property
+    def next_action(self):
+        if self.declined:
+            action = "Review the request; no approval given."
+        elif self.failed:
+            action = "Check for partial effects before repeating."
+        else:
+            action = "Verify the result."
+        return f"{action} · /feedback wrong @tool:{self.number}"
 
     def links(self):
         if self.location:
@@ -158,7 +173,8 @@ class Timeline:
                 return failed
             self._serial += 1
             self._events.append(Event(self._serial, turn, name, detail, result, failed,
-                                      declined, command, location))
+                                      declined, command, location,
+                                      datetime.now().isoformat(" ", timespec="seconds")))
             self._labels = [group_label(row) for row in self._current()[:3]][::-1]
         return failed
 
@@ -168,6 +184,11 @@ class Timeline:
     def snapshot(self):
         with self._lock:
             return tuple(self._events)
+
+    def turn_events(self):
+        """Current turn only. Do not borrow evidence from an earlier task."""
+        with self._lock:
+            return tuple(item for item in self._events if item.turn == self._turn)
 
     def latest(self, errors=False) -> str:
         with self._lock:
@@ -199,11 +220,14 @@ class Timeline:
         rows = groups(self.snapshot(), query)
         if not rows:
             return "No matching tool activity." if query else "No tool activity yet."
-        lines = ["Tool activity · newest first"]
+        lines = ["Tool activity · newest first · owner: named tool · cost: unknown"]
         for row in rows:
-            lines.append(f"#{row[0].number} {group_label(row)}")
-            if row[0].failed:
-                lines.append("  " + clip(row[0].result, 320))
+            item = row[0]
+            lines.append(f"#{item.number} {group_label(row)} · {item.recorded_at}")
+            if item.failed:
+                lines.append("  " + clip(item.result, 320))
+            if row is rows[0] or item.failed or item.declined:
+                lines.append("  " + item.next_action)
         return "\n".join(lines)
 
     async def panel(self, query="", *, input=None, output=None):

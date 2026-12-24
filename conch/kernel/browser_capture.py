@@ -505,6 +505,19 @@ def run_host(config: dict, *,
                 continue
             via = post_or_spool(event_key(payload), payload)
             write_message(stdout, {"type": "ack", "ok": True, "via": via})
+            # Only accepted, scrubbed events reach observers. Never let a plugin
+            # print into the browser's framed stdout or mutate another's event.
+            from contextlib import redirect_stdout
+            from copy import deepcopy
+            from ..plugins import extensions, load_builtin_plugins
+
+            with redirect_stdout(sys.stderr):
+                load_builtin_plugins()
+                for _, observer in extensions("capture"):
+                    try:
+                        observer(deepcopy(payload))
+                    except Exception:
+                        counters["observer_errors"] = counters.get("observer_errors", 0) + 1
     finally:
         write_status(**counters)
         if own_poster:

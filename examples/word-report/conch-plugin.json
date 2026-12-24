@@ -1,0 +1,7 @@
+{
+  "name": "word-report",
+  "version": "1.0.0",
+  "api": 1,
+  "native": "plugin.py",
+  "permissions": ["Propose a plan and store word counts locally"]
+}

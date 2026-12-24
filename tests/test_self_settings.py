@@ -62,6 +62,16 @@ class SelfSettingsTests(unittest.TestCase):
         self.assertIn("Not changed", out)
         self.assertNotIn("fanout_concurrency", self.config)
 
+    def test_model_cannot_select_plugin_or_leave_operator_pin(self):
+        self.answer("y")
+        route = "plugin:desk:words"
+        for key in ("side_task_model", "subagent_model", "fanout_model"):
+            self.assertIn("explicit", self.call(action="set_setting", key=key, value=route + "/word-report"))
+        self.assertIn("explicit", self.call(action="set_provider", value=route))
+        self.client.update(route, "word-report")
+        self.assertIn("explicit", self.call(action="set_model", value="gpt-4o-mini"))
+        self.assertEqual(self.client.pending_actions, [])
+
     def test_widening_setting_needs_the_users_yes(self):
         self.answer("n")
         out = self.call(action="set_setting", key="permission_mode", value="yolo")

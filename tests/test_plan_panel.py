@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
-from conch.plan_panel import describe_text, run_plan_panel
+from conch.plan_panel import PlanPanel, describe_text, run_plan_panel
 from conch.tooling import TodoListClient
 
 
@@ -56,6 +56,39 @@ class PlanTests(unittest.TestCase):
         self.panel("dpkjdq")
         self.assertEqual(self.todo.snapshot(), [dict(id=2, text="implement fix", owner="j1",
                                                    status="pending")])
+
+    def test_feedback_and_last_edit_follow_step_across_reorder_and_restart(self):
+        self.todo.bind_conversation("plan")
+        with patch("conch.tooling.time.strftime", return_value="2026-02-03T10:15:00"):
+            self.call("add", items=["study", "ship"])
+        with patch("conch.tooling.time.strftime", return_value="2026-02-03T11:30:00"):
+            self.call("move", id=2, position=1)
+            self.call("status", id=2, status="blocked")
+        fresh = TodoListClient()
+        fresh.bind_conversation("plan")
+        panel = PlanPanel({}, fresh)
+        details = "\n".join("".join(text for _, text in line) for line in panel._details(80, 4))
+        for text in ("blocked", "unassigned", "11:30", "partial effects", "cost: unknown",
+                     "/feedback wrong @step:2"):
+            self.assertIn(text, details)
+        lines = "\n".join(describe_text(fresh))
+        self.assertRegex(lines, r"study .*10:15")
+        self.assertIn("/feedback wrong @step:1", lines)
+        self.assertEqual(fresh.view()[1], fresh.snapshot())
+        self.assertNotIn("11:30", fresh.render())
+
+    def test_plan_does_not_attach_live_worker_progress_to_a_resumed_link(self):
+        self.todo.bind_conversation("first")
+        self.call("add", item="review", owner="j1")
+        self.jobs.jobs.return_value[0].update(status="queued", activity="waiting for j2")
+        live = "\n".join(describe_text(self.todo))
+        self.assertIn("waiting for j2", live)
+        self.assertIn("/agents j1", live)
+        self.todo.bind_conversation("first")
+        resumed = "\n".join(describe_text(self.todo))
+        self.assertIn("previous session", resumed)
+        self.assertNotIn("waiting for j2", resumed)
+        self.assertNotIn("/agents j1", resumed)
 
     def test_cancel_does_not_modify_the_plan(self):
         self.call("add", item="read")

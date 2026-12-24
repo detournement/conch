@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from conch import config as config_mod
 from conch.commands import _handle_install_command, handle_slash_command
+from tests.plugin_support import enabled
 
 
 class InstallCase(unittest.TestCase):
@@ -43,11 +44,14 @@ class InstallCase(unittest.TestCase):
 
     def test_list_shows_all_components(self):
         out = self._run("")
-        for name in ("shell", "edge", "fleet", "works"):
+        for name in ("shell", "edge", "fleet", "capture"):
             self.assertIn(name, out)
         self.assertIn("disabled", out)          # edge + fleet default off
-        self.assertIn("installed-unconfigured", out)  # works source module
+        self.assertNotIn("works", out.lower())
+        with enabled("works"):
+            self.assertIn("installed-unconfigured", self._run(""))
 
+    @enabled("works")
     def test_status_reflects_enabled_gates(self):
         out = self._run("list", config={
             "edge_daemon": "true", "fleet_controller": "true",
@@ -88,6 +92,7 @@ class InstallCase(unittest.TestCase):
         self.assertIn("fleet_controller = true", text)
         self.assertIn("/fleet enroll", out)
 
+    @enabled("works")
     def test_install_works_stores_only_bearer_env_reference(self):
         out = self._run(
             "works",

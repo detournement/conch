@@ -45,6 +45,7 @@ from conch.kernel.store import MissionStore
 from conch.secretguard import CredentialRejected
 
 from tests.compiler_fixtures import (
+    enable_compiler as setUpModule,  # noqa: F401
     WORKFLOW_IDENTITY,
     candidate_card,
     fake_catalog,

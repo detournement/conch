@@ -209,9 +209,7 @@ def select_patch(root, base, patch, names, selected):
     root = _root(root)
     with tempfile.TemporaryDirectory() as tmp:
         index = os.path.join(tmp, 'index')
-        _git(root, 'read-tree', base, index=index)
-        _git(root, 'apply', '--cached', '-', index=index, data=patch.encode())
-        if _diff(root, base, index) != (names, patch.encode()):
+        if _canonical_files(root, base, index, patch.encode()) != names:
             raise ValueError('Patch is stale or not a canonical workspace diff')
         if not selected or not selected.keys() <= set(names):
             raise ValueError('Invalid file selection')
@@ -269,8 +267,9 @@ class CodingWorkspace:
         if not isinstance(base, str) or not re.fullmatch(r'[0-9a-f]{40}(?:[0-9a-f]{24})?', base):
             raise ValueError('Supply a full Git commit SHA')
         self.root = _root(cwd)
-        self.base = base
+        self.base = self._baseline = base
         self.files = normalize_files(cwd, files)
+        self._pinned = []
 
     def __enter__(self):
         # A shared object store saves the history copy without exposing the parent's
@@ -291,11 +290,32 @@ class CodingWorkspace:
     def __exit__(self, *_):
         self._temp.cleanup()
 
+    def _stage(self, names, index=None):
+        _git(self.cwd, 'add', '-Af', '--pathspec-from-file=-', '--pathspec-file-nul',
+             index=index, data=b'\0'.join(n.encode() for n in names))
+
+    def seed(self, patches, names):
+        """Install verified, read-only prerequisites in this disposable clone.
+
+        Pin the resulting tree, not the mutable index. Added and deleted files
+        must also be represented in the index for Git's untracked-file scan.
+        """
+        if self._pinned or overlaps(self.files, names):
+            raise ValueError('Overlapping snapshot and worker ownership')
+        if integrate(self.cwd, patches, expected_base=self.base) != names:
+            raise ValueError('Snapshot does not match its file list')
+        self._stage(names)
+        self._baseline = _git(self.cwd, 'write-tree').decode().strip()
+        self._pinned = names
+        require_exact_files(self.cwd, self._baseline, names)
+
     def _snapshot(self):
-        # Compare the final filesystem to the pinned commit, not to the worker's
+        # Compare the final filesystem to the pinned tree, not to the worker's
         # mutable HEAD. Include ignored files if explicitly added or committed.
+        if self._pinned:
+            require_exact_files(self.cwd, self._baseline, self._pinned)
         changed = _git(self.cwd, 'diff', '--no-ext-diff', '--no-renames', '--name-only',
-                       '--ignore-submodules=none', '-z', self.base, '--')
+                       '--ignore-submodules=none', '-z', self._baseline, '--')
         others = _git(self.cwd, 'ls-files', '--others', '--exclude-standard', '-z')
         names = sorted(set((changed + others).decode().split('\0')) - {''})
         if len(names) > _MAX_FILES:
@@ -316,10 +336,9 @@ class CodingWorkspace:
             return [], ''
         with tempfile.TemporaryDirectory() as tmp:
             index = os.path.join(tmp, 'index')
-            _git(self.cwd, 'read-tree', self.base, index=index)
-            _git(self.cwd, 'add', '-Af', '--pathspec-from-file=-', '--pathspec-file-nul',
-                 index=index, data=b'\0'.join(n.encode() for n in names))
-            files, patch = _diff(self.cwd, self.base, index)
+            _git(self.cwd, 'read-tree', self._baseline, index=index)
+            self._stage(names, index)
+            files, patch = _diff(self.cwd, self._baseline, index)
             _exclusive(files)
             return files, patch.decode()
 
@@ -370,7 +389,31 @@ def require_exact_files(root, tree, names):
             raise ValueError(f'Stale target or local changes: {name}')
 
 
-def integrate(cwd, patches: list[str]) -> list[str]:
+def require_clean_targets(root, base, names):
+    """Do not propose resolutions or apply changes on top of uncommitted work."""
+    if _git(root, 'diff', '--cached', '--name-only', base, '--', *names):
+        raise ValueError('Commit or move local changes to patch targets before integration')
+    require_exact_files(root, base, names)
+
+
+def _canonical_files(root, base, index, data):
+    # Byte equality rejects stale context, renames, alternate headers and hidden hunks.
+    _git(root, 'read-tree', base, index=index)
+    _git(root, 'apply', '--cached', '-', index=index, data=data)
+    names, canonical = _diff(root, base, index)
+    if not names or canonical != data:
+        raise ValueError('Patch is stale or not a canonical workspace diff')
+    return names
+
+
+def validate_patch(root, base, names, patch):
+    """Check a resolution input in its original tree, not against today's HEAD."""
+    with tempfile.TemporaryDirectory() as tmp:
+        if _canonical_files(root, base, os.path.join(tmp, 'index'), patch.encode()) != names:
+            raise ValueError('Patch no longer matches file list')
+
+
+def integrate(cwd, patches: list[str], *, expected_base=None) -> list[str]:
     """Apply a batch of canonical receipts, never staging or merging local edits."""
     if not isinstance(patches, list) or not patches:
         raise ValueError('Supply a non-empty list of patches')
@@ -378,6 +421,8 @@ def integrate(cwd, patches: list[str]) -> list[str]:
     with _INTEGRATION_LOCK, tempfile.TemporaryDirectory() as tmp:
         index = os.path.join(tmp, 'index')
         base = base_commit(root)
+        if expected_base is not None and base != expected_base:
+            raise ValueError('HEAD changed after verification')
         paths = []
         batch = bytearray()
         for patch in patches:
@@ -386,14 +431,7 @@ def integrate(cwd, patches: list[str]) -> list[str]:
             data = patch.encode()
             if len(data) > _MAX_PATCH or len(batch) + len(data) > _MAX_BATCH:
                 raise ValueError('Patch exceeds 1 MiB or batch exceeds 8 MiB')
-            # Reconstruct against current HEAD in a private index. Byte equality
-            # rejects stale context, renames, alternate headers and hidden hunks.
-            _git(root, 'read-tree', base, index=index)
-            _git(root, 'apply', '--cached', '-', index=index, data=data)
-            names, canonical = _diff(root, base, index)
-            if not names or canonical != data:
-                raise ValueError('Patch is stale or not a canonical workspace diff')
-            paths.extend(names)
+            paths.extend(_canonical_files(root, base, index, data))
             if len(paths) > _MAX_FILES:
                 raise ValueError(f'Batch exceeds {_MAX_FILES} files')
             batch.extend(data)
@@ -404,11 +442,12 @@ def integrate(cwd, patches: list[str]) -> list[str]:
                 raise ValueError(f'Unsafe destination: {name}')
         # A fresh index cannot hide edits behind assume-unchanged or skip-worktree.
         _git(root, 'read-tree', base, index=index)
-        if (_git(root, 'diff', '--cached', '--name-only', base, '--', *paths)
-                or _git(root, 'diff', '--name-only', '--', *paths, index=index)):
+        if _git(root, 'diff', '--name-only', '--', *paths, index=index):
             raise ValueError('Commit or move local changes to patch targets before integration')
         data = bytes(batch)
         _git(root, 'apply', '--check', '-', data=data)
-        require_exact_files(root, base, paths)
+        require_clean_targets(root, base, paths)
+        if expected_base is not None and base_commit(root) != expected_base:
+            raise ValueError('HEAD changed after verification')
         _git(root, 'apply', '-', data=data)
         return paths

@@ -34,6 +34,7 @@ from conch.kernel.model import CompilationStatus, MissionState
 from conch.kernel.store import MissionStore
 
 from tests.compiler_fixtures import (
+    enable_compiler as setUpModule,  # noqa: F401
     AGENT_IDENTITY,
     LOCAL_CONFIG,
     PACK_NAME,

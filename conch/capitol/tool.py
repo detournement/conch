@@ -51,6 +51,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..policy import evaluate_required_policy
+from . import REMOTE_START_KIND
 from .client import (
     FINAL_STATUS_EVENT,
     KEEPALIVE_EVENT,
@@ -78,10 +79,6 @@ WATCH_STATUS_EVERY = 5
 
 #: Payload render budget for JSON-ish op results.
 RESULT_BUDGET = 6000
-
-#: Approval-store kind for remote-proposed starts; consuming one
-#: constructs the exact pinned call_workflow, never a command.
-REMOTE_START_KIND = "capitol_start"
 
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 

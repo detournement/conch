@@ -9,9 +9,8 @@ clarify → revision review → exact-approval publish flow the Slack
 intake drives.
 
 Safety invariant, enforced structurally: **a file drop is never consent
-for an effect**. The folder surface forces the pack's channel
-auto-effect opt-in off, so publishing (or any other pack effect) always
-requires the origin-bound approval challenge, regardless of caps.
+for an effect**. Like the channel flow, publishing requires the
+origin-bound approval challenge, regardless of caps.
 
 The pack declares its folder surface with a ``watched_folder`` intake;
 the folder's *path* lives in the operator's ``folder_watch_<name>``
@@ -25,10 +24,11 @@ from typing import Any, Callable, Dict, List, Optional
 
 from ..channels import InboundMessage
 from ..kernel.folderwatch import drops_overview
-from .errors import CapitolError
-from .packs import FlowPack, load_pack
-from .packs.engine import PackChannelFlow, clean_text
-from .packs.state import PackState
+from ..capitol.errors import CapitolError
+from ..capitol.packs import FlowPack
+from ..capitol.packs.engine import PackChannelFlow, clean_text
+from ..capitol.packs.state import PackState
+from .listing import PilotState, ebay_pack
 
 __all__ = [
     "FOLDER_CHANNEL",
@@ -58,18 +58,13 @@ def ebay_flow_config(config: dict) -> dict:
     return flow_config
 
 
-def _pack_flow_config(pack: FlowPack, config: dict) -> dict:
-    flow_config = dict(config or {})
-    if pack.name == "ebay-listing":
-        flow_config = ebay_flow_config(flow_config)
-    # A drop is never consent for an effect: force every channel
-    # auto-effect opt-in off for the folder surface. (Key names are
-    # pack-specific; the ebay pack's is ebay_channel_auto_publish.)
-    for key in list(flow_config):
-        if key.endswith("_channel_auto_publish"):
-            flow_config[key] = "false"
-    flow_config.setdefault("ebay_channel_auto_publish", "false")
-    return flow_config
+def folder_approval_drop(entry: dict) -> str:
+    """Only a local approval for this listing pack can route a folder verb."""
+    if (entry.get("channel") == FOLDER_CHANNEL
+            and entry.get("sender") == FOLDER_SENDER
+            and entry.get("kind") in ebay_pack().approval_kinds()):
+        return str(entry.get("thread_id") or "")
+    return ""
 
 
 class PackFolderFlow(PackChannelFlow):
@@ -85,7 +80,7 @@ class PackFolderFlow(PackChannelFlow):
                  notify: Callable[[str, str, str], Any], *,
                  state: Optional[PackState] = None):
         super().__init__(
-            pack, _pack_flow_config(pack, config), approvals, notify,
+            pack, ebay_flow_config(config), approvals, notify,
             state=state,
         )
         folder_intake = self._intake_spec("watched_folder")
@@ -114,7 +109,9 @@ class PackFolderHandler:
     """``pack:<name>`` folder-watch handler (plugin-registered)."""
 
     def __init__(self, pack_name: str, store, config: dict, log=print):
-        self.pack = load_pack(pack_name)
+        self.pack = ebay_pack()
+        if self.pack.name != pack_name:
+            raise ValueError(f"not an eBay folder binding: pack:{pack_name}")
         self.store = store
         self.config = config or {}
         self.log = log
@@ -195,7 +192,8 @@ class PackFolderHandler:
             if not pending:
                 return (f"approval #{request_id} is not pending "
                         "(expired, consumed, or unknown)")
-            if str(pending.get("channel") or "") != FOLDER_CHANNEL:
+            drop_id = folder_approval_drop(pending)
+            if not drop_id or drop_id != payload.get("drop"):
                 # Never consume another origin's approval: a Slack
                 # thread's approval stays Slack's.
                 return (f"approval #{request_id} belongs to another "
@@ -203,13 +201,12 @@ class PackFolderHandler:
             entry, error = flow.approvals.consume(
                 request_id,
                 channel=FOLDER_CHANNEL,
-                thread_id=str(pending.get("thread_id") or ""),
-                sender=str(pending.get("sender") or FOLDER_SENDER),
+                thread_id=drop_id,
+                sender=FOLDER_SENDER,
             )
             if entry is None:
                 return (f"approval #{request_id} could not be "
                         f"consumed ({error})")
-            drop_id = str(pending.get("thread_id") or "")
             message = InboundMessage(
                 channel=FOLDER_CHANNEL, sender=FOLDER_SENDER,
                 text=verb, thread_id=drop_id,
@@ -234,19 +231,18 @@ def pack_folder_handler_factory(target: str, store, config: dict,
 def drops_summary() -> List[Dict[str, Any]]:
     """Drop records joined with their pack sessions — /ebay drops and
     the status exporter. Read-only; safe alongside the daemon."""
-    pack_state = PackState(
-        filename=load_pack("ebay-listing").state_file
-    )
-    sessions = pack_state.load().get("sessions", {})
+    sessions = PilotState().sessions()
     by_thread: Dict[str, Dict[str, Any]] = {}
     for session_id, session in sessions.items():
         thread = str(session.get("thread_id") or "")
-        if thread:
+        if thread and session.get("channel") == FOLDER_CHANNEL:
             by_thread[thread] = dict(session, session_id=session_id)
     out: List[Dict[str, Any]] = []
     for record in drops_overview():
         drop_id = str(record.get("drop_id") or "")
-        session = by_thread.get(drop_id) or {}
+        session = by_thread.get(drop_id)
+        if not session:
+            continue
         out.append({
             "drop_id": drop_id,
             "watch": record.get("watch"),

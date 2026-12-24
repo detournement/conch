@@ -45,6 +45,13 @@ from conch.tooling import (
 )
 
 from tests.test_capitol_client import AGENT, BEARER, ORG, FakeGateway
+from tests.plugin_support import enabled
+
+
+def setUpModule():
+    fixture = enabled("works")
+    fixture.__enter__()
+    unittest.addModuleCleanup(fixture.__exit__, None, None, None)
 
 
 def _event(sequence, event_type="node.node_started", **extra):

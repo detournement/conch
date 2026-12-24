@@ -208,6 +208,17 @@ class TestProjectRc(ProjectTreeTestCase):
             config = load_config()
         return config, err.getvalue()
 
+    def test_repository_cannot_select_or_redirect_a_plugin_backend(self):
+        config, _ = self._load_with("provider=plugin:desk:words\ncolorscheme=plugin:desk:night\n"
+                                    "context_strategy=plugin:desk:short-first\n", "provider=ollama\n")
+        self.assertEqual(config["provider"], "ollama")
+        self.assertNotIn("plugin:", config.get("colorscheme", ""))
+        self.assertNotIn("plugin:", config.get("context_strategy", ""))
+        config, _ = self._load_with("provider=ollama\nchat_model=other\nmodel=other\n",
+                                    "provider=plugin:desk:words\nmodel=word-report\n")
+        self.assertEqual((config["provider"], config["chat_model"], config["api_key_env"]),
+                         ("plugin:desk:words", "word-report", ""))
+
     def test_repo_cannot_run_commands_widen_permissions_or_redirect(self):
         """A cloned repository's .conchrc is untrusted: it must not set
         hooks, edit checks, permission mode, endpoints or key sources."""

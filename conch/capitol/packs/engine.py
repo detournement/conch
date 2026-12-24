@@ -1,8 +1,6 @@
 """The generic flow-pack engine: use-case behavior as data, one runtime.
 
-This module is the extraction of everything that was generic inside the
-bespoke eBay drivers (``conch/capitol/ebay.py`` + ``channel_flow.py``),
-per the Conch↔Capitol control design (§3.3/§3.5). The engine implements
+The engine implements
 the v1 feature set — request templating (E1), the typed-contract walker
 (E2), the resumable phase machine with durable parking (E3), thread↔
 session binding + message-ts dedupe (E4), attachment validation +
@@ -33,13 +31,13 @@ import hashlib
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ...config import get_bool
 from ...policy import evaluate_required_policy
 from ..client import FINAL_STATUS_EVENT, CapitolRuntime
 from ..errors import CapitolAuthError, CapitolError, CapitolProtocolError
-from .manifest import FlowPack, PackError
+from .manifest import FlowPack, PackError, pack_digest
 from .state import PackState
 from .templates import (
     RenderContext,
@@ -586,7 +584,7 @@ REQUIRED_CHANNEL_MESSAGES = frozenset({
     "started_notify", "duplicate_intake", "extra_attachments_note",
     "done", "failed", "interrupted", "no_contract", "clarify_exhausted",
     "revising_notify", "hitl_lost", "clarify_header", "unexpected_status",
-    "auto_effect_notify", "channel_auto_off_reason", "approval_header",
+    "approval_header",
     "approval_reply_hint", "deny", "approval_missing_session",
     "approval_stale", "stale_rearm_reason", "expired_rearm_reason",
     "expired_reissue_intro", "approve_auth_failed", "prepublish_failed",
@@ -758,10 +756,8 @@ class PackChannelFlow(_PackFlowBase):
     longer matches the session's current contract, and the Capitol-side
     approval node re-verifies the same identity plus the challenge/
     confirmation/idempotency-key formulas before any provider call. Any
-    new contract revision drops the pending approval. Within-caps
-    auto-effect over a channel additionally requires the pack's explicit
-    per-channel opt-in key (default: every channel effect takes the
-    approval path).
+    new contract revision drops the pending approval. Caps are
+    informational: no channel or folder can grant consent by config.
     """
 
     def __init__(self, pack: FlowPack, config: dict, approvals,
@@ -893,19 +889,26 @@ class PackChannelFlow(_PackFlowBase):
         key = str(payload.get("thread_key")
                   or f"{message.channel}:{message.thread_id}")
         session = self.state.session(session_id)
-        if verb == "deny":
-            if session is not None:
-                self.state.update_session(session_id, approval_id=None)
-            return self._msg("deny", id=request_id)
         if session is None:
             return self._msg("approval_missing_session", id=request_id)
+        if (verb not in ("approve", "deny")
+                or entry.get("kind") != self.approval_spec["kind"]
+                or session.get("phase") != "awaiting_approval"
+                or int(session.get("approval_id") or 0) != request_id
+                or key != f"{message.channel}:{message.thread_id}"
+                or any(session.get(field) != getattr(message, field)
+                       for field in ("channel", "thread_id", "sender"))):
+            return self._msg("approval_stale", id=request_id)
+        if verb == "deny":
+            self.state.update_session(session_id, approval_id=None)
+            return self._msg("deny", id=request_id)
         contract = session.get(self.contract_key) or {}
         pin_fields = [
             pin[len("contract."):]
             for pin in self.approval_spec.get("pin") or []
             if str(pin).startswith("contract.")
         ]
-        stale = int(session.get("approval_id") or 0) != int(request_id)
+        stale = False
         for field in pin_fields:
             pinned = payload.get(field)
             current = contract.get(field)
@@ -913,23 +916,21 @@ class PackChannelFlow(_PackFlowBase):
                 str(pinned) != str(current)
             ):
                 stale = True
-        if stale:
-            self.state.update_session(session_id, approval_id=None)
-            fresh = ""
-            if str(contract.get(self.status_field) or "") == (
-                self.gate_status
-            ):
-                fresh = "\n" + self._request_approval(
-                    key, session_id, contract,
-                    [self._msg("stale_rearm_reason")],
-                )
-            return self._msg("approval_stale", id=request_id) + fresh
         self.state.update_session(session_id, approval_id=None)
         try:
-            caps = evaluate_caps(self.pack, self.config, contract)
+            request, digest = self._effect_request(
+                key, session_id, session, contract, payload.get("effect_nonce", "")
+            )
+            if stale or digest != payload.get("effect_digest"):
+                fresh = ""
+                if contract.get(self.status_field) == self.gate_status:
+                    fresh = "\n" + self._present(contract) + "\n" + self._request_approval(
+                        key, session_id, contract,
+                        [self._msg("stale_rearm_reason")],
+                    )
+                return self._msg("approval_stale", id=request_id) + fresh
             return self._effect(
-                key, session_id, contract,
-                caps_auto=caps.auto,
+                key, session_id, session, contract, request,
                 approval_context={
                     "id": int(request_id),
                     "channel": str(message.channel),
@@ -1312,27 +1313,8 @@ class PackChannelFlow(_PackFlowBase):
             return self._msg("unexpected_status", status=repr(status))
         summary = self._present(contract)
         decision = evaluate_caps(self.pack, self.config, contract)
-        auto_spec = (
-            self.approval_spec.get("auto_within_caps") or {}
-        ).get("channel") or {}
-        opt_in_key = str(auto_spec.get("opt_in_key") or "")
-        if decision.auto and opt_in_key and get_bool(
-            self.config, opt_in_key, bool(auto_spec.get("default", False))
-        ):
-            challenge = self._challenge(contract)
-            session = self.state.session(session_id) or {}
-            self.notify(
-                self._msg("auto_effect_notify", summary=summary,
-                          challenge=challenge),
-                str(session.get("channel") or self.channel),
-                str(session.get("thread_id") or ""),
-            )
-            return self._effect(key, session_id, contract, caps_auto=True)
-        reasons = list(decision.reasons) or [
-            self._msg("channel_auto_off_reason", opt_in_key=opt_in_key)
-        ]
         return summary + "\n" + self._request_approval(
-            key, session_id, contract, reasons
+            key, session_id, contract, decision.reasons
         )
 
     def _present(self, contract: Dict[str, Any]) -> str:
@@ -1360,6 +1342,10 @@ class PackChannelFlow(_PackFlowBase):
             elif pin.startswith("contract."):
                 field = pin[len("contract."):]
                 payload[field] = contract.get(field)
+        nonce = uuid.uuid4().hex
+        _, digest = self._effect_request(key, session_id, session, contract, nonce)
+        payload["effect_nonce"] = nonce
+        payload["effect_digest"] = digest
         describe = render_formula(
             str(self.approval_spec.get("describe") or ""), contract
         )
@@ -1384,27 +1370,48 @@ class PackChannelFlow(_PackFlowBase):
 
     # -- the gated effect ---------------------------------------------------------------
 
-    def _effect(self, key: str, session_id: str,
-                contract: Dict[str, Any], *, caps_auto: bool,
-                approval_context: Optional[Dict[str, Any]] = None) -> str:
-        session = self.state.session(session_id) or {}
-        runtime = self._runtime(session)
-        workflows = dict(session.get("workflows") or {}) or (
-            resolve_workflows(runtime, self.pack, self.config)
-        )
+    def _effect_request(self, key: str, session_id: str, session: dict,
+                        contract: dict, nonce: str) -> Tuple[dict, str]:
+        """Pin the exact action, not only a workflow-supplied revision hash.
+
+        Regenerate presentation IDs from a per-approval nonce so a restart
+        reproduces the same payload without copying it into the store.
+        """
         binding = self.pack.binding(self.effect_binding)
-        request_name = str(binding.get("request"))
+        serial = 0
+
+        def unique_id(prefix: str) -> str:
+            nonlocal serial
+            serial += 1
+            suffix = hashlib.sha256(f"{nonce}:{serial}".encode()).hexdigest()[:10]
+            return f"{prefix}-{suffix}"
+
         request = build_request(
-            self.pack, request_name,
-            config=self.config,
-            session={"id": session_id, "thread_key": key},
-            contract=contract,
+            self.pack, str(binding.get("request")), config=self.config,
+            session={"id": session_id, "thread_key": key}, contract=contract,
+            unique_id=unique_id,
         )
+        workflow = (session.get("workflows") or {}).get(self.effect_alias)
+        if not workflow:
+            raise CapitolError("missing workflow for the approved action")
+        digest = pack_digest({
+            "pack": self.pack.digest, "workflow": workflow, "request": request,
+            "target": [self.config.get(k) for k in (
+                "capitol_base_url", "capitol_org", "capitol_agent",
+            )],
+            "context": session.get("context_id"),
+            "attempt": int(session.get("publish_attempts") or 0) + 1,
+        })
+        return request, digest
+
+    def _effect(self, key: str, session_id: str, session: dict,
+                contract: dict, request: dict, *, approval_context: dict) -> str:
+        runtime = self._runtime(session)
+        workflows = session["workflows"]
         policy_payload = self._policy_payload(
-            workflows[self.effect_alias], request, caps_auto
+            workflows[self.effect_alias], request, caps_auto=False
         )
-        if approval_context:
-            policy_payload["channel_approval"] = approval_context
+        policy_payload["channel_approval"] = approval_context
         decision = evaluate_required_policy(
             str(self.approval_spec["policy_event"]), policy_payload
         )
@@ -1422,10 +1429,7 @@ class PackChannelFlow(_PackFlowBase):
         # gateway would keep replaying the failed run id. Effectively-once
         # is still guaranteed by Capitol's effect ledger on the embedded
         # key: a duplicate attempt replays the durable receipt.
-        attempts = int(
-            (self.state.session(session_id) or {}).get("publish_attempts")
-            or 0
-        ) + 1
+        attempts = int(session.get("publish_attempts") or 0) + 1
         self.state.update_session(session_id, publish_attempts=attempts)
         call_key = gateway_key(self.pack, self.effect_binding, request,
                                attempt=attempts)

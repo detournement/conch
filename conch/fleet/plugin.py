@@ -14,6 +14,7 @@ from ..plugins import (
     Component,
     SlashCommand,
     register_component,
+    register_extension,
     register_mission_tool_provider,
     register_session_tool_provider,
     register_slash_command,
@@ -151,6 +152,7 @@ register_component(Component(
 ))
 
 
+register_extension("tool_hint", "fleet_delegate", "the fleet task plane: `/install fleet`")
 register_session_tool_provider("fleet_delegate", FleetSessionToolProvider())
 register_mission_tool_provider("fleet_delegate", FleetMissionToolProvider())
 register_slash_command(SlashCommand(

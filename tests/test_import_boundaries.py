@@ -20,9 +20,6 @@ Documented exemptions, to move in the packaging stage:
   including the product daemons (conch-controller, conch-worker,
   conch-hostctl); those entry points migrate to the product packages
   when the distributions split.
-- ``conch/remote.py`` — the remote/channel loop is edge-product code;
-  its capitol integrations (origin-bound capitol_control, pack channel
-  flows, capitol_start approvals) are the works→edge seam, deferred.
 """
 
 import ast
@@ -33,10 +30,10 @@ from pathlib import Path
 
 CONCH_ROOT = Path(__file__).resolve().parent.parent / "conch"
 
-PRODUCT_PACKAGES = ("conch.capitol", "conch.fleet")
+PRODUCT_PACKAGES = ("conch.capitol", "conch.ebay", "conch.fleet")
 
 # Foundation exemptions for the product-import gate (see module docstring).
-FOUNDATION_EXEMPT = {"entrypoints.py", "remote.py"}
+FOUNDATION_EXEMPT = {"entrypoints.py"}
 
 
 def module_name(path: Path) -> str:
@@ -109,7 +106,7 @@ class TestKernelNeverImportsProducts(unittest.TestCase):
 
 class TestFoundationNeverImportsProducts(unittest.TestCase):
     """Foundation modules (conch/*.py) never import capitol/fleet at
-    any depth. entrypoints.py and remote.py are documented exemptions
+    any depth. entrypoints.py is the documented exemption
     (see module docstring) that move in the packaging stage."""
 
     def test_foundation_modules(self):
@@ -168,13 +165,12 @@ class TestPluginLoadingStaysCheap(unittest.TestCase):
             "import sys\n"
             "from conch.commands import slash_command_names\n"
             "names = slash_command_names()\n"
-            "assert '/capitol' in names and '/fleet' in names, names\n"
-            "allowed = {'conch.capitol', 'conch.capitol.plugin',\n"
-            "           'conch.fleet', 'conch.fleet.plugin'}\n"
+            "assert '/fleet' in names and '/plugin' in names, names\n"
+            "allowed = {'conch.fleet', 'conch.fleet.plugin'}\n"
             "leaked = sorted(\n"
             "    name for name in sys.modules\n"
             "    if name.startswith(\n"
-            "        ('conch.capitol', 'conch.fleet', 'conch.kernel')\n"
+            "        ('conch.capitol', 'conch.ebay', 'conch.fleet', 'conch.kernel')\n"
             "    ) and name not in allowed\n"
             ")\n"
             "assert not leaked, f'loaded beyond the shims: {leaked}'\n"
@@ -192,7 +188,7 @@ class TestPluginLoadingStaysCheap(unittest.TestCase):
     def test_shell_only_mode_has_no_works_surfaces_or_imports(self):
         script = (
             "import os, sys\n"
-            "os.environ['CONCH_DISABLE_BUNDLED_WORKS'] = '1'\n"
+            "os.environ['CONCH_CAPITOL_BASE_URL'] = 'https://example.invalid'\n"
             "from conch.commands import slash_command_names\n"
             "names = slash_command_names()\n"
             "assert '/capitol' not in names and '/compile' not in names, names\n"

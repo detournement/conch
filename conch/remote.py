@@ -13,15 +13,23 @@ Safety posture (hard requirements from the plan):
 
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import json
 import os
 import re
+import tempfile
 import threading
 import time
+from contextlib import contextmanager
+from copy import deepcopy
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, Optional
 
+from . import plugins
 from .channels import ChannelManager, InboundMessage
+from .policy import evaluate_required_policy
 from .tooling import (
     LocalShellClient,
     LocalShellPolicy,
@@ -46,33 +54,127 @@ MISSION_INPUT_RE = re.compile(
 )
 
 
+@dataclass(frozen=True)
+class RemoteContext:
+    """One allowlisted inbound message and its origin-bound approval surface."""
+
+    plugin: str
+    config: dict
+    message: InboundMessage
+    approvals: ApprovalStore
+    notify: Callable[[str, str, str], Any]
+    interrupt: Callable[[str, str, str], Any]
+
+    def request(self, kind: str, description: str, payload: dict) -> int:
+        """Propose this plugin's registered action; never a shell command."""
+        msg = self.message
+        request_id = self.approvals.add(
+            description, msg.channel, msg.thread_id, msg.sender,
+            kind=kind, payload=payload, plugin=self.plugin,
+        )
+        self.interrupt(
+            f"Approval needed [#{request_id}] ({self.plugin}: {kind}):\n"
+            f"  {description}\nReply 'approve {request_id}' or 'deny {request_id}'.",
+            msg.channel, msg.thread_id,
+        )
+        return request_id
+
+
+@dataclass(frozen=True)
+class RemoteTool:
+    plugin: str
+    factory: Callable[[RemoteContext], Any]
+
+
+@dataclass(frozen=True)
+class ChannelIntake:
+    plugin: str
+    handler: Callable[[RemoteContext], Optional[str]]
+
+
+@dataclass(frozen=True)
+class ApprovalAction:
+    plugin: str
+    handler: Callable[[RemoteContext, int, dict, str], str]
+    reissue: Optional[Callable[[RemoteContext], Optional[str]]] = None
+    revision: str = ""
+    dependencies: tuple[str, ...] = ()
+
+    def pin(self) -> Optional[dict]:
+        """Bind supplied data and any other plugins implementing the action."""
+        records = []
+        for name in (self.plugin, *self.dependencies):
+            record = plugins.active_plugin(name)
+            if not record:
+                return None
+            records.append({key: record[key] for key in ("name", "version", "digest", "dependency_digests")
+                            if key in record})
+        pin = records[0]
+        if self.dependencies:
+            pin["dependencies"] = records[1:]
+        if self.revision:
+            pin["revision"] = self.revision
+        return pin
+
+
+def _registered(kind, registration):
+    plugins.load_builtin_plugins()
+    for name, value in plugins.extensions(kind):
+        # A registration cannot borrow a different plugin's identity.
+        if (isinstance(value, registration) and value.plugin
+                and plugins.plugin_owner(kind, name) == value.plugin):
+            yield name, value
+
+
+def _action(kind: str) -> Optional[ApprovalAction]:
+    for name, action in _registered("approval", ApprovalAction):
+        if name == kind:
+            return action
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Approval store (durable: approvals survive a conch restart)
 # ---------------------------------------------------------------------------
 
-_APPROVAL_FILE_LOCK = threading.RLock()
+def _fingerprint(request_id: int, entry: dict) -> str:
+    # Include the ID so an intact proposal cannot be moved to another slot.
+    data = json.dumps([request_id, entry], sort_keys=True, separators=(",", ":"),
+                      allow_nan=False)
+    return hashlib.sha256(data.encode()).hexdigest()
 
 
 class ApprovalStore:
     def __init__(self):
         self._path = _state_dir() / "remote_approvals.json"
-        self._lock = _APPROVAL_FILE_LOCK
+
+    @contextmanager
+    def _locked(self):
+        # The daemon and the shell may both consume. Lock a stable inode,
+        # not the approvals file which is atomically replaced on each write.
+        self._path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with self._path.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield self._load()
 
     def _load(self) -> Dict[str, Any]:
         try:
             return json.loads(self._path.read_text())
-        except (FileNotFoundError, json.JSONDecodeError, OSError):
+        except FileNotFoundError:
+            # Never recycle request IDs because state was unreadable.
             return {"next_id": 1, "pending": {}}
 
     def _save(self, data: Dict[str, Any]):
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self._path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, indent=2))
-        tmp.replace(self._path)
-        try:
-            self._path.chmod(0o600)
-        except OSError:
-            pass
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=self._path.parent, delete=False
+        ) as tmp:
+            try:
+                json.dump(data, tmp, indent=2)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+                os.replace(tmp.name, self._path)
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
 
     def add(
         self,
@@ -84,20 +186,21 @@ class ApprovalStore:
         *,
         kind: str = "command",
         payload: Optional[Dict[str, Any]] = None,
+        plugin: Optional[str] = None,
     ) -> int:
-        """Register a pending approval bound to its origin.
-
-        ``kind`` selects what consuming the approval *does*: ``command``
-        (the original remote-shell flow) runs the approved command; any
-        other kind is a flow-pack approval class (e.g. ``ebay_publish``)
-        whose consume *constructs* an exact typed request from the pinned
-        immutable contract — never runs a command. For non-command kinds,
-        ``command`` holds a human-readable description and ``payload``
-        carries the kind's pinned parameters.
-        """
-        with self._lock:
-            data = self._load()
-            request_id = int(data.get("next_id", 1))
+        """Pin a shell command or a registered action and its exact payload."""
+        if kind == "command":
+            if plugin is not None or payload is not None:
+                raise ValueError("A plugin action cannot request shell approval")
+        else:
+            action = _action(kind)
+            pin = action.pin() if action else None
+            if not pin or (plugin is not None and plugin != pin["name"]):
+                raise ValueError(f"No active approval handler for {kind!r}")
+            if not (channel and thread_id and sender and isinstance(payload, dict)):
+                raise ValueError("Plugin approvals require an origin and payload")
+        with self._locked() as data:
+            request_id = int(data["next_id"])
             data["next_id"] = request_id + 1
             entry: Dict[str, Any] = {
                 "command": command,
@@ -108,17 +211,15 @@ class ApprovalStore:
                 "created_at": time.time(),
             }
             if kind != "command":
-                entry["kind"] = kind
-            if payload:
-                entry["payload"] = payload
-            data.setdefault("pending", {})[str(request_id)] = entry
+                entry.update(kind=kind, plugin=pin, payload=payload)
+            entry["fingerprint"] = _fingerprint(request_id, entry)
+            data["pending"][str(request_id)] = entry
             self._save(data)
             return request_id
 
     def pop(self, request_id: int) -> Optional[Dict[str, Any]]:
-        with self._lock:
-            data = self._load()
-            entry = data.get("pending", {}).pop(str(request_id), None)
+        with self._locked() as data:
+            entry = data["pending"].pop(str(request_id), None)
             if entry is not None:
                 self._save(data)
             return entry
@@ -133,32 +234,38 @@ class ApprovalStore:
         max_age: float = REMOTE_APPROVAL_TTL_SECONDS,
     ) -> tuple:
         """Atomically consume an unexpired approval bound to its origin."""
-        with self._lock:
-            data = self._load()
-            pending = data.get("pending", {})
+        entry, error, _ = self._consume(request_id, channel, thread_id, sender, max_age)
+        return entry, error
+
+    def _consume(self, request_id, channel, thread_id, sender, max_age):
+        """Return the exact action checked, including for expiry reissue."""
+        with self._locked() as data:
+            pending = data["pending"]
             entry = pending.get(str(request_id))
             if entry is None:
-                return None, "missing"
-            age = time.time() - float(entry.get("created_at", 0) or 0)
-            if max_age > 0 and age > max_age:
-                pending.pop(str(request_id), None)
-                self._save(data)
-                return None, "expired"
-            expected = (
-                str(entry.get("channel") or ""),
-                str(entry.get("thread_id") or ""),
-                str(entry.get("sender") or ""),
-            )
-            actual = (str(channel), str(thread_id), str(sender))
-            if expected != actual:
-                return None, "origin_mismatch"
-            pending.pop(str(request_id), None)
+                return None, "missing", None
+            origin = (entry.get("channel"), entry.get("thread_id"), entry.get("sender"))
+            if origin != (channel, thread_id, sender):
+                return None, "origin_mismatch", None
+            del pending[str(request_id)]
             self._save(data)
-            return entry, ""
+
+        # Burn the ID before handing control to any plugin. In particular,
+        # an interrupted or denied dispatch must not be retryable.
+        fingerprint = entry.pop("fingerprint", None)
+        if fingerprint != _fingerprint(request_id, entry):
+            return None, "stale", None
+        action = None
+        if "kind" in entry:
+            action = _action(entry["kind"])
+            if not action or not entry.get("plugin") or action.pin() != entry["plugin"]:
+                return None, "stale", None
+        if max_age > 0 and time.time() - entry["created_at"] > max_age:
+            return None, "expired", action
+        return entry, "", action
 
     def pending(self) -> Dict[str, Any]:
-        with self._lock:
-            return dict(self._load().get("pending", {}))
+        return self._load()["pending"]
 
 
 # ---------------------------------------------------------------------------
@@ -242,11 +349,8 @@ REMOTE_SYSTEM_PROMPT = (
 # Tools a remote session must never see. personal_items is deliberately
 # NOT here: channel capture ("todo: renew passport by Oct 1" over SMS) is
 # a design goal of the personal-items plan, and the fail-closed sender
-# allowlists in channels.py gate who can reach it. capitol_control is
-# deliberately NOT here either: reads and HITL responses are the channel
-# steering surface — but the per-turn client is swapped for an
-# origin-bound variant whose effectful `start` proposes an approval
-# (see _remote_clients), mirroring the RemoteShellClient cap.
+# allowlists in channels.py gate who can reach it. Plugin session tools
+# additionally require an explicit, origin-bound remote factory.
 REMOTE_EXCLUDED_TOOLS = {
     "delegate_task", "fan_out", "conch_config", "manage_tools", "skill_manage",
     "todo_list", "api_layer", "conch_introspect", "interactive_terminal",
@@ -302,7 +406,6 @@ class RemoteLoop:
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._turn_lock = threading.RLock()
-        self._pack_flows_cache = None
 
     # --- session mapping (channel thread == conch conversation) -----------
 
@@ -355,12 +458,21 @@ class RemoteLoop:
         )
         return self.manager.notify(text, channel=channel, thread_id=thread_id)
 
+    def _context(self, plugin: str, message: InboundMessage) -> RemoteContext:
+        return RemoteContext(
+            plugin, self.config, message, self.approvals,
+            self.manager.notify, self._notify_interrupt,
+        )
+
     def _remote_clients(
-        self, pool: Dict[str, Any], channel: str, thread_id: str, sender: str
+        self, pool: Dict[str, Any], channel: str, thread_id: str, sender: str,
+        *, message: Optional[InboundMessage] = None,
     ) -> Dict[str, Any]:
+        plugins.load_builtin_plugins()
         clients = {
             k: v for k, v in (pool or {}).items()
             if k not in REMOTE_EXCLUDED_TOOLS and k != "local_shell"
+            and not plugins.plugin_owner("session_tool", k)
         }
         clients["local_shell"] = RemoteShellClient(
             self.approvals,
@@ -381,34 +493,33 @@ class RemoteLoop:
                 if id(client) not in variants:
                     variants[id(client)] = client.remote_variant()
                 clients[key] = variants[id(client)]
-        if "capitol_control" in clients:
-            # Origin-bound variant: reads and HITL responses pass
-            # through; an effectful start pins its exact payload into an
-            # approval on this thread (lazy import — only
-            # Capitol-configured pools carry the key).
-            from .capitol.tool import CapitolSessionClient
-
-            clients["capitol_control"] = CapitolSessionClient(
-                self.config,
-                remote_origin={
-                    "channel": channel,
-                    "thread_id": thread_id,
-                    "sender": sender,
-                },
-                approvals=self.approvals,
-                notify=lambda text, tid: self._notify_interrupt(
-                    text, channel, tid
-                ),
-            )
+        for name, tool in _registered("remote_tool", RemoteTool):
+            if (name not in pool or name in REMOTE_EXCLUDED_TOOLS or name == "local_shell"
+                    or plugins.plugin_owner("session_tool", name) != tool.plugin):
+                continue
+            origin = message or InboundMessage(channel, sender, "", thread_id)
+            client = tool.factory(self._context(tool.plugin, origin))
+            if client is not None:
+                clients[name] = client
         return clients
 
-    def _remote_tools(self, chat_state) -> Optional[List[dict]]:
-        pool = getattr(chat_state, "tools", None) or []
+    def _remote_tools(self, chat_state, clients):
+        # The host's tool_map also contains its local clients. Never leave a
+        # fallback route through it to an excluded or unswapped local tool.
+        def allowed(name):
+            return (name not in REMOTE_EXCLUDED_TOOLS and
+                    (name in clients or not plugins.plugin_owner("session_tool", name)))
+
         tools = [
-            t for t in pool
-            if t.get("function", {}).get("name") not in REMOTE_EXCLUDED_TOOLS
+            t for t in getattr(chat_state, "tools", None) or []
+            if allowed(t.get("function", {}).get("name"))
         ]
-        return tools or None
+        tool_map = {
+            name: clients.get(name, client)
+            for name, client in (getattr(chat_state, "tool_map", None) or {}).items()
+            if allowed(name)
+        }
+        return tools or None, tool_map
 
     def _run_turn(self, message: InboundMessage) -> str:
         from .providers import RAW_FNS
@@ -455,14 +566,15 @@ class RemoteLoop:
             session.attach_clients(
                 self._remote_clients(
                     clients_pool, message.channel, message.thread_id,
-                    message.sender,
+                    message.sender, message=message,
                 ),
                 bind=False,
             )
+            tools, tool_map = self._remote_tools(chat_state, session.builtin_clients)
             reply, usage = session.run_turn(
                 messages,
-                tools=self._remote_tools(chat_state),
-                tool_map=getattr(chat_state, "tool_map", {}) or {},
+                tools=tools,
+                tool_map=tool_map,
                 max_tool_rounds=int(self.config.get("remote_rounds", 8) or 8),
             )
         finally:
@@ -492,42 +604,10 @@ class RemoteLoop:
             self._conv_mgr.save(conv)
         return reply or "(no response)"
 
-    # --- flow-pack channel intake ---------------------------------------------
-
-    def _packs_configured(self) -> bool:
-        return bool(str(self.config.get("capitol_base_url") or "").strip())
-
-    def _pack_flows(self):
-        """Channel flows for every loaded flow pack. Lazy: sessions
-        without Capitol config never import the pack engine."""
-        if self._pack_flows_cache is None:
-            from .capitol.packs.registry import channel_flows
-
-            self._pack_flows_cache = channel_flows(
-                self.config,
-                self.approvals,
-                lambda text, channel, thread_id: self.manager.notify(
-                    text, channel=channel, thread_id=thread_id
-                ),
-            )
-        return self._pack_flows_cache
-
-    def _pack_flow_for_kind(self, kind: str):
-        """The pack channel flow that declares approval-store *kind*."""
-        for flow in self._pack_flows():
-            if kind in flow.pack.approval_kinds():
-                return flow
-        return None
-
-    def _maybe_pack_intake(self, message: InboundMessage) -> Optional[str]:
-        """Messages matching a pack's channel intake (and replies in bound
-        pack threads) route into that pack's governed pipeline instead of
-        the model turn. Inbound text stays business data throughout — it
-        never selects tools."""
-        if not self._packs_configured():
-            return None
-        for flow in self._pack_flows():
-            reply = flow.handle_message(message)
+    def _maybe_channel_intake(self, message: InboundMessage) -> Optional[str]:
+        """First matching intake handles the message instead of a model turn."""
+        for _, intake in _registered("channel", ChannelIntake):
+            reply = intake.handler(self._context(intake.plugin, message))
             if reply is not None:
                 return reply
         return None
@@ -563,7 +643,7 @@ class RemoteLoop:
             else:
                 reply = self._maybe_mission_input(message)
                 if reply is None:
-                    reply = self._maybe_pack_intake(message)
+                    reply = self._maybe_channel_intake(message)
                 if reply is None:
                     reply = self._run_turn(message)
             reply = self._bound_reply(reply)
@@ -588,60 +668,40 @@ class RemoteLoop:
             )
         except (TypeError, ValueError):
             ttl = REMOTE_APPROVAL_TTL_SECONDS
-        # Peek at the kind before the atomic consume discards an expired
-        # entry — an expired *pack* approval gets a fresh one reissued.
-        pending_kind = str(
-            (self.approvals.pending().get(str(request_id)) or {}).get("kind")
-            or "command"
-        )
-        entry, error = self.approvals.consume(
-            request_id,
-            channel=message.channel,
-            thread_id=message.thread_id,
-            sender=message.sender,
-            max_age=ttl,
+        entry, error, action = self.approvals._consume(
+            request_id, message.channel, message.thread_id, message.sender, ttl,
         )
         if entry is None:
             if error == "expired":
-                if pending_kind != "command" and self._packs_configured():
-                    flow = self._pack_flow_for_kind(pending_kind)
-                    if flow is not None:
-                        reissued = flow.reissue_expired(message)
-                        if reissued:
-                            return reissued
+                if action and action.reissue:
+                    reissued = action.reissue(self._context(action.plugin, message))
+                    if reissued:
+                        return reissued
                 return f"Approval #{request_id} expired; request it again."
             if error == "origin_mismatch":
                 return (
                     f"Approval #{request_id} belongs to a different sender "
                     "or conversation."
                 )
-            return f"No pending approval #{request_id}."
-        entry_kind = str(entry.get("kind") or "command")
-        if entry_kind == "capitol_start":
-            # A model-proposed workflow start (capitol_control over a
-            # channel): consuming constructs the exact pinned
-            # call_workflow — workflow, inputs, idempotency key were
-            # frozen at propose time, never re-read from model output.
-            from .capitol.tool import consume_capitol_start
-
-            return consume_capitol_start(
-                request_id, entry, verb, self.config
-            )
-        if entry_kind != "command":
-            # Consuming a pack approval never runs a command: the pack's
-            # flow constructs the exact typed request from the pinned
-            # immutable contract (the second staleness check runs
-            # Capitol-side).
-            flow = (
-                self._pack_flow_for_kind(entry_kind)
-                if self._packs_configured() else None
-            )
-            if flow is None:
+            if error == "stale":
                 return (
-                    f"Approval #{request_id} has kind {entry_kind!r} but "
-                    "no configured flow pack handles it; nothing was done."
+                    f"Approval #{request_id} is stale or the plugin is unavailable; "
+                    "nothing was done. Request it again."
                 )
-            return flow.handle_approval(request_id, entry, verb, message)
+            return f"No pending approval #{request_id}."
+        if action:
+            if verb == "approve":
+                decision = evaluate_required_policy(
+                    "remote.approval", {"id": request_id, **deepcopy(entry)}
+                )
+                if not decision.allowed:
+                    return (
+                        f"Approval #{request_id} denied by required policy: "
+                        f"{decision.reason or decision.check or 'no reason given'}"
+                    )
+            return action.handler(
+                self._context(action.plugin, message), request_id, entry, verb
+            )
         if verb == "deny":
             return f"Denied #{request_id}: `{entry['command']}` will not run."
         from .tooling import run_hook
@@ -653,8 +713,6 @@ class RemoteLoop:
         }
         # Even an explicitly user-approved command passes required policy:
         # deterministic policy authorizes, and it fails closed.
-        from .policy import evaluate_required_policy
-
         decision = evaluate_required_policy(
             "pre_tool_use",
             {

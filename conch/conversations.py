@@ -318,6 +318,8 @@ class Conversation:
     usage: Dict[str, Any] = field(default_factory=dict)
     # Bounded file references from an explicit /new, not the old transcript.
     previous_context: str = ""
+    parent_id: str = ""
+    branch_turn: int = 0
 
     @property
     def path(self) -> Path:
@@ -335,6 +337,8 @@ class Conversation:
             "updated_at": self.updated_at,
             "usage": self.usage,
             "previous_context": self.previous_context,
+            "parent_id": self.parent_id,
+            "branch_turn": self.branch_turn,
         }
 
     def storage_copy(self) -> "Conversation":
@@ -352,6 +356,7 @@ class Conversation:
             schema_version=self.schema_version,
             usage=dict(self.usage),
             previous_context=_scrub_text(self.previous_context),
+            parent_id=self.parent_id, branch_turn=self.branch_turn,
         )
 
     def save(self):
@@ -396,6 +401,8 @@ class Conversation:
             usage=usage if isinstance(usage, dict) else {},
             previous_context=_scrub_text(previous_context)
             if isinstance(previous_context, str) else "",
+            parent_id=data.get("parent_id", ""),
+            branch_turn=data.get("branch_turn", 0),
         )
 
 
@@ -692,7 +699,7 @@ def _index_lock(path: Path) -> Iterator[None]:
         os.close(fd)  # closing releases the lock
 
 
-def delete_workspace_state(conv_id: str, *, keep_empty_plan=False):
+def delete_workspace_state(conv_id: str, *, keep_empty_plan=False, clearing=False):
     """Remove companion files too, whether deleted from the shell or browser."""
     from .rewind import Rewind
     from .terminal_drafts import delete_drafts
@@ -716,6 +723,17 @@ def delete_workspace_state(conv_id: str, *, keep_empty_plan=False):
             print(f"Could not remove saved plan: {exc}", file=sys.stderr)
     if not Rewind.delete_saved(conv_id):
         print("Could not remove saved rewind associations.", file=sys.stderr)
+    from .fanout import FanOutClient
+    from .memory import MemoryStore
+
+    try:
+        FanOutClient.delete_saved(conv_id)
+    except OSError:
+        print("Could not remove saved team. Close any other active shell.", file=sys.stderr)
+    try:
+        MemoryStore().forget_session(conv_id, revoke=not clearing)
+    except (ValueError, OSError):
+        print("Could not remove session memories. Check memory storage.", file=sys.stderr)
 
 
 class ConversationManager:
@@ -763,6 +781,8 @@ class ConversationManager:
             "updated_at": conv.updated_at,
             "message_count": len(conv.messages),
             "usage": dict(conv.usage),
+            "parent_id": conv.parent_id,
+            "branch_turn": conv.branch_turn,
         }
 
         def change(index: Dict[str, Any]) -> bool:
@@ -804,6 +824,8 @@ class ConversationManager:
                 pass
 
     def load(self, conv_id: str) -> Optional[Conversation]:
+        if not re.fullmatch(r"[\w-]+", conv_id):
+            return None
         path = _state_dir() / f"{conv_id}.json"
         if not path.exists():
             return None
@@ -873,6 +895,8 @@ class ConversationManager:
                 pass
 
     def delete(self, conv_id: str) -> bool:
+        if not re.fullmatch(r"[\w-]+", conv_id):
+            return False
         path = _state_dir() / f"{conv_id}.json"
         if not path.exists():
             return False
@@ -901,7 +925,7 @@ class ConversationManager:
         self.save(conv)
         return conv
 
-    def fork(self, source: Any) -> Optional[Conversation]:
+    def fork(self, source: Any, *, turn: Optional[int] = None) -> Optional[Conversation]:
         """A new saved conversation holding an independent copy of
         *source*'s messages (object or id; None when the id is unknown),
         titled ``<title> (fork)``. Usage starts empty: what was spent
@@ -909,14 +933,77 @@ class ConversationManager:
         original = source if isinstance(source, Conversation) else self.load(source)
         if original is None:
             return None
-        forked = self.create(model=original.model, provider=original.provider)
-        forked.messages = copy.deepcopy(original.messages)
-        forked.previous_context = original.previous_context
+        starts = [i for i, m in enumerate(original.messages) if is_user_prompt(m)]
+        if turn is not None and (type(turn) is not int or not 1 <= turn <= len(starts)):
+            raise ValueError(f"Choose a turn from 1 to {len(starts)}.")
+        end = starts[turn] if turn is not None and turn < len(starts) else len(original.messages)
+        # Cut at real prompts, not tool results carried in user messages.
+        forked = Conversation(id=uuid.uuid4().hex[:8], title="", model=original.model,
+                              provider=original.provider, parent_id=original.id,
+                              branch_turn=turn if turn is not None else len(starts),
+                              messages=copy.deepcopy(original.messages[:end]),
+                              previous_context=original.previous_context)
         base = normalize_title(original.title) or "New conversation"
         forked.title = f"{base[:TITLE_MAX_CHARS - 7].rstrip()} (fork)"
         forked.usage = {}
         self.save(forked)
         return forked
+
+    def tree(self, current_id: str) -> List[str]:
+        """Render branch ancestry without opening transcripts or following stale links."""
+        entries = {e["id"]: e for e in self.list_all()}
+        children = {}
+        for key, entry in entries.items():
+            parent = entry.get("parent_id")
+            children.setdefault(parent if parent in entries else "", []).append(key)
+        seen = set()
+        lines = []
+        for root in [*children.get("", ()), *entries]:
+            pending = [(root, 0)]
+            while pending:
+                key, depth = pending.pop()
+                if key in seen:
+                    continue
+                seen.add(key)
+                item = entries[key]
+                parent = item.get("parent_id")
+                prefix = "  " * min(depth, 24) + ("└ " if depth else "")
+                origin = f" (from {parent} at turn {item.get('branch_turn', 0)})" if parent else ""
+                line = f"{prefix}{'*' if key == current_id else ' '} {key} {item['title']}{origin}"
+                lines.append("".join(c for c in _scrub_text(line) if c.isprintable()))
+                pending.extend((child, depth + 1) for child in reversed(children.get(key, ())))
+        return lines
+
+    def semantic_search(self, query: str, limit: int = 20) -> List[dict]:
+        """Explicit local history search. Never include system prompts or recalled context."""
+        from .semantic import semantic_rank
+
+        candidates, passages = [], []
+        for entry in self.list_all():
+            conv = self.load(entry["id"])
+            if not conv:
+                continue
+            title = _scrub_text(normalize_title(conv.title))
+            for i, message in enumerate(conv.messages):
+                if message.get("role") not in ("user", "assistant"):
+                    continue
+                text = _scrub_text(" ".join(prompt_text(message).split()))
+                for offset in range(0, len(text), 4000):
+                    clean = text[offset:offset + 4000]
+                    candidates.append((conv.id, title, i, message["role"], clean, len(conv.messages)))
+                    passages.append(clean)
+        hits = {}
+        for index, score in semantic_rank(query, passages, len(passages)):
+            key, title, number, role, text, count = candidates[index]
+            if key not in hits and len(hits) >= limit:
+                continue
+            hit = hits.setdefault(key, dict(id=key, title=title, message_count=count,
+                                             score=round(score, 3), matches=[]))
+            if len(hit["matches"]) < 3:
+                snippet = _extract_snippet(text, query.lower().split())
+                hit["matches"].append(dict(role=role, message_index=number,
+                                           snippet="".join(c for c in snippet if c.isprintable())))
+        return list(hits.values())
 
     def list_all(self) -> List[Dict[str, Any]]:
         return list(self._index.get("conversations", []))

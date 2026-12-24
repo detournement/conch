@@ -10,6 +10,7 @@ drill gate.
 from __future__ import annotations
 
 import json
+import unittest
 import uuid
 from typing import Any, Dict, List
 
@@ -24,6 +25,15 @@ WORKFLOW_IDENTITY = f"{PREFIX}-funding-daily-report"
 AGENT_IDENTITY = f"{PREFIX}-funding-report"
 SCHEDULE_IDENTITY = f"{PREFIX}-funding-report-5pm"
 PACK_NAME = f"{PREFIX}-funding-report"
+
+
+def enable_compiler():
+    """Cards carry the Works mission envelope, not a core field."""
+    from tests.plugin_support import enabled
+
+    context = enabled("works")
+    context.__enter__()
+    unittest.addModuleCleanup(context.__exit__, None, None, None)
 
 
 def catalog_struct(node_id: str, params, out_ports,

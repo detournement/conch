@@ -330,8 +330,9 @@ def _conch_secret_files() -> List[str]:
     files = [
         get_env_file_path(), get_env_manifest_path(), config_path,
         str(Path(config_path).parent / "mcp.json"),
-        os.path.join(os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local/state"),
-                     "conch", "continuity"),
+        str(Path(config_path).parent / "facts.md"),
+        *(os.path.join(os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local/state"),
+                       "conch", name) for name in ("continuity", "feedback", "teams", "memory.json")),
     ]
     resolved = []
     for item in files:

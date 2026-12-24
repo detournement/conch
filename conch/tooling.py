@@ -2222,6 +2222,8 @@ class SaveMemoryClient:
                 "instead (e.g. which env var, keychain item, or config file "
                 "holds the credential)."
             )}]}
+        except (ValueError, OSError):
+            return {"content": [{"type": "text", "text": "Error: memory could not be saved."}]}
         return {"content": [{"type": "text", "text": f"Saved memory #{entry['id']}: {content}"}]}
 
 
@@ -2321,27 +2323,10 @@ class SearchConversationsClient:
                 sections.append("")
 
         if self._memory:
-            from .memory import credential_withheld as _memory_read_guard
-
-            mem_entries = self._memory.get_all()
-            mem_hits = []
-            for entry in mem_entries:
-                content = str(entry.get("content", ""))
-                # Same scan-on-read guard as memory retrieval: a legacy
-                # credential-bearing entry must not surface through search
-                # either. (Config files are intentionally NOT guarded here
-                # — finding the user's own configured keys is this tool's
-                # documented purpose; the memory store must never hold any.)
-                if _memory_read_guard(content, "search_conversations"):
-                    continue
-                content_lower = content.lower()
-                count = sum(content_lower.count(kw) for kw in keywords)
-                if count:
-                    mem_hits.append((count, entry))
+            mem_hits = self._memory.rank_entries(query, limit=5)
             if mem_hits:
-                mem_hits.sort(key=lambda x: x[0], reverse=True)
                 sections.append("## Memories\n")
-                for _, entry in mem_hits[:5]:
+                for entry in mem_hits:
                     sections.append(f"  #{entry['id']}: {entry['content']}")
                 sections.append("")
 
@@ -2459,6 +2444,7 @@ class TodoListClient:
         with self._lock:
             self._generation += 1
             self._items: List[dict] = []
+            self._updated: Dict[str, str] = {}
             self._live: Set[int] = set()
             self._guidance: List[str] = []
             self._revision = ""
@@ -2491,6 +2477,10 @@ class TodoListClient:
                 # IDs. Don't accept a stale tool call addressed to the old one.
                 if any(key < self._next_id for key in seen):
                     self._revision = self._new_revision()
+                updated = data.get("updated", {})
+                if isinstance(updated, dict):
+                    self._updated = {str(key): updated[str(key)] for key in seen
+                                     if isinstance(updated.get(str(key)), str)}
                 self._items = rows
                 self._next_id = max(next_id, self._next_id)
             except FileNotFoundError:
@@ -2511,12 +2501,12 @@ class TodoListClient:
             raise ValueError(f"Use 1–{self.MAX_TEXT} characters per step.")
         return text
 
-    def _save(self, items, next_id):
+    def _save(self, items, next_id, updated):
         if self._path is None:
             return
         from .conversations import _atomic_write_text, _ensure_private_dir, _index_lock
 
-        data = json.dumps(dict(items=items, next_id=next_id), ensure_ascii=False)
+        data = json.dumps(dict(items=items, next_id=next_id, updated=updated), ensure_ascii=False)
         try:
             _ensure_private_dir(self._path.parent)
             with _index_lock(self._path):
@@ -2544,7 +2534,7 @@ class TodoListClient:
                     row["owner"] += " (previous session)"
             return rows
 
-    def view(self, jobs=None):
+    def view(self, jobs=None, *, progress=False):
         """Return editor generation and rows with worker evidence, not inferred task progress."""
         with self._lock:
             rows = self.snapshot()
@@ -2552,12 +2542,16 @@ class TodoListClient:
             workers = ({j["id"]: j for j in board.jobs()}
                        if self._live and board is self._jobs and board is not None else {})
             for row in rows:
+                if progress:
+                    row["updated"] = self._updated.get(str(row["id"]))
                 if not row["owner"]:
                     continue
                 linked = row["id"] in self._live
                 job = workers.get(row["owner"]) if linked else None
                 if job:
                     row["worker"] = self.clean(f"{job.get('name') or ''} {job['status']}")
+                    if progress and job.get("activity") and job["activity"] != job["status"]:
+                        row["activity"] = self.clean(job["activity"])
                 else:
                     row["worker"] = "unavailable" if linked else "previous session"
             return self._generation, rows
@@ -2660,7 +2654,20 @@ class TodoListClient:
                 raise ValueError("Unknown plan action.")
         if items == self._items and live == self._live:
             return
-        self._save(items, next_id)
+        # Timestamps describe edits, not evidence that a step ran. Keep them
+        # out of snapshots, model context and optimistic row comparisons.
+        updated = self._updated.copy()
+        if action == "clear":
+            updated.clear()
+        elif action == "remove":
+            updated.pop(str(key), None)
+        else:
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+            changed = range(self._next_id, next_id) if action == "add" else (key,)
+            for item_id in changed:
+                updated[str(item_id)] = stamp
+        self._save(items, next_id, updated)
+        self._updated = updated
         self._items, self._next_id, self._live = items, next_id, live
         # An in-flight tool call cannot undo edits, even after steering has
         # drained or the same step has been edited twice.
@@ -3565,9 +3572,7 @@ class DelegateTaskClient:
     # delegated sub-turn implicitly. A skill that lists one in its
     # allowed tools is the operator's explicit offer (the fleet
     # analogue: a worker only sees a tool its task envelope names).
-    IMPLICITLY_EXCLUDED_TOOLS = frozenset({
-        "personal_items", "capitol_control", "fleet_delegate",
-    })
+    IMPLICITLY_EXCLUDED_TOOLS = frozenset({"personal_items", "fleet_delegate"})
 
     DEFAULT_ROUNDS = 10
 
@@ -3702,6 +3707,9 @@ class DelegateTaskClient:
         model = ((skill or {}).get("model") or str(self._config.get("subagent_model") or "")
                  or str(self._config.get("chat_model") or self._config.get("model") or "")).strip()
         provider = ((skill or {}).get("provider") or str(self._config.get("provider") or "")).lower()
+        from .plugins import is_plugin_id
+        if any(is_plugin_id(v) for v in (provider, self._config.get("provider"), model.partition("/")[0])):
+            return self._text("Error: plugin providers support foreground chat only.")
         if provider and model and model.split("/", 1)[0].lower() != provider:
             model = f"{provider}/{model}"
         label = f"[{skill['name']}] {task}" if skill else task
@@ -3780,7 +3788,10 @@ class DelegateTaskClient:
                 k: v for k, v in self._builtin_clients.items() if k in allowed
             }
         else:
+            from .plugins import session_tool_providers
+
             excluded = self.EXCLUDED_TOOLS | self.IMPLICITLY_EXCLUDED_TOOLS
+            excluded = excluded.union(name for name, _ in session_tool_providers())
             pool = getattr(self._chat_state, "tools", None) or []
             sub_tools = [
                 t for t in pool
@@ -4011,7 +4022,7 @@ def inject_builtin_tools(all_tools: List[dict], tool_map: Dict[str, Any], client
         from .fanout import FAN_OUT_TOOL
 
         builtin.append(FAN_OUT_TOOL)
-    # Product tools (capitol_control, fleet_delegate, ...) advertise
+    # Product tools advertise
     # their schemas through the session-tool seam. Only sessions whose
     # config gate passed carry the client (bootstrap), so only they pay
     # for the schema import.
@@ -4020,7 +4031,10 @@ def inject_builtin_tools(all_tools: List[dict], tool_map: Dict[str, Any], client
     load_builtin_plugins()
     for provider_name, provider in session_tool_providers():
         if provider_name in clients:
-            builtin.append(provider.tool_def())
+            definition = provider.tool_def()
+            if definition["function"]["name"] != provider_name:
+                raise ValueError(f"Session tool name mismatch: {provider_name}")
+            builtin.append(definition)
     if "skill_manage" in clients:
         builtin.append(SKILL_MANAGE_TOOL)
     if "conch_introspect" in clients:
@@ -4371,6 +4385,10 @@ class ConchConfigClient:
                         )
             return self._text("\n".join(lines))
 
+        if action in ("set_model", "set_provider") and (
+                self._provider.startswith("plugin:") or "plugin:" in value.lower()):
+            return self._text("Plugin provider changes require an explicit /provider or /model command.")
+
         if action == "set_model":
             if not value:
                 return self._text("Error: provide a model name in 'value'")
@@ -4588,6 +4606,9 @@ class ConchConfigClient:
             )
 
             key = str(arguments.get("key") or "").strip().lower()
+            if key in ("fanout_model", "subagent_model", "side_task_model", "colorscheme") and (
+                    "plugin:" in value.lower() or self._provider.startswith("plugin:")):
+                return self._text("Plugin configuration changes require an explicit local selection.")
             setting = BY_KEY.get(key)
             if setting is None:
                 return self._text(f"Unknown setting '{key}'. Settings: {', '.join(BY_KEY)}.")

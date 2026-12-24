@@ -19,6 +19,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -100,12 +101,20 @@ class TestWheelCarriesTheSatellite(unittest.TestCase):
     available at all (offline sandbox without setuptools)."""
 
     def build_wheel(self, tmp: Path) -> Path:
+        # Build like a fresh install, not from a previous wheel's build/lib.
+        source = tmp / "source"
+        shutil.copytree(REPO_ROOT / "conch", source / "conch",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        for name in ("pyproject.toml", "README.md", "LICENSE", "CHANGELOG.md", "MANIFEST.in"):
+            shutil.copy2(REPO_ROOT / name, source / name)
         commands = [
             [sys.executable, "-m", "pip", "wheel", "--no-deps",
-             "--no-build-isolation", "-w", str(tmp), str(REPO_ROOT)],
+             "--no-build-isolation", "-w", str(tmp), str(source)],
             [sys.executable, "-m", "pip", "wheel", "--no-deps",
-             "-w", str(tmp), str(REPO_ROOT)],
+             "-w", str(tmp), str(source)],
         ]
+        if shutil.which("uv"):
+            commands.append(["uv", "build", "--wheel", "--out-dir", str(tmp), str(source)])
         errors = []
         for command in commands:
             try:
@@ -130,6 +139,8 @@ class TestWheelCarriesTheSatellite(unittest.TestCase):
             wheel = self.build_wheel(Path(tmp_name))
             with zipfile.ZipFile(wheel) as archive:
                 names = set(archive.namelist())
+                self.assertFalse([path for path in names if path.startswith(
+                    ("conch/capitol/", "conch/ebay/", "conch/skills_data/capitol"))])
                 base = "conch/satellites/browser_capture"
                 for name in EXTENSION_FILES:
                     self.assertIn(f"{base}/extension/{name}", names)

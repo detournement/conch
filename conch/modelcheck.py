@@ -54,6 +54,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .config import display_path, get_config_path, local_only_enabled, set_config_values
+from .plugins import is_plugin_id
 from .render import Spinner
 
 # Exit status for a run that fails closed on the model check (sysexits
@@ -983,6 +984,9 @@ def probe_model(provider: str, model: str, config: dict, *,
             result = _probe_custom(model, config, timeout)
         elif provider in CLOUD_PROVIDERS:
             result = _probe_cloud(provider, model, config, timeout)
+        elif is_plugin_id(provider):
+            result = ProbeResult(provider, model, MISCONFIGURED,
+                                 "SDK v1 plugin models are declared, not live-verifiable.")
         else:
             result = ProbeResult(provider, model, MISCONFIGURED, f"unknown provider '{provider}'")
     except Exception as exc:  # probe errors must not disclose credentials or provider bodies
@@ -1360,6 +1364,8 @@ def candidate_from_fallback(entry: str, config: dict) -> Tuple[Optional[Candidat
     model = model.strip()
     if not model:
         return None, f"'{entry}' has no model"
+    if is_plugin_id(provider) or is_plugin_id(config.get("provider")):
+        return None, "Plugin provider routes require manual selection."
     if provider == "llamaidx":
         from .llamaidx import NAMESPACE_PREFIX, resolve_llamaidx_model, llamaidx_selection_overrides
 
@@ -1492,6 +1498,16 @@ def ensure_working_model(config: dict, *, interactive: bool,
     """
     provider = (config.get("provider") or "").lower()
     model = (config.get("chat_model") or config.get("model") or "").strip()
+    if is_plugin_id(provider):
+        # Never bill a test request, mark this model as verified, redirect to
+        # another model, or trust a cached result for a replaced implementation.
+        from .bootstrap import StartupError
+        from .providers import validate_model_for_provider
+
+        valid, reason = validate_model_for_provider(provider, model, config)
+        if not valid:
+            raise StartupError(f"conch: {reason}", code=MODEL_CHECK_EXIT_CODE)
+        return ModelCheckOutcome(provider, model, None, checked=False)
     if not model_check_enabled(config):
         return ModelCheckOutcome(provider, model, None, checked=False)
     if use_cache:

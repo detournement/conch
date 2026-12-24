@@ -383,7 +383,7 @@ api_key_env=
 # --- Personal items (todos, recipes, papers) ------------------------------------
 # The /todo and /list commands and the personal_items tool store durable
 # personal records in named spaces inside the local mission kernel. Local-only
-# by design: never sent to Capitol, never consolidated into shared lessons,
+# by design: never sent to external workflows or shared lessons,
 # and the credential write-guard rejects secret-bearing items whole. No keys
 # are required. Reserved for P2 (the morning-digest cadence mission over the
 # notify channel): the local hour the digest fires.
@@ -504,7 +504,7 @@ api_key_env=
 # Slack: create a bot, set SLACK_BOT_TOKEN in the environment.
 # Bot scopes: chat:write + the history scope for your channel type
 # (channels:history public / groups:history private / im:history DM), plus
-# files:read for photo attachments (eBay pilot intake). After adding a
+# files:read for photo attachments. After adding a
 # scope, reinstall the app to the workspace to mint a fresh bot token.
 # Attachments from allowlisted senders are downloaded to the quarantine
 # dir under the XDG state dir and validated (JPEG/PNG/GIF/WebP by magic
@@ -527,83 +527,21 @@ api_key_env=
 # Repository map injected when cwd is a git repo (~1k tokens). On by default.
 #repo_map=true
 
-# --- Capitol A2A ---------------------------------------------------------------
-# Works is an optional conch-works distribution. /install works installs it
-# into the current Conch Python environment from the private GitHub SSH source
-# by default; override with CONCH_WORKS_PACKAGE_SPEC, /install works --package,
-# or this non-secret package spec (for example, a local wheel).
-#works_package_spec=/path/to/conch_works-0.7.1-py3-none-any.whl
-#
-# Conch drives governed Capitol workflows over the A2A gateway. The bearer
-# token is NEVER stored here: capitol_bearer_env names the environment
-# variable it is read from; if that is unset, the A2Actrl registry
-# (~/.capitol-a2a/agents.yaml) entry matching the org+agent is used.
-# Under local_only, only localhost/LAN Capitol endpoints are permitted.
-#capitol_base_url=http://localhost:8300
-#capitol_org=00000000-0000-0000-0000-000000000000
-#capitol_agent=00000000-0000-0000-0000-000000000000
-#capitol_bearer_env=CAPITOL_A2A_BEARER
+# Optional plugin settings live in each plugin's config.example.
+# conch plugin browse searches detournement/conch-plugins on demand.
+# For offline browsing: conch plugin browse --source /path/to/marketplace
+# Inspect a plugin before enabling it: conch plugin inspect SOURCE
+# Trusted SDK v1 example: install ./examples/desk, restart, then select in
+# user config only. Providers need routing_mode=off and local_only=false.
+# This example is an offline word counter, not an inference backend.
+#provider=plugin:desk:words
+#model=word-report
+#colorscheme=plugin:desk:night
+#context_strategy=plugin:desk:short-first
 
-# Mission supervision (daemon): how often the edge daemon polls Capitol to
-# advance bound-run cursors, and the TTL for the origin-bound kernel
-# approval a Human-in-the-Loop checkpoint parks as. An unreachable Capitol
-# degrades the binding with exponential backoff (mission parks, never fails).
-#capitol_poll_seconds=10
-#capitol_hitl_ttl_seconds=86400
-#
-# Pack flow state (pack_state.json): finished sessions with no pending
-# approval, and their thread bindings, are pruned after this many days;
-# per-session history lists keep the newest entries up to the cap.
-#capitol_pack_retention_days=30
-#capitol_pack_history_cap=50
-
-# Bounded builder/provisioning profile (CapitolAdmin) — OFF BY DEFAULT.
-# Enables creating/managing platform assets (orchestrator agents, workflow
-# version publish/pin/rollback, agent allowlists, schedules, collections) on
-# the configured org. Every mutation is additionally gated by a fail-closed
-# required-policy check, records an idempotency key + external-action ledger
-# entry + version pin + rollback reference, and never blind-retries. Minted
-# bearers are written to the A2Actrl registry (0600) by reference; only a
-# fingerprint is ever returned or logged. Set capitol_admin=true AND
-# capitol_platform_url to enable. The admin token (a platform user JWT) is
-# resolved per call from the env var named by capitol_admin_token_env
-# (default CAPITOL_ADMIN_TOKEN) or an x_user_token in the registry entry for
-# the org — never stored in conch config.
-#capitol_admin=false
-#capitol_platform_url=http://localhost:8811
-#capitol_admin_token_env=CAPITOL_ADMIN_TOKEN
-
-# Capitol docs: the platform's release-true documentation MCP server
-# (capitol-docs-server, mcp-servers-runner). When set, conch mounts it as
-# the MCP server "capitol-docs" (tools search_capitol_docs, how_do_i,
-# explain_concept, get_doc, whats_new, ...) and the capitol / capitol-docs
-# skills answer "what is X / how do I X" from it, citing doc ids and the
-# corpus_version. Unset = no docs tools, zero traffic. An mcp.json entry
-# named "capitol-docs" (e.g. with auth headers) takes precedence.
-#capitol_docs_url=http://localhost:8042/mcp
-
-# ProcessCompiler (/compile): a stated goal becomes a reviewed Architecture
-# Card and, on your approval, a materialized + drilled + supervised process.
-# v1 is interactive-only and materializes on the local stack only;
-# materialization additionally requires capitol_admin=true. Created assets
-# carry the compile_asset_prefix (disposable, rollback-safe); session bounds
-# mirror mission sessions; compile_drill_timeout bounds each acceptance-
-# drill run's wait.
-#compile_asset_prefix=conch-compile
-#compile_wall_seconds=600
-#compile_max_tool_rounds=15
-#compile_token_budget=200000
-#compile_drill_timeout=600
-
-# --- Capture (capture → cards/plans/workflows) ----------------------------------
-# /install capture enables capture→card drafting: journaled sessions and
-# missions (/compile from-session, from-mission), recent shell history
-# (from-history), a designated email folder (from-email), imported Scribe
-# workflow context (from-scribe), and deterministic recurrence mining
-# (/compile suggestions → from-suggestion). Capture only drafts — every
-# card goes through the normal review/approve/materialize chain, and all
-# captured text is credential-guarded. Nothing here runs while
-# capture_enabled is off.
+# --- Local capture -------------------------------------------------------------
+# /install capture enables local evidence collection. Capture does not
+# authorize execution. Enabled plugins can process evidence separately.
 #capture_enabled=false
 # Email source: reads the named IMAP folder READ-ONLY over the email
 # channel's account (email_address / email_imap_host / EMAIL_PASSWORD),
@@ -612,7 +550,7 @@ api_key_env=
 # folder — unset means the email source is absent.
 #capture_email_folder=Conch/Capture
 #capture_email_max_messages=25
-# Recurrence mining thresholds (/compile suggestions).
+# Recurrence mining thresholds.
 #compile_suggest_min_count=3
 #compile_suggest_window_days=30
 # Scribe importer: Scribe's MCP server as a capture source. The hosted
@@ -628,59 +566,13 @@ api_key_env=
 # content) on origins explicitly allowlisted in the extension options —
 # nothing else, nothing until you add one. Events are secretguard-
 # scrubbed by the host and journaled locally (source="browser") for
-# /compile from-browser and the recurrence mining. Off by default;
+# enabled consumers and recurrence mining. Off by default;
 # requires capture_enabled too.
 #capture_browser=false
 # Override the pinned extension id (only needed if you repackage the
 # extension yourself; the shipped manifest key pins the default id).
 #capture_browser_extension_id=hgmjnpkpdnaeekckabogikdcpdfeeghh
 
-# eBay pilot (/ebay <photo...> [-- notes]): sandbox photo→listing driver.
-# Identity + seller prerequisites for ebay.draft_request.v1 (ask the org
-# operator; the sandbox seller-policy IDs come from the provisioned org).
-#ebay_app_id=conch-ebay
-#ebay_account_ref=org-ebay-sandbox
-#ebay_actor_id=00000000-0000-0000-0000-000000000000
-#ebay_fulfillment_policy_id=6244379000
-#ebay_payment_policy_id=6244377000
-#ebay_return_policy_id=6244378000
-#ebay_merchant_location_key=sandbox-location
-# Optional workflow pins; discovered from the agent's allowlist when unset.
-#ebay_draft_workflow=
-#ebay_publish_workflow=
-# Intake path for the photo-bearing draft turn. "chat" (default) attaches
-# photos as A2A FileParts on a chat message — the one upload path the
-# gateway promotes into durable org artifacts the image node can resolve.
-# "typed" uploads via request_upload_url and calls the workflow directly
-# (blocked on gateways that do not promote typed uploads). Revise and
-# publish always use the typed workflow surface.
-#ebay_intake=chat
-# Caps: a thin clamp on publish outcomes (never on listing content — the
-# workflow's judgment stands). Within the clamp the sandbox auto-publishes
-# after a y/n confirm; outside it the exact approval phrase is required.
-# Sandbox default: auto allowed, no caps configured.
-#ebay_auto_publish=true
-#ebay_max_price_usd=
-#ebay_allowed_category_ids=
-
-# Slack message-first intake (Milestone 1b): a photo-bearing message from
-# an allowlisted sender in slack_channel starts a listing session; the
-# thread then carries clarifying questions, the draft review, the publish
-# approval ('approve N' / 'deny N', origin-bound + TTL'd), and
-# confirmations. Needs the remote loop plus the files:read Slack scope
-# (see the Slack section above). On by default whenever Capitol is
-# configured; set false to keep photos out of the eBay flow.
-#ebay_channel_intake=true
-# Publish over the channel without an approve reply when the caps clamp
-# passes. Default false: every channel publish takes the origin-bound
-# approval path, even within caps — opt in deliberately after setting
-# real caps (ebay_max_price_usd / ebay_allowed_category_ids).
-#ebay_channel_auto_publish=false
-# Dedicated eBay orchestrator agent. When set, every eBay flow (shell,
-# channel, folder) targets this agent while capitol_agent stays on your
-# default orchestrator. Find it with the org agent directory ("eBay
-# Sales Operator" in the provisioned org).
-#ebay_agent=
 
 # --- Watched folders (general pattern, edge daemon) -----------------------------
 # Named watches turn local folders into governed intake surfaces. The
@@ -690,31 +582,9 @@ api_key_env=
 # are never deleted; rejects carry a .reason.txt), and content-digest
 # dedupe that survives restarts. What a drop MEANS is the handler
 # binding:
-#   pack:<name>       start a flow-pack session (the pack's
-#                     watched_folder intake; a drop is never consent
-#                     for an effect — publishes always need the
-#                     origin-bound approval challenge)
+#   <plugin>:<target> route the drop to an enabled plugin handler
 #   mission:<id>      journal the drop as a kernel event and wake the
 #                     mission (file paths + digests, never bytes)
-# Worked example — the eBay sales loop:
-#folder_watch_ebay=~/EbayDrop
-#folder_watch_ebay_handler=pack:ebay-listing
-#folder_watch_ebay_poll=5
-#folder_watch_ebay_debounce=8
-# Continue pack folder sessions from the shell: /ebay drops,
-# /ebay answer <drop-id> <text>, /ebay approve <id> | deny <id>.
-
-# --- Status page (eBay sales dashboard) -----------------------------------------
-# The edge daemon pushes sanitized, allowlisted status snapshots (listing
-# phases, folder drops, pending approval IDs — never credentials, scanned
-# by the credential detector before every send) to an authenticated
-# status page. Unset = off, zero traffic. The write token is read from
-# the named env var; the page's read token lives only in the deployment.
-# Approvals are display-only on the page — deciding them stays in the
-# shell/thread, origin-bound.
-#status_page_url=
-#status_page_token_env=CONCH_STATUS_WRITE_TOKEN
-#status_export_interval_seconds=30
 
 # --- Lifecycle hooks -----------------------------------------------------------
 # Shell scripts run around the agent loop; payload arrives as JSON on stdin.

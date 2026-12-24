@@ -9,16 +9,10 @@ challenge exactly ``POST r{rev} {hash[-12:]}``, idempotency key exactly
 ``{app}:{session}:r{rev}:publish``), contract extraction, and durable
 run linkage — is executed by the generic engine in
 :mod:`conch.capitol.packs.engine`, driven by the ``ebay-listing`` flow
-pack (``conch/capitol/packs/data/ebay-listing/pack.json``). Capitol's
+pack (``packs/ebay-listing/pack.json``). Capitol's
 ``ebay_approval_node`` re-verifies the exact-approval fields
 deterministically, so what the user approved stays byte-identical to
 what the effect validates — two independent staleness checks in series.
-
-This module keeps the historical import surface (constants, request
-constructors, caps evaluator, ``PilotState``, ``EbayPilot``,
-``run_ebay_command``) as thin delegates so existing callers and tests
-keep working; the golden fixtures in ``tests/test_capitol_golden.py``
-prove wire/approval equivalence with the pre-extraction driver.
 
 Workflow/model text is untrusted business data throughout: it is
 displayed (control characters stripped) and echoed into the next
@@ -30,10 +24,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .client import CapitolRuntime
-from .errors import CapitolError
-from .packs import FlowPack, PackState, load_pack
-from .packs.engine import (
+from ..capitol.client import CapitolRuntime
+from ..capitol.errors import CapitolError
+from ..capitol.packs import FlowPack, PackState, load_pack_dir
+from ..capitol.packs.engine import (
     CapsDecision,
     PackShellFlow,
     build_request,
@@ -46,8 +40,7 @@ from .packs.engine import (
     start_chat_intake,
     workflow_inputs_key,
 )
-from .packs.state import STATE_VERSION  # noqa: F401  (compat re-export)
-from .packs.templates import render_formula
+from ..capitol.packs.templates import render_formula
 
 __all__ = [
     "CONFIRMATION_PHRASE", "CapsDecision", "DRAFT_REQUEST_SCHEMA",
@@ -65,10 +58,10 @@ _PACK: Optional[FlowPack] = None
 
 
 def ebay_pack() -> FlowPack:
-    """The built-in ``ebay-listing`` flow pack (loaded once, validated)."""
+    """Load only the pack that was pinned with this plugin."""
     global _PACK
     if _PACK is None:
-        _PACK = load_pack("ebay-listing")
+        _PACK = load_pack_dir(Path(__file__).parent / "packs" / "ebay-listing")
     return _PACK
 
 
@@ -295,9 +288,9 @@ USAGE = (
     "    /ebay approve <id> | deny <id>  decide a folder publish gate\n"
     "  \033[2mNeeds capitol_base_url/capitol_org/capitol_agent config and a\n"
     "  bearer in $CAPITOL_A2A_BEARER or ~/.capitol-a2a/agents.yaml.\n"
-    "  Set ebay_agent to target the eBay orchestrator; set\n"
-    "  ebay_watch_folder to start listings by dropping photos into a\n"
-    "  folder (edge daemon required). Sandbox only: publishing goes\n"
+    "  Set ebay_agent to target the eBay orchestrator. For folder intake,\n"
+    "  set folder_watch_ebay = <path> and folder_watch_ebay_handler =\n"
+    "  pack:ebay-listing (edge daemon required). Sandbox publishing goes\n"
     "  through Capitol's exact-approval workflow; nothing is sent\n"
     "  without your confirmation.\033[0m\n"
 )
@@ -331,8 +324,8 @@ def _print_drops() -> None:
 
     drops = drops_summary()
     if not drops:
-        print("\n  \033[2mNo folder drops yet. Set ebay_watch_folder and "
-              "drop photos there.\033[0m\n")
+        print("\n  \033[2mNo folder drops yet. See /ebay help for folder "
+              "setup.\033[0m\n")
         return
     print(f"\n  \033[1;36meBay folder drops ({len(drops)}):\033[0m")
     for record in drops:
@@ -396,7 +389,15 @@ def run_ebay_command(arg: str, config: dict) -> None:
         except ValueError:
             print(f"\n  usage: /ebay {verb} <approval-id>\n")
             return
-        if _post_folder_verb({"verb": verb, "request_id": request_id}):
+        from ..remote import ApprovalStore
+        from .folder_intake import folder_approval_drop
+
+        pending = ApprovalStore().pending().get(str(request_id)) or {}
+        drop_id = folder_approval_drop(pending)
+        if not drop_id:
+            print(f"\n  No pending eBay folder approval #{request_id}.\n")
+            return
+        if _post_folder_verb({"verb": verb, "request_id": request_id, "drop": drop_id}):
             print(f"\n  \033[2m{verb} queued for approval #{request_id} — "
                   "the daemon consumes it within its poll interval; "
                   "check /ebay drops.\033[0m\n")

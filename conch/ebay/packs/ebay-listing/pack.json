@@ -314,10 +314,6 @@
       "auto_within_caps": {
         "shell": {
           "confirm": true
-        },
-        "channel": {
-          "opt_in_key": "ebay_channel_auto_publish",
-          "default": false
         }
       },
       "exact": {
@@ -381,8 +377,7 @@
       "target": "originating_thread",
       "events": [
         "session_started",
-        "revising",
-        "auto_publishing"
+        "revising"
       ]
     },
     "results": {
@@ -407,8 +402,6 @@
       "hitl_lost": "The parked checkpoint was lost. {restart_hint}",
       "clarify_header": "The draft needs more information:",
       "unexpected_status": "Unexpected revision status {status}; stopping. {restart_hint}",
-      "auto_effect_notify": "{summary}\nWithin caps — publishing to the eBay sandbox (challenge {challenge})…",
-      "channel_auto_off_reason": "channel auto-publish is off (set {opt_in_key}=true to publish within caps automatically)",
       "approval_header": "Publish approval needed [#{id}]:",
       "approval_reply_hint": "Reply 'approve {id}' to publish to the eBay sandbox, 'deny {id}' to stop, or reply with feedback to revise the draft (which voids this approval).",
       "deny": "Denied #{id} — nothing will be published. Reply with feedback to revise the draft, or ignore this thread.",
@@ -431,7 +424,7 @@
       "agent_reply": "  agent: {reply}",
       "clarify_header": "\n  The draft needs more information:",
       "clarify_exhausted": "draft still needs info after {rounds} clarification rounds; stopping",
-      "caps_auto": "\n  Policy: within caps — auto-publish permitted (sandbox). Challenge: {challenge}",
+      "caps_auto": "\n  Policy: within caps — confirm to publish (sandbox). Challenge: {challenge}",
       "confirm_effect": "  publish this listing to the eBay sandbox?",
       "declined": "  stopped before publish (nothing was sent).",
       "phrase_mismatch": "  approval phrase mismatch — not publishing.",

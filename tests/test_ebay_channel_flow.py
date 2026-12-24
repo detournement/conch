@@ -22,8 +22,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from conch.channels import Attachment, ChannelManager, InboundMessage
-from conch.capitol.channel_flow import APPROVAL_KIND, ChannelListingFlow
-from conch.capitol.ebay import PilotState
+from conch.ebay.channel_flow import APPROVAL_KIND, ChannelListingFlow
+from conch.ebay.listing import PilotState
 from conch.remote import ApprovalStore, RemoteLoop
 
 from tests.test_capitol_client import BEARER, FakeGateway
@@ -38,6 +38,14 @@ AGENT = "agent-ebay"
 JPEG = b"\xff\xd8\xff\xe0channel-flow-test-jpeg"
 
 _APPROVAL_ID_RE = re.compile(r"\[#(\d+)\]")
+
+
+def setUpModule():
+    from tests.plugin_support import enabled
+
+    context = enabled("works", "ebay")
+    context.__enter__()
+    unittest.addModuleCleanup(context.__exit__, None, None, None)
 
 
 class ChannelFlowTestCase(unittest.TestCase):
@@ -387,6 +395,21 @@ class ChannelFlowTestCase(unittest.TestCase):
         # The genuine approval id remains usable.
         self.assertIn(str(real_id), ApprovalStore().pending())
 
+    def test_payload_change_without_revision_or_hash_change_invalidates_approval(self):
+        EbayEngine.first_draft_needs_info = False
+        loop, _sent = self._loop()
+        with patch("sys.stderr", io.StringIO()):
+            request_id = self._approval_id(loop.handle_inbound(self._photo_msg()))
+            state = PilotState()
+            session_id = state.thread_session("slack:100.0")
+            revision = state.session(session_id)["revision"]
+            revision["listing"]["price"]["value"] = "300.00"
+            state.update_session(session_id, revision=revision)
+            reply = loop.handle_inbound(self._reply(f"approve {request_id}"))
+        self.assertIn("stale", reply)
+        self.assertNotEqual(self._approval_id(reply), request_id)
+        self.assertEqual(EbayEngine.publish_requests, [])
+
     # -- injection posture -----------------------------------------------------------
 
     def test_hostile_nonallowlisted_sender_is_dropped_at_the_channel(self):
@@ -472,28 +495,22 @@ class ChannelFlowTestCase(unittest.TestCase):
 
     # -- caps clamp --------------------------------------------------------------------
 
-    def test_within_caps_needs_approval_unless_channel_auto_opted_in(self):
+    def test_within_caps_needs_approval(self):
         EbayEngine.first_draft_needs_info = False
         flow, _posts = self._flow()
         reply = flow.handle_message(self._photo_msg())
         self.assertIn("Publish approval needed", reply)
-        self.assertIn("ebay_channel_auto_publish", reply)
         self.assertEqual(EbayEngine.publish_requests, [])
 
-    def test_within_caps_auto_publishes_when_opted_in(self):
+    def test_legacy_auto_opt_in_does_not_grant_publish_access(self):
         EbayEngine.first_draft_needs_info = False
-        flow, posts = self._flow(
+        flow, _posts = self._flow(
             self._config(ebay_channel_auto_publish="true")
         )
         reply = flow.handle_message(self._photo_msg())
-        self.assertIn("PUBLISHED", reply)
-        self.assertEqual(len(EbayEngine.publish_requests), 1)
-        self.assertEqual(ApprovalStore().pending(), {},
-                         "no approval entry on the auto path")
-        self.assertTrue(
-            any("Within caps" in text for text, _c, _t in posts),
-            "the auto decision and challenge are announced in-thread",
-        )
+        self.assertIn("Publish approval needed", reply)
+        self.assertIn(str(self._approval_id(reply)), ApprovalStore().pending())
+        self.assertEqual(EbayEngine.publish_requests, [])
 
     def test_caps_breach_requires_approval_even_with_auto_opt_in(self):
         EbayEngine.first_draft_needs_info = False

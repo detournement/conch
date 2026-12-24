@@ -14,6 +14,9 @@ class FakeMemory:
     def __init__(self):
         self.saved = []
 
+    def snapshot(self):
+        return self
+
     def add(self, content, source=""):
         self.saved.append(content)
 

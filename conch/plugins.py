@@ -1,137 +1,204 @@
-"""Plugin seams: how product packages plug into the foundation.
+"""Shared registration surface for core components and explicitly enabled plugins.
 
-The import direction is the whole point. The foundation (shell, session,
-tooling, bootstrap, commands) and the mission kernel never import the
-product packages (``conch.capitol``, ``conch.fleet``); instead each
-product ships a ``plugin`` module that registers its integration points
-here, and the foundation iterates the registries at its seams:
-
-- **slash commands** — products contribute ``/capitol``-style commands
-  to the dispatcher, completion, and ``/help``;
-- **session tool providers** — config-gated model-callable tools for
-  local sessions (``capitol_control`` when Capitol is configured,
-  ``fleet_delegate`` when ``fleet_controller`` is on);
-- **mission tool providers** — spec-derived, envelope-scoped tools for
-  kernel mission sessions (interactive builtins are dropped and only
-  re-added when the mission spec grants the authority);
-- **daemon services** — supervision passes run inside the edge-daemon
-  tick on their own cadence (Capitol run supervision).
-
-Registration is cheap: plugin modules import nothing heavy at module
-scope and lazy-import their product code inside the registered
-callables, preserving the shell-first invariant (unconfigured installs
-never load the adapters, and the classic shell never imports
-``conch.kernel``).
-
-This module must never import ``conch.kernel`` or any product package
-at module scope: plugin modules are named as strings and imported only
-by :func:`load_builtin_plugins`.
+Registration must stay cheap: import adapters, tools and the mission kernel
+inside callbacks, not at module scope. An owner only becomes visible after
+all its registrations succeed. A changed installation revokes old callbacks;
+restart the shell or daemon to pick up a new Python implementation.
 """
-
 from __future__ import annotations
 
 import importlib
-import os
-from importlib import metadata
+import threading
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-# Product plugin modules, in registration (= tool/command listing) order.
-# A missing module is a missing product, not an error: when the packages
-# split into separate distributions, absence simply means the feature
-# set is not installed.
-BUILTIN_PLUGIN_MODULES = (
-    "conch.fleet.plugin",
-)
-SOURCE_CHECKOUT_PLUGIN_MODULES = ("conch.capitol.plugin",)
-PLUGIN_ENTRYPOINT_GROUP = "conch.plugins"
-
+API_VERSION = 1
+BUILTIN_PLUGIN_MODULES = ('conch.fleet.plugin',)
+PLUGIN_ENTRYPOINT_GROUP = 'conch.plugins'
+_lock = threading.RLock()
 _loaded = False
-_loaded_entrypoints: "set[str]" = set()
-_plugin_errors: "Dict[str, str]" = {}
+_loading = ''
+_active: Dict[str, dict] = {}
+_plugin_errors: Dict[str, str] = {}
+_entries: Dict[str, Dict[str, tuple]] = {}
+_generation = None
 
 
-def _is_source_checkout() -> bool:
-    """The monorepo keeps bundled products usable during the split.
+def _stamp():
+    from .plugin_store import state_path
 
-    Wheels intentionally do not auto-activate that compatibility copy:
-    installing the ``conch-works`` entry point is what enables Works.
-    """
-    root = Path(__file__).resolve().parents[1]
-    disabled = str(
-        os.environ.get("CONCH_DISABLE_BUNDLED_WORKS") or ""
-    ).lower() in ("1", "true", "yes", "on")
-    return not disabled and (root / ".git").exists()
+    try:
+        info = state_path().stat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino, info.st_mtime_ns
 
 
-def _entrypoints():
-    discovered = metadata.entry_points()
-    if hasattr(discovered, "select"):
-        return list(discovered.select(group=PLUGIN_ENTRYPOINT_GROUP))
-    return list(discovered.get(PLUGIN_ENTRYPOINT_GROUP, ()))
+def _check_revocations() -> None:
+    global _generation
+    if not _active or _loading:
+        return
+    try:
+        stamp = _stamp()
+        if stamp == _generation:
+            return
+        from .plugin_store import active_plugins
+        records = active_plugins()
+    except (OSError, ValueError):
+        _active.clear()
+        return
+    # A dependent implementation can hold references into a replaced provider.
+    # Reactivate that whole dependency chain only in a fresh interpreter.
+    valid = set()
+    provides = set()
+    for row in records:
+        name = row['name']
+        if (name in _active and _active[name]['digest'] == row['digest']
+                and valid.issuperset(row.get('dependencies', ()))
+                and provides.issuperset(row.get('requires', ()))):
+            valid.add(name)
+            provides.update(row.get('provides', ()))
+    for name in _active.keys() - valid:
+        del _active[name]
+    _generation = stamp
+
+
+def active_plugin(name: str) -> Optional[dict]:
+    with _lock:
+        _check_revocations()
+        return _active.get(name)
+
+
+def plugin_owner(kind: str, name: str) -> str:
+    """Keep the owner for revocation checks on previously issued clients."""
+    return _entries.get(kind, {}).get(name, ('', None))[0]
+
+
+def is_plugin_id(value: object) -> bool:
+    """Recognize a plugin selection even when its owner is no longer enabled."""
+    return isinstance(value, str) and value.strip().lower().startswith('plugin:')
+
+
+def register_native(owner: str, kind: str, name: str, value: Any) -> None:
+    """An API object retained after register() cannot create unowned entries."""
+    with _lock:
+        if not _loading or _loading != owner:
+            raise ValueError('Register native extensions only inside register(api).')
+        register_extension(kind, name, value)
+
+
+def extension(kind: str, name: str) -> Any:
+    """Look up a single live entry, including an installation change on disk."""
+    with _lock:
+        _check_revocations()
+        owner, value = _entries.get(kind, {}).get(name, ('', None))
+        return value if not owner or owner in _active else None
+
+
+class ExtensionMap(Mapping):
+    """Live, read-only projection for dispatch tables imported before activation."""
+
+    def __init__(self, kind: str, project: Callable[[Any], Any]):
+        self.kind = kind
+        self.project = project
+
+    def __getitem__(self, name):
+        entry = extension(self.kind, name) if is_plugin_id(name) else None
+        if entry is None:
+            raise KeyError(name)
+        return self.project(entry)
+
+    def __iter__(self):
+        return (name for name, _ in extensions(self.kind))
+
+    def __len__(self):
+        return len(extensions(self.kind))
+
+
+def register_extension(kind: str, name: str, value: Any) -> None:
+    with _lock:
+        if _loading and kind in ('session_tool', 'mission_tool'):
+            from .bgproc import PROCESS_TOOL_NAMES
+            from .filetools import FILE_TOOL_NAMES
+
+            if (name in FILE_TOOL_NAMES or name in PROCESS_TOOL_NAMES or name in {
+                    'local_shell', 'interactive_terminal', 'ssh_remote', 'manage_tools',
+                    'save_memory', 'conch_config', 'public_api', 'search_conversations',
+                    'todo_list', 'personal_items', 'delegate_task', 'fan_out', 'code_intel',
+                    'read_result', 'skill_manage', 'conch_introspect', 'web_fetch',
+                    'api_layer', 'llamaidx_registry', 'mission_control',
+            }):
+                raise ValueError(f'Reserved tool: {name}')
+            for scope in ('session_tool', 'mission_tool'):
+                if name in _entries.get(scope, {}) and plugin_owner(scope, name) != _loading:
+                    raise ValueError(f'Tool belongs to another plugin: {name}')
+        group = _entries.setdefault(kind, {})
+        if not name or name in group:
+            raise ValueError(f'Duplicate or empty {kind} registration: {name!r}')
+        group[name] = (_loading, value)
+
+
+def extensions(kind: str) -> List[Tuple[str, Any]]:
+    with _lock:
+        _check_revocations()
+        return [(name, value) for name, (owner, value) in _entries.get(kind, {}).items()
+                if not owner or owner in _active]
+
+
+def _activate(record, loader):
+    global _loading
+    name = record['name']
+    with _lock:
+        _loading = name
+        try:
+            loader(record)
+            _active[name] = record
+        except BaseException:
+            for group in _entries.values():
+                for key, (owner, _) in tuple(group.items()):
+                    if owner == name:
+                        del group[key]
+            raise
+        finally:
+            _loading = ''
 
 
 def load_builtin_plugins(*, refresh: bool = False) -> None:
-    """Import the product plugin modules (idempotent, fail-soft).
-
-    Importing a plugin module runs its registrations. Each module keeps
-    its product imports lazy, so this is cheap and never pulls in the
-    kernel or the product adapters themselves.
-    """
-    global _loaded
-    if _loaded and not refresh:
-        return
-    _loaded = True
-    entrypoints = _entrypoints()
-    modules = list(BUILTIN_PLUGIN_MODULES)
-    if _is_source_checkout() and not any(
-        entrypoint.name == "works" for entrypoint in entrypoints
-    ):
-        modules.extend(SOURCE_CHECKOUT_PLUGIN_MODULES)
-    for name in modules:
+    """Load builtins once. Never import a checkout or installed entry point by discovery."""
+    global _loaded, _generation
+    with _lock:
+        if _loaded:
+            if refresh:
+                _check_revocations()
+            return
+        _loaded = True
+        from .optional_packages import capture_status, setup_capture
+        register_component(Component('capture', 'Capture', 'Local evidence capture',
+                                     capture_status, setup_capture))
+        for module in BUILTIN_PLUGIN_MODULES:
+            try:
+                importlib.import_module(module)
+            except ImportError as exc:
+                _plugin_errors[module] = f'ImportError: {exc}'
         try:
-            importlib.import_module(name)
-        except ImportError as exc:
-            _plugin_errors[name] = f"ImportError: {exc}"
-            continue
-    for entrypoint in entrypoints:
-        identity = f"{entrypoint.name}={entrypoint.value}"
-        if identity in _loaded_entrypoints:
-            continue
-        try:
-            entrypoint.load()
-        except Exception as exc:
-            _plugin_errors[identity] = f"{type(exc).__name__}: {exc}"
-            continue
-        _loaded_entrypoints.add(identity)
-        _plugin_errors.pop(identity, None)
-
-
-def loaded_plugin_entrypoints() -> Tuple[str, ...]:
-    return tuple(sorted(_loaded_entrypoints))
+            _generation = _stamp()
+            if _generation is not None:
+                from .plugin_runner import load_records
+                from .plugin_store import active_plugins
+                load_records(active_plugins())
+        except (OSError, ValueError) as exc:
+            _plugin_errors['store'] = str(exc)
 
 
 def plugin_errors() -> Dict[str, str]:
     return dict(_plugin_errors)
 
 
-# ---------------------------------------------------------------------------
-# Slash commands: products contribute commands instead of being imported
-# by the shell dispatcher.
-# ---------------------------------------------------------------------------
-
 class SlashCommand:
-    """One product-contributed slash command.
-
-    ``spec``/``description`` feed the command registry (completion and
-    the conch_introspect capabilities report); ``help_lines`` are
-    preformatted lines for the ``/help`` screen; ``handler(arg, config)``
-    follows the dispatcher protocol (return ``None`` or an action).
-    """
-
+    """handler(arg, config) returns None or a shell action, e.g. ('user_prompt', text)."""
     def __init__(self, name: str, spec: str, description: str,
-                 handler: Callable[[str, dict], Any],
-                 help_lines: Tuple[str, ...] = ()):
+                 handler: Callable[[str, dict], Any], help_lines: Tuple[str, ...] = ()):
         self.name = name
         self.spec = spec
         self.description = description
@@ -139,85 +206,51 @@ class SlashCommand:
         self.help_lines = help_lines
 
 
-_slash_commands: "Dict[str, SlashCommand]" = {}
-
-
 def register_slash_command(command: SlashCommand) -> None:
-    _slash_commands[command.name] = command
+    if _loading:
+        from .commands import BUILTIN_SLASH_COMMANDS, _LOOP_SLASH_COMMANDS, load_user_commands
+        import re
+        name = command.name
+        if (not re.fullmatch(r'/[a-z0-9_][a-z0-9_.:-]*', name) or
+                name in BUILTIN_SLASH_COMMANDS or name in _LOOP_SLASH_COMMANDS or
+                name[1:] in load_user_commands()):
+            raise ValueError(f'Invalid or reserved command: {name!r}')
+    register_extension('command', command.name, command)
 
 
 def slash_commands() -> List[SlashCommand]:
-    return list(_slash_commands.values())
+    return [value for _, value in extensions('command')]
 
 
 def slash_handler(name: str) -> Optional[Callable[[str, dict], Any]]:
-    command = _slash_commands.get(name)
-    return command.handler if command else None
-
-
-# ---------------------------------------------------------------------------
-# Session tool providers: config-gated builtin tools for local sessions.
-# ---------------------------------------------------------------------------
-
-_session_tool_providers: "Dict[str, Any]" = {}
+    with _lock:
+        _check_revocations()
+        owner, command = _entries.get('command', {}).get(name, ('', None))
+        return command.handler if command and (not owner or owner in _active) else None
 
 
 def register_session_tool_provider(name: str, provider: Any) -> None:
-    """``provider.build_session_client(config)`` returns a client or
-    ``None`` (the config gate); ``provider.tool_def()`` returns the tool
-    schema (lazy import inside)."""
-    _session_tool_providers[name] = provider
+    """Supply build_session_client(config) and tool_def()."""
+    register_extension('session_tool', name, provider)
 
 
 def session_tool_providers() -> List[Tuple[str, Any]]:
-    return list(_session_tool_providers.items())
-
-
-# ---------------------------------------------------------------------------
-# Mission tool providers: spec-derived tools for kernel mission sessions.
-# ---------------------------------------------------------------------------
-
-_mission_tool_providers: "Dict[str, Any]" = {}
+    return extensions('session_tool')
 
 
 def register_mission_tool_provider(name: str, provider: Any) -> None:
-    """``name`` is the tool name the provider owns: the mission engine
-    drops any interactive builtin with that name before asking
-    ``provider.build_mission_tool(mission, config, control)`` for the
-    envelope-scoped replacement (``None`` when the spec grants nothing).
-    ``provider.attach_mission_control(control, store, mission,
-    session_id, config)`` runs earlier, when the engine builds the
-    mission control client."""
-    _mission_tool_providers[name] = provider
+    """Supply build_mission_tool and attach_mission_control; deny by default."""
+    register_extension('mission_tool', name, provider)
 
 
 def mission_tool_providers() -> List[Tuple[str, Any]]:
-    return list(_mission_tool_providers.items())
+    return extensions('mission_tool')
 
-
-# ---------------------------------------------------------------------------
-# Components: what /install lists, enables, and sets up.
-# ---------------------------------------------------------------------------
 
 class Component:
-    """One installable conch component (edge, fleet, works, ...).
-
-    v1 reality: every component ships inside the conch-shell
-    distribution behind config gates, so "install" means enable +
-    configure + set up its daemon or credentials. When the packages
-    split into separate distributions, the registered callables swap to
-    real per-package installs without the ``/install`` surface changing.
-
-    ``status(config)`` must be one cheap line with no product imports;
-    ``setup(config)`` is the interactive enable/configure/install flow
-    (lazy product imports inside; prompts allowed). A setup accepting a
-    second parameter receives the remaining ``/install`` tokens, so a
-    component can offer sub-steps (``/install capture browser``).
-    """
-
+    """An /install target. status(config) is cheap; setup(config[, args]) may prompt."""
     def __init__(self, name: str, title: str, summary: str,
-                 status: Callable[[dict], str],
-                 setup: Callable[[dict], None]):
+                 status: Callable[[dict], str], setup: Callable[[dict], None]):
         self.name = name
         self.title = title
         self.summary = summary
@@ -225,108 +258,55 @@ class Component:
         self.setup = setup
 
 
-_components: "Dict[str, Component]" = {}
-
-
 def register_component(component: Component) -> None:
-    _components[component.name] = component
+    if component.name == 'edge':
+        raise ValueError('Reserved component: edge')
+    register_extension('component', component.name, component)
 
 
 def components() -> List[Component]:
-    return list(_components.values())
+    return [value for _, value in extensions('component')]
 
 
-# Skill package-data providers. Product distributions register directories;
-# the foundation loader reads them before user skills (which still win).
-_skill_directories: "Dict[str, Callable[[], Path]]" = {}
-
-
-def register_skill_directory(
-    name: str,
-    provider: Callable[[], Path],
-) -> None:
-    _skill_directories[str(name)] = provider
+def register_skill_directory(name: str, provider: Callable[[], Path]) -> None:
+    register_extension('skill_directory', name, provider)
 
 
 def skill_directories() -> List[Path]:
-    directories: List[Path] = []
-    for name, provider in sorted(_skill_directories.items()):
+    directories = []
+    for name, provider in extensions('skill_directory'):
         try:
-            path = Path(provider())
+            directories.append(Path(provider()))
         except Exception as exc:
-            _plugin_errors[f"skills:{name}"] = (
-                f"{type(exc).__name__}: {exc}"
-            )
-            continue
-        directories.append(path)
+            _plugin_errors[f'skills:{name}'] = type(exc).__name__
     return directories
 
 
-# ---------------------------------------------------------------------------
-# Daemon services: supervision passes inside the edge-daemon tick.
-# ---------------------------------------------------------------------------
-
-_folder_handler_factories: "Dict[str, Callable[..., Any]]" = {}
-
-
 def register_folder_handler(kind: str, factory: Callable[..., Any]) -> None:
-    """Register a folder-watch handler binding (e.g. ``pack``).
-
-    The generic folder-watch service (kernel-side) resolves a watch's
-    ``handler = <kind>:<target>`` binding through this registry, so
-    products supply drop handlers without the kernel importing them.
-    A factory is called as ``factory(target, store, config, log)`` and
-    returns a handler object with:
-
-    - ``accepts()`` → dict(extensions, max_bytes, max_count,
-      notes_sidecar) describing what the watch admits;
-    - ``handle_drop(watch, drop_id, attachments, notes, notify)``
-      → optional reply text;
-    - optionally ``handle_verb(payload, notify)`` for continuation
-      verbs (answers, approvals) routed from the shell.
-    """
-    _folder_handler_factories[str(kind)] = factory
+    """factory(target, store, config, log) supplies accepts, handle_drop and optional handle_verb."""
+    register_extension('folder', kind, factory)
 
 
 def folder_handler_factory(kind: str) -> Optional[Callable[..., Any]]:
-    return _folder_handler_factories.get(str(kind))
-
-
-_daemon_service_factories: "List[Callable[..., Any]]" = []
+    return dict(extensions('folder')).get(kind)
 
 
 def register_daemon_service(factory: Callable[..., Any]) -> None:
-    """``factory(store, config, log=..., clock=...)`` returns a service
-    whose ``tick(stats)`` runs one pass (the service owns its own config
-    gate, cadence, and error handling — a failing service degrades its
-    product, never the daemon)."""
-    _daemon_service_factories.append(factory)
+    """factory(store, config, log=..., clock=...) supplies tick(stats)."""
+    register_extension('daemon', str(len(_entries.get('daemon', {}))), factory)
 
 
 def daemon_service_factories() -> List[Callable[..., Any]]:
-    return list(_daemon_service_factories)
-
-
-# Credential providers (``conch keys``). A product that holds or resolves
-# credentials of its own (the Capitol registry bearers) registers one;
-# ``conch keys list/check/rotate`` then inventories and live-verifies them
-# next to the provider keys without the foundation importing the product.
-_credential_providers: "List[Any]" = []
+    return [value for _, value in extensions('daemon')]
 
 
 def register_credential_provider(provider: Any) -> None:
-    """*provider.credentials(config)* returns a list of dicts, one per
-    credential the product needs under *config*, each with: ``name``
-    (display name), ``env_name`` ("" when the value does not live in an
-    environment variable), ``service``, ``consumers`` (list of str),
-    ``required`` (bool), ``source`` (where the value is resolved from,
-    e.g. ``registry:alias``), ``fingerprint`` (never a value), ``verify``
-    (``callable(timeout) -> (status, detail)`` with status one of
-    ``ok``/``rejected``/``missing``/``unreachable``/``skipped``/``error``)
-    and optional ``notes``. Must never raise and never return secret
-    bytes; keep product imports lazy inside the call."""
-    _credential_providers.append(provider)
+    """credentials(config) returns name, env_name, service, consumers, required,
+    fingerprint and verify(timeout); optional setup_hint and verify_value(value,
+    timeout). Return status and detail only, never secret bytes.
+    """
+    register_extension('credentials', str(len(_entries.get('credentials', {}))), provider)
 
 
 def credential_providers() -> List[Any]:
-    return list(_credential_providers)
+    return [value for _, value in extensions('credentials')]

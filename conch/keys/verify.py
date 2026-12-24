@@ -6,9 +6,8 @@ Provider keys go through :func:`conch.modelcheck.probe_key` (the same
 request plumbing and failure classes as the startup model check — no
 second probe). Jira uses ``/rest/api/3/myself``, Composio its toolkit
 list, E2B its sandbox list, Slack ``auth.test``, MCP servers their own
-``initialize``/``tools/list`` handshake, the Capitol registry the agent
-card (through the product's credential provider). The status page's
-ingest endpoint is write-only, so that token gets a format check.
+``initialize``/``tools/list`` handshake. Plugins supply their own
+credential checks.
 
 Every verifier takes the value explicitly (never through the process
 environment) so several can run in parallel and a stale duplicate can
@@ -375,10 +374,6 @@ def attach_verifiers(inventory: Inventory, timeout: float = DEFAULT_TIMEOUT) -> 
             return lambda t: verify_llamaidx(value, str(extra.get("url") or ""), t, name)
         if service == "jev":
             return lambda t: (SKIPPED, "Jev inference is billable; key presence only, access unverified")
-        if service == "status":
-            return lambda t: verify_format_only(
-                value, name, "status page ingest is write-only (no read probe)"
-            )
         if service in ("ntfy", "twilio", "email"):
             return lambda t: verify_format_only(value, name, f"no cheap read-only probe for {service}")
         if service == "mcp-server":
@@ -406,6 +401,9 @@ def attach_verifiers(inventory: Inventory, timeout: float = DEFAULT_TIMEOUT) -> 
             )
         if service == "mcp-ref":
             return lambda t: (SKIPPED, f"verified through mcp/{extra.get('server')} (tools/list)")
+        verify_value = extra.get("plugin_verify_value")
+        if callable(verify_value):
+            return lambda t: verify_value(value, t)
         plugin_verify = extra.get("plugin_verify")
         if callable(plugin_verify):
             return plugin_verify

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import hashlib
 import os
 import re
 import secrets
@@ -103,7 +104,7 @@ def _valid(root, name, guards):
             and not sensitive_path_reason(str(root / rel), guards) and _clean(name) == name)
 
 
-def _read(root, name, guards):
+def _read(root, name, guards, *, encoding='utf-8-sig'):
     if not _valid(root, name, guards) or not Path(name).parts:
         raise _Unavailable('unsafe or sensitive path')
     _policy('read_file', path=str(root / name))
@@ -128,7 +129,7 @@ def _read(root, name, guards):
         raise _Unavailable('binary file')
     if len(data) > _MAX_BYTES:
         raise _Unavailable('file exceeds 256 KiB')
-    return data.decode('utf-8-sig')
+    return data.decode(encoding)
 
 
 def _files(root):
@@ -316,6 +317,30 @@ def _parts(messages):
                     yield part, 'text'
 
 
+def _rank_sources(strategy, candidates, warnings):
+    """A strategy ranks snapshots, never paths to load or text to inject."""
+    if not strategy or strategy == 'default' or len(candidates) < 2:
+        return candidates
+    from . import plugins
+    from .plugin_api import ContextSource
+
+    rank = plugins.extension('context_strategy', strategy)
+    if rank is not None:
+        sources = tuple(ContextSource(key, body) for key, body, _, _ in candidates)
+        try:
+            order = rank(sources)
+        except (Exception, SystemExit):
+            # Native exception bodies can contain the attached text.
+            order = None
+        if (type(order) is tuple and len(order) == len(sources)
+                and all(type(i) is int for i in order)
+                and sorted(order) == list(range(len(sources)))
+                and plugins.extension('context_strategy', strategy) is rank):
+            return [candidates[i] for i in order]
+    warnings.append('Context strategy unavailable or invalid; using mention order')
+    return candidates
+
+
 class ContextSources:
     def __init__(self, session, history):
         self.session = session
@@ -418,7 +443,7 @@ class ContextSources:
                 offer(key, key if ':' in query else symbol + '()', f'Symbol in {name}', 3)
         return [(key, desc) for _, _, _, key, desc in sorted(candidates)[:24]]
 
-    def _load(self, key):
+    def _load(self, key, revisions=None):
         root = self.root
         diff_paths = ()
         try:
@@ -450,6 +475,8 @@ class ContextSources:
                     text, diff_paths = _diff(root, _sensitive_context())
             else:
                 key, text = self._workspace_source(key)
+                if revisions is not None and Path(key).suffix.lower() in ('.md', '.mdc', '.rst', '.txt'):
+                    revisions[key] = hashlib.sha256(text.encode()).hexdigest()
         except UnicodeError:
             raise _Unavailable('expected UTF-8 text') from None
         except (OSError, RuntimeError):
@@ -545,19 +572,26 @@ class ContextSources:
         rows, present = self._snapshot()
         _, budget, ratio = self._sizing()
         remaining = int(budget * ratio)
-        additions, warnings, included = [], [], set()
+        candidates, additions, warnings, included = [], [], [], set()
+        revisions = {} if commit and self.notify else None
         for i, key in enumerate(keys):
             if i == _MAX_MENTIONS:
                 warnings.append('too many mentions')
                 break
             try:
-                resolved, body, diff_paths = self._load(key)
+                resolved, body, diff_paths = self._load(key, revisions)
                 if resolved in included:
                     continue
                 included.add(resolved)
                 existing = next((r for r in rows if r.key == resolved and r.text == body), None)
                 if existing and existing.block in present:
                     continue
+                candidates.append((resolved, body, diff_paths, existing))
+            except _Unavailable as exc:
+                warnings.append(f'{_canonical(_clean(key)[:60])}: {exc}')
+        strategy = str(self.session.config.get('context_strategy') or '').strip().lower()
+        for resolved, body, diff_paths, existing in _rank_sources(strategy, candidates, warnings):
+            try:
                 row = _fit_source(resolved, body, remaining, diff_paths)
                 if row.text != body:
                     existing = next((r for r in rows if r.key == resolved and r.text == row.text), None)
@@ -567,7 +601,7 @@ class ContextSources:
                 additions.append(existing or row)
                 remaining -= _charge(row.block)
             except _Unavailable as exc:
-                warnings.append(f'{_canonical(_clean(key)[:60])}: {exc}')
+                warnings.append(f'{_canonical(resolved[:60])}: {exc}')
         for row in rows:
             if row.pinned and row.key not in included and row.block not in present:
                 try:
@@ -582,6 +616,12 @@ class ContextSources:
                 remaining -= cost
                 additions.append(row)
         if commit and additions:
+            if revisions:
+                from .feedback import reviewed_sources
+                attached = {r.key: revisions[r.key] for r in additions if r.key in revisions
+                            and not r.text.endswith(('[… source clipped …]', '[… budget clipped …]'))}
+                for notice in reviewed_sources(self.root, attached):
+                    self.notify(notice)
             with self._lock:
                 self._rows.extend(r for r in additions if r not in self._rows)
                 # Compaction can orphan old previews. Keep every live or
@@ -670,6 +710,12 @@ class ContextSources:
         state = 'history' if row.block in present else 'next' if row.pinned else 'detached'
         return (f'{"pin" if row.pinned else "   "}  ~{round(_charge(row.block)/ratio):>5,}  {state:<8}  '
                 + _canonical(row.key) + (' (summary)' if row.summary else ''))
+
+    def attached_documents(self):
+        """Only document paths already supplied to the current conversation."""
+        rows, present = self._snapshot()
+        return list(dict.fromkeys(row.key for row in rows if row.block in present
+                                  and Path(row.key).suffix.lower() in ('.md', '.mdc', '.txt', '.rst')))
 
     def report(self):
         rows, present, ratio, lines = self._stats()

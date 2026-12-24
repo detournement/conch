@@ -37,6 +37,7 @@ from conch.kernel.store import MissionStore
 from conch.secretguard import CredentialRejected
 
 from tests.compiler_fixtures import candidate_card, fake_discovery
+from tests.compiler_fixtures import enable_compiler as setUpModule  # noqa: F401
 
 GUIDE_TEXT = (
     "Guide: Weekly invoice run\n"

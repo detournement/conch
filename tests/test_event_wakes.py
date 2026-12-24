@@ -19,6 +19,7 @@ from unittest.mock import patch
 from conch.kernel import control
 from conch.kernel.daemon import EdgeDaemon
 from conch.kernel.model import KernelError, MissionState
+from tests.plugin_support import enabled
 
 
 class FakeClock:
@@ -327,6 +328,7 @@ class TestControlOps(EventWakeCase):
 
 
 class TestSameTickScheduling(EventWakeCase):
+    @enabled("works")
     def test_capitol_wake_runs_session_in_same_tick(self):
         """A supervision pass that wakes a mission must see that mission's
         session run before the tick ends — supervision is ordered ahead of

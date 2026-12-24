@@ -11,6 +11,7 @@ from .config import get_int, local_only_enabled
 from .ebrake import checkpoint
 from .fanout import ModelChoice, choose_auto, classify_effort, session_choice
 from .images import has_images
+from .plugins import is_plugin_id
 from .providers import (MODEL_PRICING, PROVIDER_DEFAULT_CONTEXT_WINDOWS, RAW_FNS,
                         add_usage, estimate_cost, get_context_window, get_custom_base_url,
                         get_ollama_base_url, is_local_inference_url, record_session_usage)
@@ -186,6 +187,8 @@ class Router:
         if (len(args) > 2 or mode not in MODES or engine not in ENGINES
                 or (mode in ('off', 'private') and engine != 'local')):
             raise RoutingError(_USAGE)
+        if mode != 'off' and is_plugin_id(self.config.get('provider')):
+            raise RoutingError('Plugin providers require /routing off.')
         if mode == 'private' and not _local(self.config):
             raise RoutingError('Private routing requires a local primary. Select one with /model first.')
         if engine != 'local':
@@ -262,6 +265,8 @@ class Router:
             return None
         if self.mode not in MODES or self.engine not in ENGINES:
             raise RoutingError(_USAGE)
+        if is_plugin_id(self.config.get('provider')):
+            raise RoutingError('Plugin providers require /routing off.')
         if self.mode == 'private' and not _local(self.config):
             raise RoutingError('Private routing requires a local primary. Select one with /model first.')
         assignments = _assignments(self.config)

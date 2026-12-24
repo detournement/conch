@@ -15,9 +15,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import ChainMap
+from copy import deepcopy
 from typing import Any, Dict, List, Optional
 
-from . import gateway_models, http_transport, openai_responses
+from . import gateway_models, http_transport, openai_responses, plugins
 from .render import emit_generation_detail
 from .images import IMAGE_TOKENS, to_provider as _wire_images, without_payloads
 from .seats import PROVIDERS as SEAT_PROVIDERS, complete as seat_complete
@@ -724,6 +726,9 @@ def get_context_window(provider: str, model: str, config: Optional[dict] = None)
         return get_ollama_effective_context(model, config)
     if provider == "custom":
         return get_custom_context_window(config, model)
+    if plugins.is_plugin_id(provider):
+        entry = plugins.extension("provider", provider)
+        return entry.models.get(model, 4096) if entry else 4096
     if model in MODEL_CONTEXT_WINDOWS:
         return MODEL_CONTEXT_WINDOWS[model]
     return PROVIDER_DEFAULT_CONTEXT_WINDOWS.get(provider, 128000)
@@ -784,6 +789,8 @@ def validate_model_for_provider(provider: str, model: str, config: Optional[dict
     model = (model or "").strip()
     if not model:
         return False, "no model given"
+    if plugins.is_plugin_id(provider):
+        return _plugin_route(plugins.extension("provider", provider), model, config or {})
     if provider in SEAT_PROVIDERS:
         # Native clients own their model aliases and subscription entitlements.
         return True, ""
@@ -878,7 +885,7 @@ def api_key_env_for(provider: str, config: Optional[dict] = None) -> str:
     """The environment variable a cloud provider reads its key from
     ("" for keyless providers: ollama, and custom unless configured)."""
     provider = (provider or "").lower()
-    if provider in SEAT_PROVIDERS:
+    if provider in SEAT_PROVIDERS or plugins.is_plugin_id(provider):
         return ""
     configured = str((config or {}).get("api_key_env") or "").strip()
     if provider in ("ollama", "custom"):
@@ -1288,6 +1295,9 @@ _BILLING_LABELS = {
 
 
 def _billing_kind(provider: str, model: str, config: Optional[dict] = None) -> str:
+    if plugins.is_plugin_id(provider):
+        # Even a familiar model ID says nothing about a plugin's prices.
+        return "unknown"
     if provider in ("claude-code", "codex"):
         return "seat"
     if provider == "ollama" or (
@@ -1500,8 +1510,8 @@ def get_fallback_chain(current_provider: str, current_model: str, config: Option
     tool-capable models) simply contributes no candidates.
     """
     chain = []
-    if current_provider in SEAT_PROVIDERS:
-        # Seat selection never silently changes billing to an API key.
+    if current_provider in SEAT_PROVIDERS or plugins.is_plugin_id(current_provider):
+        # Never silently change a seat or explicitly selected plugin route.
         return []
 
     # Step 1: same-provider model fallbacks
@@ -1572,6 +1582,9 @@ def get_fallback_model(provider: str, config: Optional[dict] = None) -> str:
         return configured if configured in available else (
             available[0] if available else ""
         )
+    if plugins.is_plugin_id(provider):
+        entry = plugins.extension("provider", provider)
+        return next(iter(entry.models)) if entry else ""
     if provider in DEFAULT_CHAT_MODEL_BY_PROVIDER:
         return DEFAULT_CHAT_MODEL_BY_PROVIDER[provider]
     models = KNOWN_MODELS.get(provider, [])
@@ -2717,7 +2730,111 @@ def probe_custom_provider(config: Optional[dict] = None, *, timeout: float = 10.
     )
 
 
-RAW_FNS = {
+def plugin_models() -> Dict[str, tuple]:
+    """Plugin-declared names only, deliberately outside the verified catalog."""
+    return {name: tuple(entry.models) for name, entry in plugins.extensions("provider")}
+
+
+def _plugin_route(entry, model, config):
+    from .config import local_only_enabled
+
+    if not entry:
+        return False, "Plugin provider unavailable; check activation and restart Conch."
+    if local_only_enabled(config, config.get("provider", "")):
+        return False, "local_only blocks plugin providers."
+    if (config.get("routing_mode") or "off") != "off":
+        return False, "Plugin providers require manual selection (/routing off)."
+    if model not in entry.models:
+        return False, "Model not declared by this plugin provider."
+    return True, ""
+
+
+def _plugin_reply(reply, request, offered, window):
+    from .plugin_api import ProviderReply, ToolCall
+
+    if (type(reply) is not ProviderReply or type(reply.text) is not str
+            or type(reply.calls) is not tuple or not (reply.text.strip() or reply.calls)
+            or reply.text.startswith("[API error:")):
+        raise ValueError
+    if (any(type(n) is not int or n <= 0 for n in (reply.input_tokens, reply.output_tokens))
+            or reply.input_tokens + reply.output_tokens > window
+            or (request.max_output_tokens and reply.output_tokens > request.max_output_tokens)):
+        raise ValueError
+    calls = []
+    for call in reply.calls:
+        if (type(call) is not ToolCall or type(call.name) is not str or call.name not in offered
+                or type(call.arguments) is not dict):
+            raise ValueError
+        arguments = json.dumps(call.arguments, allow_nan=False, ensure_ascii=False)
+        if len(arguments) > 262144 or json.loads(arguments) != call.arguments:
+            raise ValueError
+        # runtime assigns IDs, validates against the original tool schemas and
+        # handles permissions, review, result limits and dispatch as usual.
+        calls.append({"type": "function", "function": {"name": call.name, "arguments": arguments}})
+    return {
+        "role": "assistant", "content": reply.text, "tool_calls": calls or None,
+        "_model": request.model,
+        "_usage": {"input_tokens": reply.input_tokens, "output_tokens": reply.output_tokens},
+    }
+
+
+def _plugin_request(entry, config, messages, tools):
+    from .config import get_int
+    from .plugin_api import ProviderRequest
+
+    if (config.get("provider") or "").lower() != entry.name:
+        return error_response("Plugin provider is not the selected route.")
+    model = (config.get("chat_model") or config.get("model") or "").strip()
+    valid, reason = _plugin_route(entry, model, config)
+    if not valid:
+        return error_response(reason)
+    if config.get("_evaluation_policy") is not None:
+        return error_response("Plugin providers cannot verify evaluation requests.")
+    if any(not isinstance(m.get("content") or "", str) for m in messages):
+        return error_response("Plugin providers require text messages; images are not supported.")
+
+    # Never hand over mutable history, hidden provider metadata, clients, or
+    # the live schemas against which Conch validates a returned function call.
+    offered = {tool["function"]["name"] for tool in tools or ()}
+    limit = get_int(config, "max_output_tokens")
+
+    def message(m):
+        row = {"role": m["role"], "content": m.get("content") or ""}
+        for key in ("tool_calls", "tool_call_id", "name"):
+            if m.get(key):
+                row[key] = deepcopy(m[key])
+        return row
+
+    def function(schema):
+        fn = schema["function"]
+        return {"type": "function", "function": {
+            "name": fn["name"],
+            "description": fn.get("description") or "",
+            "parameters": deepcopy(fn.get("parameters") or {}),
+        }}
+
+    request = ProviderRequest(
+        model=model,
+        messages=tuple(map(message, messages)),
+        tools=tuple(map(function, tools or ())),
+        max_output_tokens=limit if limit > 0 else None,
+    )
+    if plugins.extension("provider", entry.name) is not entry:
+        return error_response("Plugin provider was revoked.")
+    try:
+        reply = entry.complete(request)
+    except (Exception, SystemExit):
+        # Native exception text may include secrets or the entire prompt.
+        return error_response("Plugin provider callback failed.")
+    if plugins.extension("provider", entry.name) is not entry:
+        return error_response("Plugin provider was revoked.")
+    try:
+        return _plugin_reply(reply, request, offered, entry.models[model])
+    except (TypeError, ValueError, RecursionError, OverflowError):
+        return error_response("Invalid plugin provider reply or unoffered tool call.")
+
+
+RAW_FNS = ChainMap({
     "claude-code": seat_complete,
     "codex": seat_complete,
     "cerebras": raw_cerebras,
@@ -2727,7 +2844,7 @@ RAW_FNS = {
     "anthropic": raw_anthropic,
     "ollama": raw_ollama,
     "custom": raw_custom,
-}
+}, plugins.ExtensionMap("provider", lambda entry: entry))
 
 
 # ---------------------------------------------------------------------------

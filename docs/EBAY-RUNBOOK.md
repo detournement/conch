@@ -6,6 +6,10 @@ publish) is code-complete and drilled. What only the operator can do is
 credential bundle (referenced by `ebay_account_ref`), not in conch, and
 the sandbox token expired in September with no refresh token stored.
 
+[Install and enable Works, then eBay](../README.md#works--install-works).
+Restart the shell and daemon. The base shell and Works alone do not
+register listing intake, publication or status export.
+
 ## A. Resume sandbox validation (do this first)
 
 1. **eBay developer console** (developer.ebay.com → your account →
@@ -65,11 +69,9 @@ the sandbox token expired in September with no refresh token stored.
    `ebay_fulfillment_policy_id`/`ebay_payment_policy_id`/
    `ebay_return_policy_id`/`ebay_merchant_location_key`.
 3. **Set caps before the first live listing**: `ebay_max_price_usd` and
-   `ebay_allowed_category_ids` — the clamp decides auto vs. explicit
-   approval on channel surfaces; folder drops always require approval
-   regardless.
-4. Leave `ebay_channel_auto_publish=false` until you've published a few
-   listings by hand and trust the caps.
+   `ebay_allowed_category_ids`. They do not authorize publication.
+4. Always review the exact channel or folder approval. The old
+   `ebay_channel_auto_publish` setting no longer bypasses review.
 5. First live listing: something cheap and expendable. Approve the
    challenge, verify on ebay.com, check fees/policies rendered as
    expected — then scale up.

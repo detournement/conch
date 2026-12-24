@@ -39,7 +39,7 @@ from prompt_toolkit.renderer import print_formatted_text
 from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import TextArea
 
-from .multiline import is_ssh_command, shell_command
+from .multiline import is_ssh_command, private_command, shell_command
 from .shortcuts import key_label, key_sequence, keybindings
 from .terminal_drafts import DraftStore, delete_drafts, private_text
 from .terminal_workspace import Snapshot, mention_at, rank, safe_line
@@ -431,6 +431,8 @@ class TerminalUI:
             return
         sources = getattr(self.workspace, "sources", None)
         document = self._editor.buffer.document
+        if private_command(document.text):
+            sources = None
         token = mention_at(document.text, document.cursor_position) if sources else None
         request = (sources, getattr(sources, "version", 0), self._draft_id, document.text, token)
         if request == self._source_request:
@@ -1424,8 +1426,8 @@ class TerminalUI:
     @staticmethod
     def _can_steer(text):
         # Like native command dispatch, multiline blocks are always literal.
-        return ("\n" in text or
-                not (text.lstrip().startswith("/") or text.strip().lower() in ("exit", "quit")))
+        return (not private_command(text) and ("\n" in text or
+                not (text.lstrip().startswith("/") or text.strip().lower() in ("exit", "quit"))))
 
     def _enqueue_message(self, text, kind, *, between_turns=False, attachments=()):
         context = "\n\n".join(run.context for run in attachments)
@@ -1643,6 +1645,7 @@ class TerminalUI:
         for text in messages:
             if not private_text(text):
                 self._history.append_string(text)
+            text = private_command(text) or text
             width = max(1, self._output.get_size().columns - 1)
             label = self._clip("── You ")
             # One queue entry keeps the boundary and literal body together.

@@ -23,6 +23,7 @@ from conch.keys import cli
 from conch.modelcheck import AUTH_FAILED, OK, QUOTA, probe_key
 from tests.keys_fakes import FakeServices
 from tests.modelcheck_stubs import StubEndpoint, closed_port_url
+from tests.plugin_support import enabled
 
 GOOD_OR = "sk-or-good-0123456789abcdef"
 STALE_OR = "sk-or-stale-0123456789abcdef"
@@ -147,6 +148,44 @@ class TestInventory(KeysCase):
         self.assertEqual(row["source"], "missing")
         self.assertEqual(row["fingerprint"], "-")
 
+    def test_retained_plugin_config_requests_only_active_credentials(self):
+        self.write_config(
+            "provider = ollama\ncapitol_base_url = https://api.example\n"
+            "capitol_org = team\ncapitol_agent = robot\ncapitol_bearer_env = TEAM_BEARER\n"
+            "status_page_url = https://status.example\nstatus_page_token_env = LISTING_TOKEN\n"
+        )
+        env = {"TEAM_BEARER": "synthetic-team-token"}
+        _, plain = self.run_json(["required"], env)
+        self.assertEqual(plain, [])
+        with enabled("works"):
+            _, works = self.run_json(["required"], env)
+            self.assertEqual([row["name"] for row in works], ["TEAM_BEARER"])
+            with enabled("ebay"):
+                _, both = self.run_json(["required"], env)
+                self.assertEqual({row["name"] for row in both}, {"TEAM_BEARER", "LISTING_TOKEN"})
+        _, plain = self.run_json(["required"], env)
+        self.assertEqual(plain, [])
+
+    @enabled("works")
+    def test_registry_display_and_setup_hint_come_from_works(self):
+        self.write_config(
+            "provider = ollama\ncapitol_base_url = https://api.example\n"
+            "capitol_org = team\ncapitol_agent = robot\n"
+        )
+        registry = self.home / "agents.yaml"
+        registry.write_text(
+            "agents:\n- name: fixture\n  base_url: https://api.example\n"
+            "  org_id: team\n  agent_id: robot\n  bearer: cap_a2a_LOCAL\n"
+        )
+        with patch("conch.capitol.credentials.REGISTRY_PATH", registry):
+            _, inventory = self.run_json(["list"])
+            _, text = self.run_keys(["required"])
+        row = self.row(inventory, "capitol registry (fixture)")
+        self.assertEqual(row["source"], "capitol registry (fixture)")
+        self.assertIn("re-bootstrap (Capitol registry)", text)
+        self.assertNotIn("cap_a2a_LOCAL", text + json.dumps(inventory))
+
+    @enabled("works", "ebay")
     def test_required_lists_active_config_needs(self):
         self.write_config("provider = anthropic\nstatus_page_url = https://status.example\n")
         self.write_mcp({"atlassian": {"type": "http", "url": self.services.mcp_url,
@@ -268,6 +307,7 @@ class TestCheckClassification(KeysCase):
         self.assertEqual(row["alternatives"]["env-file"][0], "ok")
         self.assertEqual(row["alternatives"]["shell-env"][0], "rejected")
 
+    @enabled("works", "ebay")
     def test_jira_composio_mcp_e2b_slack_status(self):
         self.write_config(
             "provider = openrouter\nmodel = moonshotai/kimi-k3\nstatus_page_url = https://status.example\n"

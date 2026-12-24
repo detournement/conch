@@ -159,6 +159,7 @@ class WarmPool:
     def run(self, envelope: dict, timeout: float, cancel: Callable[[], bool],
             clock: Callable[[], float]) -> dict:
         deadline = clock() + timeout
+        dispatched = False
 
         def poll():
             if self._closed.is_set() or cancel():
@@ -193,6 +194,7 @@ class WarmPool:
                     server = _Server(cwd, env)
                     server.ready(poll)
                 payload = json.dumps(envelope).encode("ascii")
+                dispatched = True
                 try:
                     result = server.exchange(payload, poll)
                 except (OSError, ValueError):
@@ -201,21 +203,30 @@ class WarmPool:
                 if isinstance(result, dict):
                     reusable = True
                 else:
-                    result = {"ok": False, "error": "worker exited without a valid result"}
+                    result = {"ok": False, "status": "failed",
+                              "error": "worker exited without a valid result"}
             finally:
                 with self._condition:
                     if server is not None and reusable and not self._closed.is_set():
                         self._idle.append(server)
                         server = None
-                if server is not None:
-                    server.close()
-                with self._condition:
-                    self._busy -= 1
-                    self._condition.notify_all()
+                try:
+                    if server is not None:
+                        server.close()
+                finally:
+                    with self._condition:
+                        self._busy -= 1
+                        self._condition.notify_all()
             poll()  # A stop racing the last bytes wins, without signalling a new job.
             return result
         except _Stopped as exc:
             return {"ok": False, "error": str(exc)}
+        except OSError:
+            if not dispatched:
+                raise
+            # Cleanup/IPC failed after a worker could already have sent peer
+            # messages or written files. Never ask the caller to retry cold.
+            return {"ok": False, "status": "failed", "error": "lost worker after dispatch"}
 
     def close(self) -> None:
         """Cancel queued and active calls and reap every server."""

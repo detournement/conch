@@ -33,6 +33,15 @@ from conch.tooling import (
     select_relevant_tools,
 )
 
+from tests.plugin_support import enabled
+
+
+def setUpModule():
+    works = enabled("works")
+    works.__enter__()
+    unittest.addModuleCleanup(works.__exit__, None, None, None)
+
+
 SKILL_MD = """---
 name: gateway-work
 description: Drive the gateway from a form. Use when the user asks to wire a console to the gateway, start runs, or watch events. Covers discovery and verification.

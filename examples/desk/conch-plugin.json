@@ -1,0 +1,7 @@
+{
+  "name": "desk",
+  "version": "1.0.0",
+  "api": 1,
+  "native": "plugin.py",
+  "description": "Offline word statistics, read-only plan requests, a night theme and short-first attachments."
+}

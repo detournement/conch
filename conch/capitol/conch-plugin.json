@@ -1,0 +1,11 @@
+{
+  "name": "works",
+  "version": "1.0.0",
+  "api": 1,
+  "package": "capitol",
+  "native": "plugin.py",
+  "description": "Capitol workflows, Architecture Cards and run supervision",
+  "permissions": ["Capitol credentials and network", "local capture evidence", "remote intake and approvals"],
+  "supervises": ["capitol_run"],
+  "provides": ["works@1"]
+}

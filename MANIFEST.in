@@ -1,1 +1,3 @@
 include CHANGELOG.md
+prune conch/capitol
+prune conch/ebay

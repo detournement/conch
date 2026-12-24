@@ -7,21 +7,31 @@ from pathlib import Path
 from unittest.mock import patch
 
 from conch.capitol.errors import CapitolError
-from conch.capitol.folder_intake import (
+from conch.ebay.folder_intake import (
     FOLDER_CHANNEL,
     PackFolderFlow,
     PackFolderHandler,
-    drops_summary,
     ebay_flow_config,
 )
 from conch.kernel.folderwatch import (
     FolderWatchService,
+    drops_overview,
     parse_watches,
     watch_state_path,
 )
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16 + b"IDAT" + b"\x00" * 8
 JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 32
+
+
+def setUpModule():
+    from conch.plugins import register_folder_handler
+    from tests.plugin_support import enabled
+
+    context = enabled("works", "ebay")
+    context.__enter__()
+    unittest.addModuleCleanup(context.__exit__, None, None, None)
+    register_folder_handler("fake", lambda target, store, config, log: store.handler)
 
 
 class FakeStore:
@@ -107,7 +117,7 @@ class WatchCase(unittest.TestCase):
             clock=self.clock,
         )
         self.handler = FakeHandler()
-        svc._handlers["test"] = self.handler
+        svc.store.handler = self.handler
         return svc
 
     def drop(self, name, data, age=60.0):
@@ -200,7 +210,7 @@ class TestGenericMachinery(WatchCase):
         svc = self.service()
         self.handler.raise_error = RuntimeError("boom")
         self.tick(svc)  # must not raise
-        state_drops = drops_summary()
+        state_drops = drops_overview()
         self.assertEqual(len(state_drops), 1)
         texts = " ".join(i["text"] for i in state_drops[0]["history"])
         self.assertIn("boom", texts)
@@ -295,9 +305,22 @@ class TestPackBinding(unittest.TestCase):
             dict(self.config, ebay_channel_auto_publish="true"),
             ApprovalStore(), lambda text, channel, thread: None,
         )
-        self.assertEqual(
-            flow.config.get("ebay_channel_auto_publish"), "false"
+        from tests.test_ebay_pilot import SANDBOX_POLICIES, _revision
+
+        revision = _revision({
+            "app_id": "app", "account_ref": "sandbox", "media": [],
+            "listing_session_id": "s", "actor_principal_id": "operator",
+            "channel": "folder", "thread_id": "drop",
+            "seller_policies": SANDBOX_POLICIES,
+        }, 1, "draft_review")
+        flow.state.update_session(
+            "s", revision=revision, channel=FOLDER_CHANNEL, thread_id="drop",
+            sender="folder:local", workflows={"publish": "publish-wf"},
         )
+        reply = flow._after_contract("folder:drop", "s", revision)
+        self.assertIn("Publish approval needed", reply)
+        approval = flow.state.session("s")["approval_id"]
+        self.assertEqual(flow.approvals.pending()[str(approval)]["channel"], FOLDER_CHANNEL)
         self.assertEqual(flow.channel, FOLDER_CHANNEL)
         self.assertTrue(flow.enabled())
         # the watched_folder intake's context default applies
@@ -383,6 +406,7 @@ class TestPackBinding(unittest.TestCase):
         class Approvals:
             def __init__(self):
                 self._pending = {"5": {"channel": FOLDER_CHANNEL,
+                                       "kind": "ebay_publish",
                                        "thread_id": "drop-abc",
                                        "sender": "folder:local"}}
 
@@ -402,7 +426,7 @@ class TestPackBinding(unittest.TestCase):
 
         handler._flow = FlowStub()
         reply = handler.handle_verb(
-            {"verb": "approve", "request_id": 5}, lambda text: None
+            {"verb": "approve", "request_id": 5, "drop": "drop-abc"}, lambda text: None
         )
         self.assertEqual(consumed, [(5, FOLDER_CHANNEL)])
         self.assertIn("approve handled for drop-abc", reply)

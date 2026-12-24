@@ -13,10 +13,11 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 
 CONFIG_PATH = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "conch" / "mcp.json"
@@ -151,6 +152,7 @@ class HttpMcpClient:
     """
 
     name = "http"
+    _plugin: Optional[Tuple[str, str]] = None
 
     def __init__(self, client_name: str, url: str,
                  headers: Optional[dict] = None,
@@ -188,6 +190,15 @@ class HttpMcpClient:
         code path; the ones where the server never answered are flagged
         (see :func:`is_transport_error`).
         """
+        # Previously issued clients (including lazy cache hits) may outlive
+        # their registration. Do not send credentials or calls after revoke.
+        if self._plugin:
+            from .plugins import active_plugin
+
+            owner, digest = self._plugin
+            record = active_plugin(owner)
+            if not record or record["digest"] != digest:
+                return _transport_error(f"Plugin {owner} is disabled or changed"), {}
         timeout = self.timeout if timeout is None else timeout
         request_headers = {
             "Content-Type": "application/json",
@@ -722,20 +733,6 @@ def name_rejected_credential(server: str, message: str,
     )
 
 
-CAPITOL_DOCS_SERVER_NAME = "capitol-docs"
-
-
-def capitol_docs_url(config: Optional[dict]) -> str:
-    """The Capitol docs MCP endpoint from the conch config (``capitol_docs_url``),
-    or "" when unset. The docs server answers "what is X / how do I X" for
-    the release an environment runs; pointing conch at it is one config
-    key next to ``capitol_base_url`` rather than a hand-written mcp.json
-    block. Unset = the server is absent: zero traffic."""
-    if not config:
-        return ""
-    return str(config.get("capitol_docs_url") or "").strip()
-
-
 def _timeout_option(name: str, cfg: dict, key: str) -> Optional[float]:
     """A positive number of seconds from a server's mcp.json block, or
     None for the default. A value that is not one is a configuration
@@ -768,14 +765,41 @@ def _server_entries() -> List[Tuple[str, dict]]:
     return entries
 
 
+class _PluginServer(dict):
+    """An HTTP block with provenance that can't be set from mcp.json."""
+
+    def __init__(self, block: dict, record: dict):
+        super().__init__(block)
+        self.plugin = (record["name"], record["digest"])
+
+
+def _plugin_servers(config: Optional[dict], existing: dict) -> Iterator[Tuple[str, dict]]:
+    """Active native plugins supply HTTP blocks, never overriding user entries."""
+    from .plugins import active_plugin, extensions, plugin_owner
+
+    for name, factory in extensions("mcp_server"):
+        if name in existing:
+            continue
+        owner = plugin_owner("mcp_server", name)
+        record = active_plugin(owner) if owner else None
+        if owner and not record:
+            continue
+        block = factory(config or {})
+        if block is None:
+            continue
+        # A plugin cannot use this path to spawn an unsandboxed child.
+        if (not isinstance(block, dict) or block.get("type") != "http"
+                or not str(block.get("url")).lower().startswith(("https://", "http://"))):
+            warnings.warn(f"Refused plugin MCP server {name!r}: only HTTP endpoints are supported")
+            continue
+        yield name, _PluginServer(block, record) if record else block
+
+
 def configured_server_names(config: Optional[dict] = None) -> List[str]:
     """Names of the MCP servers a session will try, in config order,
     without constructing clients (no process is spawned): the startup
     loader reports these as "loading" before discovery has reached them."""
-    names = [name for name, _ in _server_entries()]
-    if capitol_docs_url(config) and CAPITOL_DOCS_SERVER_NAME not in names:
-        names.append(CAPITOL_DOCS_SERVER_NAME)
-    return names
+    return list(server_configs(config))
 
 
 def create_clients() -> Dict[str, Any]:
@@ -790,16 +814,9 @@ def create_clients() -> Dict[str, Any]:
 
 
 def mount_config_servers(clients: Dict[str, Any], config: Optional[dict]) -> Dict[str, Any]:
-    """Add the MCP servers the conch config names (today: the Capitol
-    docs server via ``capitol_docs_url``) to *clients*, in place.
-
-    An explicit ``mcp.json`` entry of the same name wins — it may carry
-    auth headers; the config key is the zero-ceremony path.
-    """
-    docs_url = capitol_docs_url(config)
-    if docs_url and CAPITOL_DOCS_SERVER_NAME not in clients:
-        clients[CAPITOL_DOCS_SERVER_NAME] = HttpMcpClient(
-            CAPITOL_DOCS_SERVER_NAME, docs_url)
+    """Add plugin-configured servers in place. Explicit user clients win."""
+    for name, block in _plugin_servers(config, clients):
+        clients[name] = create_client(name, block)
     return clients
 
 
@@ -941,20 +958,19 @@ def server_fingerprint(cfg: dict) -> str:
             safe[key] = sorted(str(name) for name in value)
         else:
             safe[key] = value
-    blob = json.dumps(
-        [TOOL_CACHE_VERSION, safe], sort_keys=True, default=str
-    ).encode("utf-8")
+    identity = [TOOL_CACHE_VERSION, safe]
+    if isinstance(cfg, _PluginServer):
+        identity.append(cfg.plugin)
+    blob = json.dumps(identity, sort_keys=True, default=str).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()[:24]
 
 
 def server_configs(config: Optional[dict] = None) -> Dict[str, dict]:
     """``{name: mcp.json block}`` for every server a session would use, in
-    config order, including the config-keyed Capitol docs server. No
-    client is created and nothing is spawned."""
-    configs = {name: cfg for name, cfg in _server_entries()}
-    docs_url = capitol_docs_url(config)
-    if docs_url and CAPITOL_DOCS_SERVER_NAME not in configs:
-        configs[CAPITOL_DOCS_SERVER_NAME] = {"type": "http", "url": docs_url}
+    config order, including active plugin contributions. No client is
+    created and nothing is spawned."""
+    configs = dict(_server_entries())
+    configs.update(_plugin_servers(config, configs))
     return configs
 
 
@@ -1168,6 +1184,11 @@ def create_client(name: str, cfg: dict) -> Any:
     credential_names = referenced_env_names({
         key: cfg.get(key) for key in ("headers", "env", "url", "args")
     })
+    if isinstance(cfg, _PluginServer) and credential_names:
+        return MisconfiguredMcpClient(
+            name, f"Plugin MCP server {name!r} cannot expand environment variables; "
+                  "configure an explicit mcp.json entry to authorize credential references."
+        )
     try:
         if cfg.get("type") == "http" and cfg.get("url"):
             client = HttpMcpClient(
@@ -1177,6 +1198,8 @@ def create_client(name: str, cfg: dict) -> Any:
                 connect_timeout=_timeout_option(name, cfg, "connect_timeout"),
                 timeout=_timeout_option(name, cfg, "timeout"),
             )
+            if isinstance(cfg, _PluginServer):
+                client._plugin = cfg.plugin
         else:
             client = StdioMcpClient(
                 name, cfg["command"], cfg.get("args", []), cfg.get("env"),

@@ -156,7 +156,9 @@ class TestWriteGate(GuardCase):
         from conch.tooling import SaveMemoryClient
 
         client = SaveMemoryClient()
-        client.bind(MemoryStore())
+        memory = MemoryStore()
+        memory.bind("tool-session")
+        client.bind(memory)
         result = client.call_tool(
             "save_memory", {"content": f"sudo password: {ATLASSIAN_FIXTURE}"}
         )
@@ -164,17 +166,23 @@ class TestWriteGate(GuardCase):
         self.assertIn("Save blocked", text)
         self.assertIn("atlassian_api_token", text)
         self.assertNotIn(ATLASSIAN_FIXTURE, text)  # value never echoed
-        self.assertEqual(MemoryStore().get_all(), [])
+        self.assertEqual(memory.get_all(), [])
+        self.assertFalse(_memory_path().exists())
 
     def test_save_memory_tool_still_saves_clean_content(self):
         from conch.tooling import SaveMemoryClient
 
         client = SaveMemoryClient()
-        client.bind(MemoryStore())
+        memory = MemoryStore()
+        memory.bind("tool-session")
+        client.bind(memory)
         result = client.call_tool(
             "save_memory", {"content": "user prefers vim keybindings"}
         )
         self.assertIn("Saved memory #1", result["content"][0]["text"])
+        self.assertIn("vim keybindings", memory.build_context("keybindings"))
+        memory.bind("different-session")
+        self.assertEqual(memory.build_context("keybindings"), "")
 
     def test_remember_command_blocks_and_explains(self):
         from conch.commands import handle_slash_command
@@ -207,8 +215,10 @@ class TestWriteGate(GuardCase):
             return {"content": f"Saved the Jira token: {ATLASSIAN_FIXTURE}"}
 
         memory = MemoryStore()
+        memory.bind("session")
         _summarize_and_save(messages, {"provider": "openai"}, raw_fn, memory)
-        self.assertEqual(MemoryStore().get_all(), [])
+        self.assertEqual(memory.get_all(), [])
+        self.assertFalse(_memory_path().exists())
 
     def test_clean_session_summary_still_saves(self):
         from conch.app import _summarize_and_save
@@ -226,8 +236,11 @@ class TestWriteGate(GuardCase):
             return {"content": "Sorted downloads folder by date."}
 
         memory = MemoryStore()
+        memory.bind("session")
         _summarize_and_save(messages, {"provider": "openai"}, raw_fn, memory)
-        entries = MemoryStore().get_all()
+        reopened = MemoryStore()
+        reopened.bind("session")
+        entries = reopened.get_all()
         self.assertEqual(len(entries), 1)
         self.assertEqual(entries[0]["source"], "summary")
 
@@ -274,7 +287,8 @@ class TestReadGuard(GuardCase):
         from conch.tooling import SearchConversationsClient
 
         self.plant_legacy_entry(f"jira credentials: {ATLASSIAN_FIXTURE}")
-        self.plant_legacy_entry("jira boards live under /jira/boards")
+        self.plant_legacy_entry("jira boards live under /jira/boards", source="user")
+        self.plant_legacy_entry("jira unscoped model-only note")
         conv_mgr = ConversationManager()
         self.addCleanup(conv_mgr.close)
         client = SearchConversationsClient()
@@ -282,6 +296,7 @@ class TestReadGuard(GuardCase):
         result = client.call_tool("search_conversations", {"query": "jira"})
         text = result["content"][0]["text"]
         self.assertIn("/jira/boards", text)
+        self.assertNotIn("unscoped model-only", text)
         self.assertNotIn(ATLASSIAN_FIXTURE, text)
 
     def test_clean_store_retrieval_logs_nothing(self):

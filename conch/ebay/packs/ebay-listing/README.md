@@ -10,11 +10,12 @@ exact-approval field deterministically, so what the user approved is
 byte-identical to what the effect validates — two independent staleness
 checks in series.
 
-This pack replaces the bespoke flow logic of `conch/capitol/ebay.py` and
-`conch/capitol/channel_flow.py` (both are now thin shims over the
-generic engine in `conch/capitol/packs/engine.py`). Equivalence with the
-pre-extraction drivers is proven by the golden fixtures in
-`tests/fixtures/capitol_golden/` (`tests/test_capitol_golden.py`), which
+Install and enable Works, then the eBay plugin. Works supplies the
+workflow runtime; the eBay plugin supplies the listing pack, `/ebay`,
+channel and folder intake. All publishing requires approval, including
+when an old configuration contains `ebay_channel_auto_publish=true`.
+The golden fixtures in
+`tests/fixtures/capitol_golden/` (`tests/test_capitol_golden.py`)
 freeze the wire-call sequences, approval-store records, durable state,
 and reply text; `/capitol pack verify ebay-listing` replays that suite.
 
@@ -27,8 +28,10 @@ Deployment identity stays in the conch config, referenced by
 `ebay_return_policy_id`, `ebay_merchant_location_key` (required),
 `ebay_app_id`, `ebay_account_ref`, `ebay_draft_workflow`,
 `ebay_publish_workflow` (pins), `ebay_intake` (chat|typed),
-`ebay_channel_intake`, `ebay_auto_publish`, `ebay_channel_auto_publish`,
-`ebay_allowed_category_ids`, `ebay_max_price_usd` (caps). Credentials
+`ebay_channel_intake`, `ebay_auto_publish`, `ebay_allowed_category_ids`,
+`ebay_max_price_usd` (caps). Within caps, the shell asks for confirmation
+instead of the full phrase; channels and folders require an approval ID.
+Credentials
 are resolved per call from `$CAPITOL_A2A_BEARER` or the A2Actrl
 registry; secrets never enter manifests or state.
 

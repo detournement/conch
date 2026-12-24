@@ -165,9 +165,6 @@ class MissionControlClient:
         self._store = store
         self._mission_id = mission_id
         self._session_id = session_id
-        #: Bounded Capitol tool client, set by the engine only when the
-        #: mission spec's ``capitol`` envelope grants authority.
-        self.capitol = None
         self.staged: Dict[str, Any] = {
             "next_wake_seconds": None,
             "outcome": None,
@@ -325,30 +322,26 @@ def _default_session_factory(config: dict) -> Callable:
             session.builtin_clients["mission_control"] = control
             tools = list(getattr(session.chat_state, "tools", None) or [])
             tools.append(MISSION_CONTROL_TOOL)
-            # Mission authority is spec-derived: each product's
-            # interactive builtin (capitol_control's runtime surface,
-            # the session fleet_delegate) is dropped, and the provider
-            # re-adds an envelope-scoped replacement only when the
-            # mission spec grants that authority at all. The kernel
-            # never imports the products — they register providers
-            # against conch.plugins.
+            # Session registrations alone never grant mission authority.
             from ..plugins import (
-                load_builtin_plugins,
-                mission_tool_providers,
+                load_builtin_plugins, mission_tool_providers, session_tool_providers,
             )
 
             load_builtin_plugins()
-            for tool_name, provider in mission_tool_providers():
-                tools = [
-                    tool for tool in tools
-                    if tool.get("function", {}).get("name") != tool_name
-                ]
+            providers = mission_tool_providers()
+            restricted = {name for name, _ in session_tool_providers()}
+            restricted.update(name for name, _ in providers)
+            tools = [tool for tool in tools if tool.get("function", {}).get("name") not in restricted]
+            for tool_name in restricted:
                 session.builtin_clients.pop(tool_name, None)
+            for tool_name, provider in providers:
                 built = provider.build_mission_tool(
                     mission, config, control
                 )
                 if built is not None:
                     tool_def, client = built
+                    if tool_def["function"]["name"] != tool_name:
+                        raise KernelError(f"Mission tool name mismatch: {tool_name}")
                     session.builtin_clients[tool_name] = client
                     tools.append(tool_def)
             return session.run_turn(
@@ -742,10 +735,7 @@ class MissionEngine:
             return {"mission_id": mission_id, "outcome": "failed",
                     "error": f"budget exhausted: {exc}"}
         control = MissionControlClient(self.store, mission_id, session_id)
-        # Envelope-scoped product control surfaces attach through the
-        # mission-tool seam (capitol_control when the spec grants a
-        # capitol envelope). Providers keep their adapter imports lazy,
-        # so missions without that authority never load them.
+        # Only registered providers may attach mission-scoped controls.
         from ..plugins import load_builtin_plugins, mission_tool_providers
 
         load_builtin_plugins()

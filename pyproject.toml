@@ -64,27 +64,14 @@ version = {attr = "conch.__version__"}
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["conch*"]
+exclude = ["conch.capitol", "conch.capitol.*", "conch.ebay", "conch.ebay.*"]
 
 [tool.setuptools.package-data]
+"conch" = ["py.typed"]
 # Browser-capture satellite: the MV3 extension's static files ship as
 # package data so pip/uv/pipx installs carry them (/install capture
 # browser copies them to a stable user-data dir for load-unpacked).
 "conch.satellites.browser_capture" = [
     "extension/*",
     "README.md",
-]
-# Flow packs shipped with conch (declarative Capitol use cases; the
-# manifests are data the pack engine validates and executes).
-"conch.capitol.packs" = [
-    "data/*/pack.json",
-    "data/*/README.md",
-    "data/*/assets/*",
-]
-# Skills shipped with conch (SKILL.md + companion reference/cookbook
-# documents, discovered by the skill loader; user skills win by name)
-# plus the asset trees a skill scaffolds from (templates/**: html, js,
-# css, json, sh — copied verbatim by the model, so every file must ship).
-"conch" = [
-    "skills_data/*/*.md",
-    "skills_data/*/templates/**/*",
 ]

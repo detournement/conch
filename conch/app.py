@@ -427,6 +427,7 @@ def _summarize_and_save_async(messages: List[dict], config: dict, raw_fn,
     if not session_worth_summarizing(messages, config):
         return None
     snapshot = list(messages)
+    memory = memory.snapshot()
 
     def summarize():
         from .ebrake import AgentsCancelled
@@ -1019,6 +1020,14 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
     builtin_clients["delegate_task"].bind_session(session)
     # Fan-out workers may run other models; their use joins the session cost.
     builtin_clients["fan_out"].bind_session(session, usage={})
+
+    def _bind_conversation():
+        memory.bind(current_conv.id, session.cwd)
+        warning = builtin_clients["fan_out"].bind_conversation(current_conv.id)
+        if warning:
+            print(f"  Team: {warning}", file=sys.stderr)
+
+    _bind_conversation()
     if interactive:
         from . import subagent_activity
         subagent_activity.enable_history()
@@ -1364,6 +1373,12 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
             return _live_conversations
         if head in ("/agents", "/subagents"):
             def agents():
+                worker = builtin_clients.get("fan_out")
+                if worker and argument:
+                    response = worker.agents_command(argument, busy=True)
+                    if response is not None:
+                        print(response)
+                        return
                 # The subagent panel; a model setting goes through the
                 # picker and back. x stops this session's running fan-out.
                 from .agents_panel import admin_loop, run_agents_panel_during_turn
@@ -1518,20 +1533,23 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
 
         _infobar_turn = None
         old_count = sum(m.get("role") == "user" for m in messages)
-        _reset_conversation_tools()
+        _reset_conversation_tools(clearing=True)
         messages[:] = [{"role": "system", "content": system_prompt}]
         current_conv.messages = messages
         current_conv.previous_context = ""
         if _save_current():
-            delete_workspace_state(current_conv.id, keep_empty_plan=bool(_ui))
+            delete_workspace_state(current_conv.id, keep_empty_plan=bool(_ui), clearing=True)
         elif _ui:
             _ui.discard_draft()
+        _bind_conversation()
         print(f"\n  \033[1;32m✓ Cleared {old_count} messages\033[0m\n")
 
-    def _reset_conversation_tools():
+    def _reset_conversation_tools(*, clearing=False):
         nonlocal _shell_conversation, _replay_message
         _replay_message = None
         builtin_clients["fan_out"].reset()
+        if not clearing:
+            _bind_conversation()
         builtin_clients["read_result"].reset()
         builtin_clients["code_intel"].close()
         builtin_clients["local_shell"].stop_interpreters()
@@ -1711,7 +1729,11 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
 
             _set_foreground_policies()
 
+            if not _literal_block and "\n" in user_input and multiline.private_command(user_input):
+                print("  Private commands must be one line. Nothing saved or sent.")
+                continue
             _slash = not _literal_block and multiline.is_slash_command(user_input)
+            _task_words, _task_owner = ('', '')
             _typed_prompt = _ui and not _literal_block and not _slash
             if _slash:
                 if _ui:
@@ -1735,6 +1757,7 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
                         session_usage=session_usage,
                         messages=messages,
                         server_status=lambda: _tool_loader.statuses(),
+                        workspace=_workspace,
                     )
                 if isinstance(result, tuple) and result[0] == "workspace":
                     _, command, argument = result
@@ -1844,6 +1867,8 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
                 if isinstance(result, tuple) and result[0] == "user_prompt":
                     _custom_prompt = result[1]
                     _prompt_meta = result[2] if len(result) > 2 else None
+                    from .guidance import task_identity
+                    _task_words, _task_owner = task_identity(_name, _arg, _workspace)
                     result = None
                     preview = _custom_prompt.strip().splitlines()[0][:70]
                     print(f"  \033[2m→ {preview}\033[0m")
@@ -1888,21 +1913,22 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
                     _custom_prompt = prompt_text(_replay_message).strip() or "(retry)"
                     print(f"  \033[2m↻ Retrying: "
                           f"{_custom_prompt.splitlines()[0][:70]}\033[0m")
-                if result == "fork_conversation":
+                if result == "fork_conversation" or (isinstance(result, tuple) and result[0] == "fork_conversation"):
                     if not _save_current():
                         continue
-                    _parent_id = current_conv.id
+                    parent = current_conv
                     try:
-                        current_conv = conv_mgr.fork(current_conv)
-                    except OSError as exc:
+                        turn = result[1] if isinstance(result, tuple) else None
+                        current_conv = conv_mgr.fork(current_conv, turn=turn)
+                    except (ValueError, OSError) as exc:
                         print(f"  \033[33m⚠ Could not fork conversation: {exc}\033[0m",
                               file=sys.stderr)
                         continue
                     messages = current_conv.messages
                     if _workspace:
-                        _workspace.rewind.inherit(_parent_id, current_conv.id)
+                        _workspace.rewind.inherit(parent, current_conv)
                     print(f"\n  \033[1;32m⑂ Forked into {current_conv.id}; "
-                          f"{_parent_id} is unchanged\033[0m\n")
+                          f"{parent.id} is unchanged\033[0m\n")
                     continue
                 if isinstance(result, tuple) and result[0] == "compact_conversation":
                     if session.agents_paused:
@@ -2134,13 +2160,15 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
 
                 if user_input.strip() != (prompt_text(_replay).strip() or "(retry)"):
                     _replay = None
+            if not _slash and not _literal_block:
+                _task_words = submission.text if _ui else user_input
+            _recall = memory.build_context(_task_words)
             if _replay is not None:
                 user_message = _replay
             else:
                 # Keep messages[0] byte-stable (KV prefix cache); volatile
-                # context (timestamp + recalled memories) rides on the user
-                # message.
-                mem_context = memory.build_context(user_input)
+                # context rides on the user message. Recall is request-only.
+                mem_context = ""
                 if current_conv.previous_context:
                     from .conversations import is_user_prompt
                     if not any(is_user_prompt(message) for message in messages):
@@ -2173,6 +2201,10 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
             session.permissions.begin_task()
 
             if _ui:
+                _workspace.last_plugin = _task_owner
+                if not _slash or _name != "/skill":
+                    _workspace.last_skill = ""
+                    _workspace.last_skill_path = None
                 _workspace.history.begin_turn()
                 # Edits made while idle are already in the plan sent with this turn.
                 _workspace.todo.take_guidance()
@@ -2214,13 +2246,18 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
                             _base, _location_result[0], selected.provider, selected.model, _route.config)
                         for name in ("conch_config", "conch_introspect"):
                             builtin_clients[name].update(selected.provider, selected.model)
-                reply, turn_usage = session.run_turn(
-                    messages,
-                    on_token=_printer.feed if _printer else None,
-                    input_fn=_safe_input,
-                    steering_fn=_ui.take_steering if _ui else None,
-                    route=_route,
-                )
+                from .guidance import turn as guidance_turn
+                with guidance_turn(messages, _task_words, root=session.cwd, owner=_task_owner,
+                                   memory=_recall) as audit:
+                    reply, turn_usage = session.run_turn(
+                        messages,
+                        on_token=_printer.feed if _printer else None,
+                        input_fn=_safe_input,
+                        steering_fn=_ui.take_steering if _ui else None,
+                        route=_route,
+                    )
+                    audit.finish(reply, bool(turn_usage.get("error")),
+                                 _workspace.history.turn_events() if _workspace and audit.matches else ())
                 if _route:
                     router.finish(_route, turn_usage, time.monotonic() - _turn_started)
             except RoutingError as exc:
@@ -2497,6 +2534,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         prog="conch",
         usage="conch [-n | --new] [--repos] [--non-interactive] [--] [prompt ...]\n"
               "       conch convos\n"
+              "       conch plugin [list|browse|inspect|install|enable|disable|update|rollback|uninstall|jobs]\n"
+              "       conch feedback [help|list|show|propose|apply|undo|report|export|forget]\n"
+              "       conch acp | conch rpc  (editor sessions over stdio)\n"
               "       conch auth [login|status|logout] [claude-code|codex]\n"
               "       conch keys [list|check|set NAME|rotate|doctor|...]\n"
               "       conch setup [--check [--probe]]\n"
@@ -2600,7 +2640,8 @@ def session_is_interactive(argv_flag: bool = False, stdin=None) -> bool:
 #: First words of argv that are subcommands, not prompts.
 SUBCOMMANDS = {"keys": "conch.keys", "auth": "conch.auth",
                "convos": "conch.convo_browser", "update": "conch.update",
-               "setup": "conch.onboarding"}
+               "setup": "conch.onboarding", "plugin": "conch.plugin_cli",
+               "feedback": "conch.feedback", "acp": "conch.editor", "rpc": "conch.editor"}
 
 
 def main():
@@ -2678,6 +2719,7 @@ def main():
         )
         user_text = " ".join(argv)
         memory = MemoryStore()
+        memory.bind(project_root=os.getcwd())
         mem_context = memory.build_context(user_text)
         if not interactive:
             print(_NON_INTERACTIVE_NOTICE, file=sys.stderr)
@@ -2697,13 +2739,17 @@ def main():
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_content(
-                _augment_user_message(user_text, mem_context), _turn_images,
+                _augment_user_message(user_text, ""), _turn_images,
             )},
         ]
         try:
-            reply, _usage = session.run_turn(
-                messages, max_tool_rounds=MAX_TOOL_ROUNDS
-            )
+            from .guidance import turn as guidance_turn
+            with guidance_turn(messages, user_text, root=os.getcwd(), memory=mem_context,
+                               notify=lambda text: print(text, file=sys.stderr)) as audit:
+                reply, _usage = session.run_turn(
+                    messages, max_tool_rounds=MAX_TOOL_ROUNDS
+                )
+                audit.finish(reply, bool(_usage.get("error")))
             if reply:
                 print(highlight(reply))
             else:

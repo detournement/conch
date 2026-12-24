@@ -1,0 +1,10 @@
+{
+  "name": "ebay",
+  "version": "1.0.0",
+  "api": 1,
+  "package": "ebay",
+  "native": "plugin.py",
+  "description": "Draft eBay listings and approve publication through Works",
+  "permissions": ["photo and folder intake", "listing publication after approval", "optional status export"],
+  "requires": ["works@1"]
+}

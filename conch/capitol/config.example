@@ -1,0 +1,61 @@
+# Conch drives governed Capitol workflows over the A2A gateway. The bearer
+# token is NEVER stored here: capitol_bearer_env names the environment
+# variable it is read from; if that is unset, the A2Actrl registry
+# (~/.capitol-a2a/agents.yaml) entry matching the org+agent is used.
+# Under local_only, only localhost/LAN Capitol endpoints are permitted.
+#capitol_base_url=http://localhost:8300
+#capitol_org=00000000-0000-0000-0000-000000000000
+#capitol_agent=00000000-0000-0000-0000-000000000000
+#capitol_bearer_env=CAPITOL_A2A_BEARER
+
+# Mission supervision (daemon): how often the edge daemon polls Capitol to
+# advance bound-run cursors, and the TTL for the origin-bound kernel
+# approval a Human-in-the-Loop checkpoint parks as. An unreachable Capitol
+# degrades the binding with exponential backoff (mission parks, never fails).
+#capitol_poll_seconds=10
+#capitol_hitl_ttl_seconds=86400
+#
+# Pack flow state (pack_state.json): finished sessions with no pending
+# approval, and their thread bindings, are pruned after this many days;
+# per-session history lists keep the newest entries up to the cap.
+#capitol_pack_retention_days=30
+#capitol_pack_history_cap=50
+
+# Bounded builder/provisioning profile (CapitolAdmin) — OFF BY DEFAULT.
+# Enables creating/managing platform assets (orchestrator agents, workflow
+# version publish/pin/rollback, agent allowlists, schedules, collections) on
+# the configured org. Every mutation is additionally gated by a fail-closed
+# required-policy check, records an idempotency key + external-action ledger
+# entry + version pin + rollback reference, and never blind-retries. Minted
+# bearers are written to the A2Actrl registry (0600) by reference; only a
+# fingerprint is ever returned or logged. Set capitol_admin=true AND
+# capitol_platform_url to enable. The admin token (a platform user JWT) is
+# resolved per call from the env var named by capitol_admin_token_env
+# (default CAPITOL_ADMIN_TOKEN) or an x_user_token in the registry entry for
+# the org — never stored in conch config.
+#capitol_admin=false
+#capitol_platform_url=http://localhost:8811
+#capitol_admin_token_env=CAPITOL_ADMIN_TOKEN
+
+# Capitol docs: the platform's release-true documentation MCP server
+# (capitol-docs-server, mcp-servers-runner). When set, conch mounts it as
+# the MCP server "capitol-docs" (tools search_capitol_docs, how_do_i,
+# explain_concept, get_doc, whats_new, ...) and the capitol / capitol-docs
+# skills answer "what is X / how do I X" from it, citing doc ids and the
+# corpus_version. Unset = no docs tools, zero traffic. An mcp.json entry
+# named "capitol-docs" (e.g. with auth headers) takes precedence.
+#capitol_docs_url=http://localhost:8042/mcp
+
+# ProcessCompiler (/compile): a stated goal becomes a reviewed Architecture
+# Card and, on your approval, a materialized + drilled + supervised process.
+# v1 is interactive-only and materializes on the local stack only;
+# materialization additionally requires capitol_admin=true. Created assets
+# carry the compile_asset_prefix (disposable, rollback-safe); session bounds
+# mirror mission sessions; compile_drill_timeout bounds each acceptance-
+# drill run's wait.
+#compile_asset_prefix=conch-compile
+#compile_wall_seconds=600
+#compile_max_tool_rounds=15
+#compile_token_budget=200000
+#compile_drill_timeout=600
+

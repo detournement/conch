@@ -158,6 +158,13 @@ class TestSpecNormalization(unittest.TestCase):
         ))
 
     def test_capitol_bind_scheduled_normalizes_and_gates(self):
+        from tests.plugin_support import enabled
+
+        with self.assertRaises(KernelError):
+            normalize_spec({"goal": "x", "capitol": {"workflows": ["wf-1"]}})
+        fixture = enabled("works")
+        fixture.__enter__()
+        self.addCleanup(fixture.__exit__, None, None, None)
         spec = normalize_spec({
             "goal": "x",
             "capitol": {"workflows": ["wf-1"], "bind_scheduled": True},

@@ -234,7 +234,7 @@
     },
     {
       "action": "same message ts replayed",
-      "reply": "This listing session already has its photos; the new ones are ignored for now.\nDraft r2 \u2014 Used Reference Book with Light Shelf Wear\n  Price 19.95 USD \u00b7 Category 377 \u00b7 Condition USED_GOOD \u00b7 Qty 1\n  Photos 1 \u00b7 Hash \u2026f5ee8612d44f\n  About: An honest sandbox test listing.\nPublish approval needed [#1]:\n  \u2022 channel auto-publish is off (set ebay_channel_auto_publish=true to publish within caps automatically)\nChallenge: POST r2 f5ee8612d44f\nReply 'approve 1' to publish to the eBay sandbox, 'deny 1' to stop, or reply with feedback to revise the draft (which voids this approval).",
+      "reply": "This listing session already has its photos; the new ones are ignored for now.\nDraft r2 \u2014 Used Reference Book with Light Shelf Wear\n  Price 19.95 USD \u00b7 Category 377 \u00b7 Condition USED_GOOD \u00b7 Qty 1\n  Photos 1 \u00b7 Hash \u2026f5ee8612d44f\n  About: An honest sandbox test listing.\nPublish approval needed [#1]:\nChallenge: POST r2 f5ee8612d44f\nReply 'approve 1' to publish to the eBay sandbox, 'deny 1' to stop, or reply with feedback to revise the draft (which voids this approval).",
       "sessions_count": 1
     },
     {
@@ -247,7 +247,7 @@
       "action": "distinct message ts=200.0",
       "bound_session": "slack-088ef961183b41e4",
       "distinct": true,
-      "reply": "Draft r1 \u2014 Used Reference Book with Light Shelf Wear\n  Price 19.95 USD \u00b7 Category 377 \u00b7 Condition USED_GOOD \u00b7 Qty 1\n  Photos 1 \u00b7 Hash \u202692ded8ac20e1\n  About: An honest sandbox test listing.\nPublish approval needed [#2]:\n  \u2022 channel auto-publish is off (set ebay_channel_auto_publish=true to publish within caps automatically)\nChallenge: POST r1 92ded8ac20e1\nReply 'approve 2' to publish to the eBay sandbox, 'deny 2' to stop, or reply with feedback to revise the draft (which voids this approval)."
+      "reply": "Draft r1 \u2014 Used Reference Book with Light Shelf Wear\n  Price 19.95 USD \u00b7 Category 377 \u00b7 Condition USED_GOOD \u00b7 Qty 1\n  Photos 1 \u00b7 Hash \u202692ded8ac20e1\n  About: An honest sandbox test listing.\nPublish approval needed [#2]:\nChallenge: POST r1 92ded8ac20e1\nReply 'approve 2' to publish to the eBay sandbox, 'deny 2' to stop, or reply with feedback to revise the draft (which voids this approval)."
     },
     {
       "action": "text-only unbound thread",

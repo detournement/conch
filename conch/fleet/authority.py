@@ -81,7 +81,7 @@ DEFAULT_WORKER_TOOLS = frozenset({
 WORKER_TOOL_UNIVERSE = frozenset({
     "local_shell", "public_api", "todo_list", "delegate_task",
     "save_memory", "search_conversations", "conch_introspect",
-    "personal_items", "api_layer", "capitol_control",
+    "personal_items", "api_layer",
 })
 
 #: Action classes every worker holds without any grant. ``compute`` and
@@ -201,11 +201,17 @@ def validate_grant(actions: Optional[Iterable[str]],
                     f"tool(s) {sorted(excluded)} are hard-excluded for "
                     "workers and can never be granted"
                 )
-            unknown = set(names) - WORKER_TOOL_UNIVERSE
+            # A broad, pre-existing 'full' grant must not acquire newly
+            # installed plugins. A named grant can opt into a session tool.
+            from ..plugins import load_builtin_plugins, session_tool_providers
+
+            load_builtin_plugins()
+            grantable = WORKER_TOOL_UNIVERSE.union(name for name, _ in session_tool_providers())
+            unknown = set(names) - grantable
             if unknown:
                 raise AuthorityError(
                     f"unknown worker tool(s) {sorted(unknown)} — grantable "
-                    f"families: {sorted(WORKER_TOOL_UNIVERSE)} or 'full'"
+                    f"families: {sorted(grantable - HARD_EXCLUDED_TOOLS)} or 'full'"
                 )
             grant["tools"] = sorted(set(names))
     if data:

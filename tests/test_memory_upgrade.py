@@ -1,5 +1,4 @@
-"""Tests for the memory upgrade (plan 2.8): always-loaded facts file,
-FTS5-ranked memory recall, and the FTS5 conversation search index."""
+"""Always-loaded facts, offline memory recall and the FTS5 conversation index."""
 
 import os
 import tempfile
@@ -58,7 +57,7 @@ class TestFactsFile(TempDirsTestCase):
         self.assertIn("kubernetes cluster lives at 10.0.0.5", prompt)
 
 
-class TestMemoryFtsRecall(TempDirsTestCase):
+class TestMemoryRecall(TempDirsTestCase):
     def _store(self):
         store = MemoryStore()
         store.add("user prefers ripgrep over grep")
@@ -71,10 +70,8 @@ class TestMemoryFtsRecall(TempDirsTestCase):
         context = store.build_context("what port does the staging database use?")
         self.assertIn("postgres on port 5433", context)
 
-    def test_prefix_matching_via_fts(self):
+    def test_prefix_matching(self):
         store = self._store()
-        # "databases" stems to prefix-match "database"? No — but "postgre"
-        # should prefix-match "postgres" with the "kw"* expression.
         context = store.build_context("postgre settings")
         self.assertIn("postgres", context)
 
@@ -86,9 +83,9 @@ class TestMemoryFtsRecall(TempDirsTestCase):
         store = self._store()
         self.assertEqual(store.build_context("   "), "")
 
-    def test_fallback_when_fts_unavailable(self):
+    def test_recall_without_sqlite(self):
         store = self._store()
-        with mock.patch.object(MemoryStore, "_fts_rank", return_value=None):
+        with mock.patch("sqlite3.connect", side_effect=AssertionError("sqlite unavailable")):
             context = store.build_context("staging database port")
         self.assertIn("postgres on port 5433", context)
 

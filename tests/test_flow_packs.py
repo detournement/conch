@@ -33,12 +33,20 @@ from conch.capitol.packs.templates import (
 )
 
 
+def setUpModule():
+    from tests.plugin_support import enabled
+
+    context = enabled("works", "ebay")
+    context.__enter__()
+    unittest.addModuleCleanup(context.__exit__, None, None, None)
+
+
 def _ebay_manifest():
     return copy.deepcopy(load_pack("ebay-listing").raw)
 
 
 class ManifestValidationTests(unittest.TestCase):
-    def test_builtin_ebay_pack_loads_and_digests(self):
+    def test_ebay_plugin_pack_loads_and_digests(self):
         pack = load_pack("ebay-listing")
         self.assertEqual(pack.name, "ebay-listing")
         self.assertTrue(pack.digest.startswith("sha256:"))
@@ -279,7 +287,7 @@ class RequestTemplateTests(unittest.TestCase):
 
 
 class RegistryTests(unittest.TestCase):
-    def test_user_pack_dir_precedence_and_listing(self):
+    def test_user_pack_cannot_shadow_pinned_plugin_or_reuse_its_approval(self):
         with tempfile.TemporaryDirectory() as tmp:
             with patch.dict(os.environ,
                             {"XDG_CONFIG_HOME": str(Path(tmp))}):
@@ -290,10 +298,18 @@ class RegistryTests(unittest.TestCase):
                 data["pack"]["version"] = "9.9.9"
                 (override / "pack.json").write_text(json.dumps(data))
                 pack = load_pack("ebay-listing")
-                self.assertEqual(pack.version, "9.9.9")
-                self.assertIn(str(override), pack.source)
+                self.assertNotEqual(pack.version, "9.9.9")
+                self.assertNotEqual(str(override), pack.source)
                 names = [p.name for p in list_packs()]
                 self.assertEqual(names.count("ebay-listing"), 1)
+
+                copy_dir = packs_dir / "copy"
+                copy_dir.mkdir()
+                data["pack"]["name"] = "copy"
+                data["state"]["file"] = "copy.json"
+                (copy_dir / "pack.json").write_text(json.dumps(data))
+                with self.assertRaisesRegex(PackError, "reserved"):
+                    load_pack("copy")
 
     def test_missing_pack_fails_closed(self):
         with tempfile.TemporaryDirectory() as tmp:

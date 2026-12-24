@@ -5,7 +5,6 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 from unittest.mock import patch
 
 from conch.commands import (
@@ -127,16 +126,11 @@ class TestUnknownCommandFeedback(UserCommandsTestCase):
         _, out = self._run("/reveiw")
         self.assertIn("/review", out)
 
-    def test_compile_without_works_points_at_install(self):
-        from conch import plugins
-
-        with mock.patch.object(plugins, "slash_handler", return_value=None), \
-                mock.patch.object(plugins, "load_builtin_plugins"):
-            result, out = self._run("/compile make a thing")
+    def test_plain_shell_does_not_advertise_product_commands(self):
+        result, out = self._run("/compile make a thing")
         self.assertIsNone(result)
-        self.assertIn("Works", out)
-        self.assertIn("/install works", out)
-        self.assertNotIn("Unknown command", out)
+        self.assertIn("Unknown command", out)
+        self.assertNotIn("Works", out)
 
     def test_message_helper_shapes(self):
         from conch.commands import unknown_slash_command_message
@@ -147,7 +141,6 @@ class TestUnknownCommandFeedback(UserCommandsTestCase):
         )
         text = unknown_slash_command_message("/hepl", ["/help", "/status"])
         self.assertIn("did you mean /help", text)
-        self.assertIn("/install works", unknown_slash_command_message("/compile"))
 
     def test_known_commands_include_builtins_loop_and_user(self):
         from conch.commands import BUILTIN_SLASH_COMMANDS, known_slash_commands

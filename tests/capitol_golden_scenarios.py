@@ -30,7 +30,9 @@ Normalization (the *only* allowed divergences, per the control design):
   0 (message ``ts`` fields are scenario constants and stay literal);
 - the caller version inside ``handshake`` payloads becomes
   ``<caller-version>`` (it tracks the package version);
-- temp-dir path prefixes become ``<tmp>``.
+- temp-dir path prefixes become ``<tmp>``;
+- per-install plugin pins and approval fingerprints are omitted; the
+  generated effect nonce is normalized like other volatile IDs.
 
 Everything else — request field bytes, key formulas, approval payload
 pins, reply wording, state phases/kinds/cursors — is compared exactly.
@@ -126,7 +128,9 @@ class Normalizer:
             result = {}
             for key, value in node.items():
                 clean_key = self.string(key) if isinstance(key, str) else key
-                if key in _TS_KEYS and isinstance(value, (int, float)):
+                if key == "effect_nonce":
+                    result[clean_key] = self._token("nonce", value)
+                elif key in _TS_KEYS and isinstance(value, (int, float)):
                     result[clean_key] = 0
                 else:
                     result[clean_key] = self.walk(value)
@@ -308,7 +312,11 @@ def _capture_uploads():
 
 
 def _pending_approvals():
-    return ApprovalStore().pending()
+    entries = ApprovalStore().pending()
+    for entry in entries.values():
+        entry.pop("plugin", None)
+        entry.pop("fingerprint", None)
+    return entries
 
 
 def _finish_capture(env, capture):
@@ -317,7 +325,7 @@ def _finish_capture(env, capture):
     capture["uploads"] = _capture_uploads()
     capture["idempotency_keys"] = sorted(FakeGateway.idempotency)
     capture["stream_requests"] = list(FakeGateway.stream_requests)
-    from conch.capitol.ebay import PilotState
+    from conch.ebay.listing import PilotState
 
     capture["state"] = PilotState().load()
     normalizer = Normalizer(tmp_prefix=str(env.tmp))
@@ -341,7 +349,7 @@ def _shell_runtime(env):
 def shell_typed_clarify_auto_publish(env):
     """Shell intake (typed): upload → draft needs_info → clarify answer →
     revise → caps auto (default sandbox policy) → confirm → publish."""
-    from conch.capitol.ebay import EbayPilot
+    from conch.ebay.listing import EbayPilot
 
     config = _shell_config(env)
     ui = ScriptedUI(answers=["Acme Press"], confirms=[True])
@@ -366,7 +374,7 @@ def shell_typed_clarify_auto_publish(env):
 def shell_caps_gate_exact_approval(env):
     """Shell intake with a breached price cap: exact-approval phrase
     required; the typed phrase publishes."""
-    from conch.capitol.ebay import EbayPilot
+    from conch.ebay.listing import EbayPilot
 
     EbayEngine.first_draft_needs_info = False
     config = _shell_config(env, ebay_max_price_usd="10")
@@ -409,8 +417,7 @@ def channel_clarify_revise_exact_approval(env):
 
 
 def channel_caps_auto_optin(env):
-    """Within caps + explicit channel auto opt-in: publishes without an
-    approval entry; the decision and challenge are announced in-thread."""
+    """A legacy channel auto opt-in must still park for human approval."""
     EbayEngine.first_draft_needs_info = False
     loop, posts = _make_loop(
         env, _channel_config(env, ebay_channel_auto_publish="true")
@@ -494,7 +501,7 @@ def channel_hitl_park_resume(env):
     """Mid-run ``node.input_required``: the run parks durably with its
     sequence cursor; the thread reply feeds the clarification and the
     resumed watch continues from cursor+1."""
-    from conch.capitol.channel_flow import ChannelListingFlow
+    from conch.ebay.channel_flow import ChannelListingFlow
 
     EbayEngine.first_draft_needs_info = False
     EbayEngine.hitl_on_first_draft = True
@@ -503,7 +510,7 @@ def channel_hitl_park_resume(env):
     reply = loop.handle_inbound(_photo_msg(env))
     steps.append({"action": "photo message (parks on HITL)", "reply": reply,
                   "pending_approvals": _pending_approvals()})
-    from conch.capitol.ebay import PilotState
+    from conch.ebay.listing import PilotState
 
     state = PilotState()
     session = state.session(state.thread_session("slack:100.0")) or {}
@@ -521,8 +528,8 @@ def channel_thread_session_mapping(env):
     """Thread↔session mapping: deterministic per-message sessions, same-ts
     dedupe (including after a lost thread binding), distinct sessions per
     message, and text-only messages in unbound threads falling through."""
-    from conch.capitol.channel_flow import ChannelListingFlow
-    from conch.capitol.ebay import PilotState
+    from conch.ebay.channel_flow import ChannelListingFlow
+    from conch.ebay.listing import PilotState
 
     posts = []
 

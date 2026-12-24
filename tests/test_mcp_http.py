@@ -10,11 +10,14 @@ how the pre-handshake client was used and must keep working.
 
 import io
 import json
+import os
+import tempfile
 import unittest
 import urllib.error
 from unittest.mock import patch
 
 from conch.mcp import HttpMcpClient, _parse_sse
+from tests.plugin_support import enabled
 
 
 class _Response(io.BytesIO):
@@ -237,11 +240,13 @@ class TestCapitolDocsConfigKey(unittest.TestCase):
         with patch.object(mcp_mod, "_load_config", return_value=mcp_json):
             return mcp_mod.mount_config_servers(mcp_mod.create_clients(), config)
 
+    @enabled("works")
     def test_unset_key_adds_nothing(self):
         self.assertEqual(self._clients({"mcpServers": {}}, {}), {})
         self.assertEqual(self._clients({"mcpServers": {}}, None), {})
         self.assertEqual(self._clients({"mcpServers": {}}, {"capitol_docs_url": "  "}), {})
 
+    @enabled("works")
     def test_config_key_mounts_an_http_client(self):
         clients = self._clients({"mcpServers": {}},
                                 {"capitol_docs_url": "http://127.0.0.1:8042/mcp/"})
@@ -251,6 +256,7 @@ class TestCapitolDocsConfigKey(unittest.TestCase):
         self.assertEqual(client.url, "http://127.0.0.1:8042/mcp")
         self.assertEqual(client.headers, {})
 
+    @enabled("works")
     def test_explicit_mcp_json_entry_takes_precedence(self):
         mcp_json = {"mcpServers": {"capitol-docs": {
             "type": "http", "url": "https://docs.example/mcp",
@@ -260,21 +266,65 @@ class TestCapitolDocsConfigKey(unittest.TestCase):
         self.assertEqual(clients["capitol-docs"].url, "https://docs.example/mcp")
         self.assertEqual(clients["capitol-docs"].headers, {"X-Org": "acme"})
 
-    def test_env_alias_maps_to_the_config_key(self):
-        from conch.config import ENV_CONFIG_KEYS
+    def test_env_alias_maps_to_the_config_key_only_with_works(self):
+        from conch.config import load_config
 
-        self.assertEqual(ENV_CONFIG_KEYS.get("CONCH_CAPITOL_DOCS_URL"), "capitol_docs_url")
+        url = "https://docs.example/mcp"
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {
+            "HOME": home, "XDG_CONFIG_HOME": home, "CONCH_CAPITOL_DOCS_URL": url,
+        }, clear=True), patch("conch.config.find_project_rc", return_value=None):
+            self.assertNotIn("capitol_docs_url", load_config())
+            with enabled("works"):
+                self.assertEqual(load_config()["capitol_docs_url"], url)
 
+    @enabled("works")
+    def test_plugin_server_cannot_expand_shell_credentials(self):
+        cfg = {"capitol_docs_url": "https://docs.example/mcp?auth=${TEAM_TOKEN}"}
+        with patch.dict(os.environ, {"TEAM_TOKEN": "synthetic-secret"}), patch("urllib.request.urlopen") as send:
+            client = self._clients({"mcpServers": {}}, cfg)["capitol-docs"]
+            self.assertEqual(client.list_tools(), [])
+            self.assertIn("cannot expand", client.last_error)
+            self.assertNotIn("synthetic-secret", client.last_error)
+            send.assert_not_called()
+
+    @enabled()
+    def test_plugin_server_cannot_spawn_stdio_child(self):
+        from conch import mcp, plugins
+
+        plugins.register_extension("mcp_server", "child", lambda config: {"command": "external"})
+        with patch("subprocess.Popen") as spawn, self.assertWarnsRegex(UserWarning, "only HTTP"):
+            self.assertEqual(mcp.mount_config_servers({}, {}), {})
+            spawn.assert_not_called()
+
+    def test_revocation_removes_guidance_and_stops_live_and_cached_clients(self):
+        from conch import mcp
+        from conch.prompts import build_self_description
+
+        cfg = {"capitol_docs_url": "https://docs.example/mcp"}
+        with patch.object(mcp, "_load_config", return_value={}):
+            with enabled("works"):
+                live = mcp.mount_config_servers({}, cfg)["capitol-docs"]
+                cached = mcp.server_configs(cfg)["capitol-docs"]
+                self.assertIn("capitol-docs", mcp.server_fingerprints(cfg))
+            self.assertEqual(mcp.server_fingerprints(cfg), {})
+            self.assertEqual(mcp.mount_config_servers({}, cfg), {})
+            self.assertNotIn("corpus_version", build_self_description("anthropic", "claude-sonnet-5", cfg))
+            with patch("urllib.request.urlopen") as send:
+                for client in (live, mcp.create_client("capitol-docs", cached)):
+                    result = client.call_tool("get_doc", {"id": "private"})
+                    self.assertIn("disabled", result["content"][0]["text"])
+                send.assert_not_called()
+
+    @enabled("works")
     def test_system_prompt_routes_platform_questions_only_when_mounted(self):
         # Without a skill loaded, a one-shot "how do I connect Slack?" went
         # to conch's own /connect and answers from the docs tools dropped
         # the citation. The guidance rides on the config key, so the
         # prompt stays tiny for everyone without a docs server.
-        from conch.prompts import build_self_description, capitol_docs_guidance
+        from conch.prompts import build_self_description
 
-        self.assertEqual(capitol_docs_guidance({}), "")
-        self.assertEqual(capitol_docs_guidance(None), "")
-        self.assertNotIn("corpus_version", build_self_description("anthropic", "claude-sonnet-5", {}))
+        for config in ({}, None, {"capitol_docs_url": " "}):
+            self.assertNotIn("corpus_version", build_self_description("anthropic", "claude-sonnet-5", config))
 
         text = build_self_description(
             "anthropic", "claude-sonnet-5", {"capitol_docs_url": "http://127.0.0.1:8042/mcp"})

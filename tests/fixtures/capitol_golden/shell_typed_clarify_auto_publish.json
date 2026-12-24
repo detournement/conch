@@ -29,7 +29,7 @@
     "\n  The draft needs more information:",
     "  draft run run-2 started",
     "\n  Draft revision r2 (<sha-1>)\n    Title:     Used Reference Book with Light Shelf Wear\n    Category:  377\n    Condition: USED_GOOD\n    Price:     19.95 USD\n    Quantity:  1\n    Media:     2 photo(s)\n    Shipping:  fulfillment 6244379000, returns 6244378000\n    About:     An honest sandbox test listing.",
-    "\n  Policy: within caps \u2014 auto-publish permitted (sandbox). Challenge: POST r2 <sha-1-tail>",
+    "\n  Policy: within caps \u2014 confirm to publish (sandbox). Challenge: POST r2 <sha-1-tail>",
     "  publish run run-3 started",
     "\n  Publish effect: PUBLISHED \u2014 listing 110590300001\n  https://sandbox.ebay.com/itm/110590300001"
   ],

@@ -211,6 +211,43 @@ class ForkTests(_StateCase):
         self.assertIn(forked.id, ids)
         self.assertIn(original.id, ids)
 
+    def test_branch_boundaries_survive_restart_and_parent_removal(self):
+        original = self.seed(_openai_turns())
+        for bad in (0, 3, -1):
+            with self.assertRaises(ValueError):
+                self.manager.fork(original, turn=bad)
+        self.assertEqual(len(self.manager.list_all()), 1)
+        branch = self.manager.fork(original, turn=1)
+        self.assertEqual(branch.messages, original.messages[:5])
+        fresh = ConversationManager()
+        self.addCleanup(fresh.close)
+        child = fresh.load(branch.id)
+        self.assertEqual((child.parent_id, child.branch_turn), (original.id, 1))
+        self.assertIn(f"from {original.id} at turn 1", "\\n".join(fresh.tree(child.id)))
+        self.assertTrue(fresh.delete(original.id))
+        self.assertIn(f"* {child.id}", "\\n".join(fresh.tree(child.id)))
+        self.assertFalse(fresh.delete("../memory"))
+        self.assertIsNone(fresh.load("../memory"))
+
+    def test_anthropic_result_is_not_a_branch_boundary(self):
+        messages = [{"role": "user", "content": "auth"},
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": "a"}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a",
+                                                   "content": "internal"}]},
+                    {"role": "assistant", "content": "success"},
+                    {"role": "user", "content": "next"}]
+        fork = self.manager.fork(self.seed(messages), turn=1)
+        self.assertEqual(fork.messages, messages[:4])
+
+    def test_semantic_search_ranks_spoken_text_not_hidden_context(self):
+        self.seed([{"role": "system", "content": "login"},
+                   {"role": "user", "content": "unrelated" + CONTEXT + "\\nlogin"},
+                   {"role": "tool", "content": "login"}])
+        hit = self.seed([{"role": "user", "content": "authentication using a passkey"}])
+        matches = self.manager.semantic_search("login")
+        self.assertEqual([item["id"] for item in matches], [hit.id])
+        self.assertIn("passkey", matches[0]["matches"][0]["snippet"])
+
     def test_fork_by_id_and_unknown_id(self):
         original = self.seed([{"role": "user", "content": "hi"}], title="x" * TITLE_MAX_CHARS)
         forked = self.manager.fork(original.id)

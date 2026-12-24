@@ -9,7 +9,7 @@ from prompt_toolkit.layout import ConditionalContainer, HSplit, Layout, Window
 from prompt_toolkit.output import ColorDepth
 from prompt_toolkit.widgets import TextArea
 
-from .convo_browser import _fit, _fit_hints, _Pane, _para
+from .convo_browser import _fit, _fit_hints, _Pane, _para, _stamp
 from .themes import colors_disabled, current_scheme, style_for
 
 
@@ -20,23 +20,47 @@ _STYLES = {"pending": "muted", "running": "running", "blocked": "failed", "compl
 def _summary(rows):
     completed = sum(row["status"] == "completed" for row in rows)
     blocked = sum(row["status"] == "blocked" for row in rows)
-    running = sum(row["status"] == "running" for row in rows)
-    return f"Plan · {completed}/{len(rows)} completed · {running} running · {blocked} blocked"
+    running = [f"#{row['id']}" for row in rows if row["status"] == "running"]
+    current = " " + ", ".join(running) if running else ""
+    return (f"Plan · {completed}/{len(rows)} completed · {len(running)} running{current}"
+            f" · {blocked} blocked")
 
 
 def _owner(row):
     return f"@{row['owner']} ({row['worker']})" if row["owner"] else ""
 
 
+def _progress(row):
+    activity = f" · worker: {row['activity']}" if row.get("activity") else ""
+    return f"Updated: {_stamp(row['updated'])} · cost: unknown{activity}"
+
+
+def _next_action(row):
+    if row.get("worker") in ("previous session", "unavailable"):
+        action = "Review the worker link."
+    elif row["owner"]:
+        action = f"Inspect /agents {row['owner']}"
+    elif row["status"] == "blocked":
+        action = "Check /activity for partial effects."
+    elif row["status"] == "running":
+        action = "Check /activity for progress."
+    elif row["status"] == "completed":
+        action = "Verify the result independently."
+    else:
+        action = "Review the pending step."
+    return f"{action} · /feedback wrong @step:{row['id']}"
+
+
 def describe_text(todo, jobs=None) -> list[str]:
     """No controls, markup, or inferred completion in terminal fallback output."""
-    _, rows = todo.view(jobs)
+    _, rows = todo.view(jobs, progress=True)
     lines = [_summary(rows)]
     if not rows:
         lines.append("  " + (todo.notice or "No steps yet."))
     for row in rows:
-        owner = f" · {_owner(row)}" if row["owner"] else ""
-        lines.append(f"  #{row['id']}  {row['status']:<10} {row['text']}{owner}")
+        owner = _owner(row) or "unassigned"
+        lines.append(f"  #{row['id']}  {row['status']:<10} {row['text']} · {owner} · {_progress(row)}")
+        lines.append("    " + _next_action(row))
     return lines
 
 
@@ -54,7 +78,7 @@ class PlanPanel:
         self.jobs = jobs
         if jobs is not None:
             todo.bind_jobs(jobs)
-        self.generation, self.rows = todo.view(jobs)
+        self.generation, self.rows = todo.view(jobs, progress=True)
         self.index = self.worker_index = 0
         self.workers = []
         self.mode = "list"
@@ -91,7 +115,7 @@ class PlanPanel:
         if self.mode != "list":
             return
         previous = added or (self.selected["id"] if self.selected else None)
-        generation, rows = self.todo.view(self.jobs)
+        generation, rows = self.todo.view(self.jobs, progress=True)
         if generation != self.generation:
             self.rows = []
             self.notice = "Conversation changed; reopen the plan."
@@ -182,15 +206,25 @@ class PlanPanel:
             text = f"#{row['id']} · {row['status']} · {_owner(row) or 'unassigned'}  {row['text']}"
         else:
             return []
-        return [[fragment] for fragment in _para(text, width, "class:title", indent=1,
-                                                  max_lines=height)]
+        lines = [[fragment] for fragment in _para(text, width, "class:title", indent=1,
+                                                 max_lines=2)]
+        if self.mode != "assign":
+            lines.extend([[("class:muted", _fit(" " + info, width))] for info in
+                          (_progress(row), _next_action(row))])
+        return lines
 
     def _footer(self, width, height):
         if self.mode == "list":
-            hints = ["Esc close", "a add", "Enter edit", "w worker"]
-            movement = ["↑↓ select", "K/J move", "d remove"]
-            states = (["r running", "c completed", "b blocked", "p pending"] if width >= 51 else
-                      ["r run", "c done", "b block", "p reset"])
+            hints = ["Esc close", "a add"]
+            movement = ["↑↓ select"] if self.selected else []
+            if self.selected and self.selected["status"] == "pending":
+                hints.append("Enter edit")
+                movement.extend(["K/J move", "d remove"])
+            states = []
+            if self.selected:
+                hints.append("w worker")
+                states = (["r running", "c completed", "b blocked", "p pending"] if width >= 51 else
+                          ["r active", "c done", "b block", "p reset"])
         else:
             hints = ["Esc cancel"] + (["↑↓ select", "Enter link"] if self.mode == "assign"
                                       else ["Enter save"])
@@ -264,7 +298,7 @@ class PlanPanel:
     def build(self, *, input=None, output=None):
         root = HSplit([
             Window(_Pane(self._header), height=2), self.body,
-            Window(_Pane(self._details), height=2),
+            Window(_Pane(self._details), height=4),
             ConditionalContainer(self.editor, Condition(lambda: self.mode in ("edit", "add"))),
             Window(_Pane(self._footer), height=3),
         ])

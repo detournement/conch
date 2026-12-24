@@ -510,7 +510,10 @@ class EdgeDaemon:
             except StaleGenerationError:
                 continue  # another pass already advanced it
         for service in self._plugin_services():
-            service.tick(stats)
+            try:
+                service.tick(stats)
+            except Exception as exc:
+                self.log(f"Service {type(service).__name__} failed: {type(exc).__name__}")
         if not self._stop.is_set() and self.intake is not None:
             try:
                 handled = self.intake.tick()
@@ -578,13 +581,12 @@ class EdgeDaemon:
         installs never import an adapter, and a failing pass degrades
         its product, never the daemon. The kernel never imports the
         products — they register against conch.plugins."""
-        if self._services is None:
-            from ..plugins import (
-                daemon_service_factories,
-                load_builtin_plugins,
-            )
+        from ..plugins import daemon_service_factories, load_builtin_plugins
 
-            load_builtin_plugins()
+        load_builtin_plugins()
+        factories = daemon_service_factories()
+        if self._services is None or self._service_factories != factories:
+            self._service_factories = factories
             from .folderwatch import FolderWatchService
 
             self._services = [
@@ -596,13 +598,13 @@ class EdgeDaemon:
                     log=self.log, clock=self.clock,
                 ),
             ]
-            self._services.extend(
-                factory(
-                    self.store, self.config, log=self.log,
-                    clock=self.clock,
-                )
-                for factory in daemon_service_factories()
-            )
+            for factory in factories:
+                try:
+                    self._services.append(factory(
+                        self.store, self.config, log=self.log, clock=self.clock,
+                    ))
+                except Exception as exc:
+                    self.log(f"Plugin service unavailable: {type(exc).__name__}")
         return self._services
 
     # -- outbox delivery ---------------------------------------------------------

@@ -182,6 +182,11 @@ class AgentSession:
             if evaluation is not None:
                 from .eval_policy import EvaluationError
                 raise EvaluationError("unsupported", "Evaluation provider has no request adapter")
+            if provider.startswith("plugin:"):
+                import sys
+                print("Plugin provider unavailable; choose a new provider.", file=sys.stderr)
+                return "", {"error": "Plugin provider unavailable; choose a new provider.",
+                            "input_tokens": 0, "output_tokens": 0, "model": self.model}
             raise RuntimeError(f"unknown provider '{self.provider}'")
         if tools is _UNSET:
             tools = getattr(self.chat_state, "tools", None)

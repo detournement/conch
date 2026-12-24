@@ -157,6 +157,8 @@ def _validate_model(setting: Setting, value: str, config: Optional[dict]) -> str
         return value
     provider, slash, model = value.partition("/")
     provider = provider.lower()
+    if provider.startswith("plugin:"):
+        raise ValueError("plugin providers are for foreground chat only")
     if not slash or provider not in RAW_FNS or not model:
         raise ValueError("use provider/model, e.g. anthropic/claude-sonnet-5")
     if provider not in DISCOVERED_PROVIDERS:
@@ -191,6 +193,10 @@ def normalize(setting: Setting, raw: str, config: Optional[dict] = None) -> str:
             raise ValueError(f"must be at most {setting.maximum:g}")
         return f"{number:g}" if setting.kind == "number" else str(number)
     if setting.kind == "choice":
+        if setting.key == "colorscheme" and value.lower().startswith("plugin:"):
+            if value.lower() not in SCHEMES:
+                raise ValueError("unknown or inactive plugin theme")
+            return value.lower()
         lowered = value.lower().replace("-", "_")
         if setting.key == "model_check" and lowered in _TRUE + _FALSE:
             lowered = "on" if lowered in _TRUE else "off"
@@ -249,7 +255,7 @@ def describe(config: dict, group: Optional[str] = None) -> List[str]:
         value = current_value(config, setting.key) or "(unset)"
         notes = []
         if setting.choices:
-            notes.append("|".join(setting.choices))
+            notes.append("|".join(SCHEMES if setting.key == "colorscheme" else setting.choices))
         if setting.ask_first:
             notes.append("asks the user first")
         if setting.next_session:

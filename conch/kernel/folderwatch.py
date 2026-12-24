@@ -196,9 +196,12 @@ class FolderWatchService:
     # -- handler resolution -------------------------------------------------
 
     def _handler(self, name: str, binding: str) -> Optional[Any]:
-        if name in self._handlers:
-            return self._handlers[name]
         kind, _, target = binding.partition(":")
+        if name in self._handlers:
+            from ..plugins import folder_handler_factory
+            if kind == "mission" or folder_handler_factory(kind) is not None:
+                return self._handlers[name]
+            del self._handlers[name]
         handler = None
         error = ""
         if not kind:

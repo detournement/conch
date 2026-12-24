@@ -38,6 +38,7 @@ from conch.kernel.store import MissionStore
 from conch.secretguard import CredentialRejected
 
 from tests.compiler_fixtures import candidate_card, fake_discovery
+from tests.compiler_fixtures import enable_compiler as setUpModule  # noqa: F401
 
 FAKE_TOKEN = "ghp_" + "a1B2c3D4e5F6g7H8i9J0" * 2  # synthetic, tests only
 
@@ -382,12 +383,15 @@ class TestCaptureComponent(CaptureCase):
         self.assertIn("Conch/Capture", enabled)
 
     def test_setup_enables_the_gate(self):
-        from conch.capitol.plugin import _capture_setup
+        from conch.plugins import components, load_builtin_plugins
+
+        load_builtin_plugins()
+        capture = next(c for c in components() if c.name == "capture")
 
         config = {}
         buffer = io.StringIO()
         with contextlib.redirect_stdout(buffer):
-            _capture_setup(config)  # no email config → no prompts
+            capture.setup(config)  # no email config → no prompts
         self.assertEqual(config.get("capture_enabled"), "true")
         self.assertIn("Capture enabled", buffer.getvalue())
         # the config file in the isolated XDG home carries the flag

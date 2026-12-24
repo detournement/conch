@@ -25,6 +25,7 @@ from conch.capitol.compiler.session import (
 )
 
 from tests.compiler_fixtures import (
+    enable_compiler as setUpModule,  # noqa: F401
     WORKFLOW_IDENTITY,
     candidate_card,
     fake_discovery,
@@ -213,7 +214,10 @@ class TestReadOnlyCapitol(unittest.TestCase):
 
 class TestDiscoveryDigest(unittest.TestCase):
     def test_digest_sections(self):
-        text = discovery_digest(fake_discovery())
+        from tests.plugin_support import enabled
+
+        with enabled("works", "ebay"):
+            text = discovery_digest(fake_discovery())
         self.assertIn("Org workflows (2):", text)
         self.assertIn("together-funding-packet", text)
         self.assertIn("Collections (1):", text)

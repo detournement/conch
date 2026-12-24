@@ -23,6 +23,7 @@ from conch.kernel.model import CompilationStatus
 from conch.kernel.store import MissionStore
 
 from tests.compiler_fixtures import (
+    enable_compiler as setUpModule,  # noqa: F401
     candidate_card,
     fake_discovery,
 )

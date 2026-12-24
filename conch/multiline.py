@@ -105,6 +105,15 @@ def fence_open_after(text: str) -> bool:
     return open_
 
 
+def private_command(text: str) -> str:
+    """Do not retain command arguments containing notes, memory or team messages."""
+    text = text.lstrip()
+    if not text.startswith("/"):
+        return ""
+    command = text[:12].split(None, 1)[0].lower()
+    return command if command in {"/feedback", "/memory", "/remember", "/fact", "/agents", "/subagents"} else ""
+
+
 def is_slash_command(text: str) -> bool:
     """Only a single-line input starting with "/" dispatches as a command.
 
@@ -170,6 +179,8 @@ def record_history_entry(count_before: Optional[int], message: str) -> None:
     except Exception:
         return
     added = max(0, current - count_before)
+    if private_command(message):
+        message = ""
     if added == 1 and message and "\n" not in message:
         return
     for pos in range(current - 1, current - 1 - added, -1):

@@ -214,10 +214,14 @@ class Review:
             context = _sensitive_context()
             for job in fanout.review_jobs():
                 result = job.result
-                if job.integrated or not result.get('patch'):
+                if job.integrated or result.get('superseded_by') or not result.get('patch'):
                     continue
                 name = job.spec.get('name')
                 source = _safe(f'{job.id} · {name} · {job.status}' if name else f'{job.id} · {job.status}')
+                if result.get('inputs'):
+                    source += _safe(' · requires ' + ', '.join(result['inputs']))
+                if result.get('resolves'):
+                    source += _safe(' · replaces ' + ', '.join(result['resolves']))
                 try:
                     for patch in patch_files(result['files'], result['patch']):
                         prior = result.get('review_rejected', {}).get(patch.name, [])

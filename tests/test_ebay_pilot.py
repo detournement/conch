@@ -18,7 +18,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 from conch.capitol.client import CapitolRuntime
-from conch.capitol.ebay import (
+from conch.ebay.listing import (
     CONFIRMATION_PHRASE,
     EbayPilot,
     PilotState,

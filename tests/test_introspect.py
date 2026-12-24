@@ -114,9 +114,11 @@ class TestSourceOverview(IsolatedConfigTestCase):
 
 class TestReadSource(IsolatedConfigTestCase):
     def test_reads_own_file_with_line_numbers(self):
-        report = _call(_client(), {"action": "read_source", "path": "conch/memory.py"})
+        path = "conch/memory.py"
+        report = _call(_client(), {"action": "read_source", "path": path})
         self.assertIn("conch/memory.py lines 1-", report)
-        self.assertIn("MemoryStore", report)
+        first_line = (conch_source_root() / path).read_text().splitlines()[0]
+        self.assertEqual(report.splitlines()[1].lstrip(), f"1| {first_line}")
         self.assertLessEqual(len(report), INTROSPECT_OUTPUT_MAX + 200)
 
     def test_pagination_via_start_line(self):

@@ -16,8 +16,10 @@ import re
 import socket
 import sys
 import threading
+import time
 import urllib.request
 import uuid
+import weakref
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -264,6 +266,7 @@ class _Server:
         self.initialized = False
         self.closed = False
         self.sessions = {}
+        self.workers = weakref.WeakSet()
 
     def send(self, **fields):
         frame = (json.dumps({'jsonrpc': '2.0', **fields}, separators=(',', ':')) + '\n').encode()
@@ -355,7 +358,9 @@ class _Server:
         _require(params.keys() <= {'sessionId', 'prompt', '_meta'})
         text = _prompt(params.get('prompt'), self.privacy)
         turn = ws.turn = _Turn(self, sid, request_id, ws)
-        threading.Thread(target=turn.run, args=(text,), daemon=True).start()
+        worker = threading.Thread(target=turn.run, args=(text,), daemon=True)
+        self.workers.add(worker)
+        worker.start()
         return None  # only the worker replies, after all its updates
 
     def receive(self, message):
@@ -417,6 +422,12 @@ class _Server:
                     self.receive(message)
         finally:
             self.close()
+            # Let cancelled prompts unwind before restoring stdio. A closed
+            # session may still have a worker, and it needs the server lock.
+            # Share one deadline so a stalled provider cannot trap the editor.
+            deadline = time.monotonic() + 1
+            for worker in list(self.workers):
+                worker.join(max(0, deadline - time.monotonic()))
 
 
 def main(argv=None):

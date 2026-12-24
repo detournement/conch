@@ -87,6 +87,8 @@ def _command(raw):
 
 def _details(name, args):
     """Keep just navigation fields. Never serialize bodies, env, headers or arbitrary JSON."""
+    if name == "local_shell" and "interpreter" in args:
+        return f"{clean(str(args['interpreter']))} cell", "", ""
     if name == "local_shell" and isinstance(args.get("command"), str):
         command = _command(args["command"])
         return command, command, ""

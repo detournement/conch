@@ -70,6 +70,8 @@ def paired_steps_from_messages(messages: List[dict]
                     )
                 except ValueError:
                     arguments = {}
+                if not isinstance(arguments, dict) or "interpreter" in arguments:
+                    continue  # A stateful cell is not a replayable shell command.
                 command = str(arguments.get("command", "")).strip()
                 normalized = normalize_command(command)
                 if normalized:

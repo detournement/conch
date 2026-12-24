@@ -629,15 +629,13 @@ class TestModelCatalog(unittest.TestCase):
         self.assertIn("gpt-5.6-luna", openai_models)
 
     def test_openai_pruned_models_stay_out(self):
-        """Pruned/quarantined 2026-09-14: bare gpt-5.6 does not exist, and
-        the pro/codex models are v1/responses-only — conch's chat-completions
-        path cannot tool-call them. 2026-11-25: gpt-6.1-sol and
-        gpt-6.2-{sol,astra} are quarantined for the same reason (no effort
-        "none"); gpt-4.1-nano, o4-mini, o3-mini, o1 were deprecated."""
+        """Published metadata does not promote an unverified direct route."""
         openai_models = KNOWN_MODELS["openai"]
+        for model in ("gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"):
+            self.assertNotIn(model, openai_models)
+            self.assertIn(model, MODEL_PRICING)
         for model in (
             "gpt-5.6", "gpt-5.3-codex", "gpt-5.4-pro", "o3-pro", "o1-pro",
-            "gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra",
             "gpt-4.1-nano", "o4-mini", "o3-mini", "o1",
             "gpt-5-mini", "gpt-5-nano", "o3",
         ):

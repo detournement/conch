@@ -12,8 +12,8 @@ Where each one goes on the wire:
 - claude-code seat: ``--effort`` (low, medium, high, xhigh, max)
 - codex seat: ``-c model_reasoning_effort`` (low, medium, high, xhigh)
 - anthropic: ``output_config.effort``, with the levels each model documents
-- openai: ``reasoning_effort`` on reasoning models that tool-call with it
-  (GPT-6 and GPT-5.6 must send "none" with tools, so they have no choice)
+- openai: ``reasoning.effort`` on Responses or ``reasoning_effort`` on
+  compatible Chat Completions models
 - openrouter: ``reasoning_effort`` where supported (prefer "low" if offered)
 - ollama: ``think`` (off/on, or low/medium/high on gpt-oss) and ``num_ctx``
 
@@ -126,7 +126,10 @@ def effort_levels(provider: str, model: str, config: Optional[dict] = None,
                 return levels
         return ()
     if provider == "openai":
-        from .providers import _openai_tools_require_effort_none
+        from .providers import _openai_tools_require_effort_none, uses_responses
+
+        if uses_responses(name, config) and name.startswith("gpt-6"):
+            return _ALL_LEVELS if name.startswith("gpt-6.3-astra") else _CODEX_LEVELS
 
         if name.startswith(_OPENAI_REASONING) and not _openai_tools_require_effort_none(name):
             return _BASIC_LEVELS

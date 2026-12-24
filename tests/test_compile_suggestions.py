@@ -66,6 +66,13 @@ class TestNormalization(unittest.TestCase):
         self.assertEqual(normalize_command("curl https://x.test/a"),
                          "curl ·")
 
+    def test_interpreter_cell_is_not_a_replayable_shell_step(self):
+        cell = shell_call("unused")
+        cell["tool_calls"][0]["function"]["arguments"] = json.dumps(
+            {"interpreter": "python", "command": "print(variables)"})
+        self.assertEqual(paired_steps_from_messages([cell, shell_call("git status")]),
+                         [("git status", "git status")])
+
     def test_paired_alignment(self):
         messages = [shell_call("git pull origin main"),
                     shell_call("make deploy --force")]

@@ -1502,6 +1502,7 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
         builtin_clients["fan_out"].reset()
         builtin_clients["read_result"].reset()
         builtin_clients["code_intel"].close()
+        builtin_clients["local_shell"].stop_interpreters()
         _shell_draft.clear()
         _pending_images.clear()
         _shell_conversation = current_conv.id
@@ -2341,6 +2342,8 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
         # Background processes stop with the shell, before the (possibly
         # slow) summary; session.close() below repeats this idempotently.
         _bg_shell = builtin_clients.get("local_shell")
+        if hasattr(_bg_shell, "stop_interpreters"):
+            _bg_shell.stop_interpreters()
         if hasattr(_bg_shell, "stop_background_processes"):
             try:
                 _bg_stopped = _bg_shell.stop_background_processes()

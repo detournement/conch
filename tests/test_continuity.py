@@ -162,6 +162,20 @@ class RepositoryTests(unittest.IsolatedAsyncioTestCase):
 
 
 class HandoffTests(unittest.TestCase):
+    def test_handoff_tracks_transaction_and_test_status_not_cell_output(self):
+        text = ct.handoff([
+            {'role': 'assistant', 'tool_calls': [
+                {'id': 'a', 'function': {'name': 'edit_file', 'arguments': {'patch': '...'}}},
+                {'id': 'b', 'function': {'name': 'local_shell', 'arguments':
+                                         {'interpreter': 'python', 'command': 'print(\"pytest\")'}}}]},
+            {'role': 'tool', 'tool_call_id': 'a', 'content':
+             '[verification: failed]\nEdited a.py (+1 −1 lines)\nCreated b.py (+1 −0 lines)\n\nDocker: failure'},
+            {'role': 'tool', 'tool_call_id': 'b', 'content': '12 passed'}])
+        self.assertIn('a.py', text)
+        self.assertIn('b.py', text)
+        self.assertIn('automatic tests: failed', text)
+        self.assertNotIn('12 passed', text)
+
     def test_summary_uses_results_not_proposals_and_drops_context_and_secrets(self):
         calls = [{'id': str(i), 'function': {'name': name, 'arguments': json.dumps(args)}}
                  for i, (name, args) in enumerate([

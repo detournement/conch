@@ -274,50 +274,13 @@ def call_openrouter(config: dict, messages: list) -> str:
 
 
 def call_openai(config: dict, messages: list) -> str:
-    import urllib.error
-    import urllib.request
+    from .providers import _openai
 
-    from .providers import build_openai_chat_request_body
-
-    api_key = os.environ.get(config.get("api_key_env", "OPENAI_API_KEY"), "").strip()
-    if not api_key:
-        print("conch: OPENAI_API_KEY not set", file=sys.stderr)
+    result = _openai(config, messages, [SHELL_COMMAND_TOOL], force_tool="shell_command")
+    if result.get("_error"):
+        print(f"conch: {result['content']}", file=sys.stderr)
         sys.exit(1)
-    url = "https://api.openai.com/v1/chat/completions"
-    model = config.get("model", "gpt-4o-mini")
-    body = build_openai_chat_request_body(
-        model,
-        messages,
-        temperature=0.2,
-        max_completion_tokens=2048,
-        tools=[SHELL_COMMAND_TOOL],
-    )
-    body["tool_choice"] = {"type": "function", "function": {"name": "shell_command"}}
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(body).encode(),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            data = json.loads(r.read().decode())
-    except urllib.error.HTTPError as e:
-        print(f"conch: API error: {_api_error_text('openai', config, e)}", file=sys.stderr)
-        sys.exit(1)
-    except Exception as e:
-        print(f"conch: API error: {e}", file=sys.stderr)
-        sys.exit(1)
-    if isinstance(data, dict) and data.get("error"):
-        err = data["error"]
-        msg = err.get("message", json.dumps(err)) if isinstance(err, dict) else str(err)
-        print(f"conch: API error: {msg}", file=sys.stderr)
-        sys.exit(1)
-    msg = (data.get("choices") or [{}])[0].get("message", {})
-    return command_from_tool_calls(msg)
+    return command_from_tool_calls(result)
 
 
 def call_anthropic(config: dict, messages: list) -> str:

@@ -365,8 +365,13 @@ def build_coding_guidance(tool_names=None) -> str:
     text = CODING_GUIDANCE.format(search=search)
     if names & {"delegate_task", "fan_out"}:
         text += _CODING_EXPLORE
+    if {"edit_file", "read_file"} <= names:
+        text += ("\n- Use read_file(hashline=true) for precise line edits. Use edit_file with "
+                 "an anchor, a symbol, an exact match, or a patch. Re-read stale targets. "
+                 "Report actual test outcomes; skipped or partial verification is not a pass.")
     if "code_intel" in names:
-        text += "\n- Use code_intel for symbol navigation, rename previews and affected tests."
+        text += ("\n- Use code_intel for navigation, diagnostics and affected tests. "
+                 "Preview renames, code actions and import changes before applying.")
     if "todo_list" in names:
         text += (
             "\n- For substantial multi-step work, maintain a short live plan with todo_list. "

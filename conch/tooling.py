@@ -8,6 +8,7 @@ import re
 import shlex
 import stat as _stat
 import subprocess
+import threading
 import time
 import sys
 from dataclasses import dataclass, field, replace
@@ -821,7 +822,19 @@ LOCAL_SHELL_TOOL = {
         "parameters": {
             "type": "object",
             "properties": {
-                "command": {"type": "string", "description": "The shell command to execute"},
+                "command": {"type": "string", "description": "Shell command, or raw source when interpreter is set"},
+                "interpreter": {
+                    "type": "string", "enum": ["python", "javascript"],
+                    "description": (
+                        "Run a cell in this session's persistent Python or Node environment. "
+                        "Returns output and last expression. Requires local confirmation every "
+                        "time; no sandbox or background. Timeout 1–300s; timeout resets state."
+                    ),
+                },
+                "reset": {
+                    "type": "boolean",
+                    "description": "Reset the selected interpreter first; command='' to reset only.",
+                },
                 "timeout": {"type": "integer", "description": "Max seconds to wait (default 60; ignored with background)"},
                 "background": {
                     "type": "boolean",
@@ -1022,6 +1035,9 @@ def _truthy_flag(value) -> bool:
 class LocalShellClient:
     name = "local_shell"
 
+    # No overlapping confirmation prompts, even across independent clients.
+    _interpreter_prompt = threading.Lock()
+
     # Default char budget for command output handed to the LLM; app.py scales
     # this to the active model's context window (see set_result_budget).
     DEFAULT_RESULT_BUDGET = 15000
@@ -1040,6 +1056,9 @@ class LocalShellClient:
         # machine. Approval/permission logic above is deliberately
         # backend-blind — the sandbox changes where, never whether.
         self._exec_backend = None
+        self._interpreter_sandbox = False
+        self._interpreters = None
+        self._interpreter_lock = threading.Lock()
         self.worker_process_group = False
         self._capture_budget = None
         # Called with the command right before an approved command runs
@@ -1073,6 +1092,8 @@ class LocalShellClient:
         background process starts (weak: the session owns this client)."""
         import weakref
 
+        if self._owner_session is None or self._owner_session() is not session:
+            self.stop_interpreters()
         self._owner_session = weakref.ref(session) if session is not None else None
 
     def stop_background_processes(self, grace: Optional[float] = None) -> list:
@@ -1173,6 +1194,7 @@ class LocalShellClient:
     def bind_permissions(self, permissions: Optional[PermissionState]):
         """Adopt a session's permission state (None = process default)."""
         if permissions is not self._permissions:
+            self.stop_interpreters()
             self._repo_families.clear()
         self._permissions = permissions
 
@@ -1181,10 +1203,15 @@ class LocalShellClient:
 
     def set_cwd(self, cwd):
         """Working directory for executed commands (None = process cwd)."""
+        previous = self._cwd
         self._cwd = str(cwd) if cwd else None
+        if previous != self._cwd:
+            self.stop_interpreters()
 
     def set_policy(self, policy: LocalShellPolicy):
         self.policy = policy
+        if not policy.interactive:
+            self.stop_interpreters()
 
     def set_result_budget(self, budget_chars: int):
         if budget_chars > 0:
@@ -1357,6 +1384,7 @@ class LocalShellClient:
         """Route approved commands through a sandbox backend (None = local).
         Closes the previous backend's sandbox when swapping."""
         old, self._exec_backend = self._exec_backend, backend
+        self.set_interpreter_sandbox(backend is not None)
         if old is not None and old is not backend:
             try:
                 old.close()
@@ -1417,9 +1445,98 @@ class LocalShellClient:
         self._fire_before_run(list(argv))
         return self._run_process(list(argv), timeout, shell=False)
 
+    def set_interpreter_sandbox(self, configured: bool) -> None:
+        """Fail closed even if a configured sandbox could not be built."""
+        self._interpreter_sandbox = configured
+        if configured:
+            self.stop_interpreters()
+
+    def stop_interpreters(self) -> None:
+        """Release all interpreter state, including in-flight process groups."""
+        with self._interpreter_lock:
+            if self._interpreters is not None:
+                self._interpreters.close()
+                self._interpreters = None
+
+    def _interactive_owner(self) -> bool:
+        owner = self._owner_session() if self._owner_session else None
+        return (self.policy.interactive and not self.worker_process_group and not self._background_refusal
+                and (not self._owner_session or bool(owner and owner.interactive and not owner._closed)))
+
+    def _interpreter_blocker(self) -> str:
+        from .secure_terminal import stdio_is_interactive
+
+        if self._exec_backend is not None or self._interpreter_sandbox:
+            return "Refused: persistent interpreters are unavailable with a sandbox."
+        if not self._interactive_owner() or not (self.policy.tty_check or stdio_is_interactive)():
+            return "Refused: interpreters require explicit confirmation on a local interactive terminal."
+        return ""
+
+    def _run_interpreter(self, arguments: dict) -> dict:
+        from .approvals import preview
+        from .interpreters import Interpreters, directory_identity
+        from .render import clear_active_spinners
+        from .secretguard import credential_findings
+
+        language = arguments.get("interpreter")
+        source = arguments.get("command")
+        reset = arguments.get("reset", False)
+        timeout = arguments.get("timeout", 60)
+        if language not in ("python", "javascript"):
+            return self._text("Error: interpreter must be python or javascript.")
+        if type(reset) is not bool or not isinstance(source, str) or (not source.strip() and not reset):
+            return self._text("Error: provide source in command, or reset=true with command=''.")
+        if type(timeout) is not int or not 1 <= timeout <= 300:
+            return self._text("Error: interpreter timeout must be an integer from 1 to 300 seconds.")
+        if arguments.get("background", False) is not False:
+            return self._text("Refused: interpreter cells cannot run in the background.")
+        blocker = self._interpreter_blocker()
+        if blocker:
+            return self._text(blocker)
+        if credential_findings(source):
+            return self._text("Refused: remove credentials from interpreter source before approval.")
+        with self._interpreter_prompt:
+            try:
+                cwd = os.path.realpath(self._cwd or os.getcwd())
+                identity = directory_identity(cwd)
+            except OSError:
+                self.stop_interpreters()
+                return self._text("Refused: interpreter working directory unavailable.")
+            with self._interpreter_lock:
+                workers = self._interpreters
+                if workers and (workers.cwd != cwd or workers.identity != identity):
+                    workers.close()
+                    workers = None
+                if not workers:
+                    self._interpreters = workers = Interpreters(cwd, identity)
+            clear_active_spinners()
+            print(f"\n  Persistent {language} · local host · {preview(cwd)} · {timeout}s"
+                  + (" · RESET first" if reset else "")
+                  + f"\n  {preview(source)}", flush=True)
+            try:
+                answer = (self.policy.input_fn or input)(
+                    f"  Allow this {language} cell with full local access? [y/N] "
+                )
+            except (EOFError, KeyboardInterrupt) as exc:
+                return self._text(self._no_answer_decline(exc))
+            if (answer or "").strip().lower() not in ("y", "yes"):
+                return self._text("User declined to run the interpreter cell.")
+        blocker = self._interpreter_blocker()
+        if blocker:
+            return self._text(blocker)
+        output, failed = workers.run(
+            language, source, reset, timeout, self._capture_budget or self._result_budget, self._fire_before_run,
+        )
+        result = self._text(output)
+        if failed:
+            result["isError"] = True
+        return result
+
     def call_tool(self, name: str, arguments: dict) -> dict:
         if name in ("process_output", "process_kill", "process_list"):
             return self._process_tool(name, arguments or {})
+        if "interpreter" in arguments or "reset" in arguments:
+            return self._run_interpreter(arguments)
         cmd = arguments.get("command", "")
         timeout = int(arguments.get("timeout", 60))
         if not cmd:
@@ -3106,6 +3223,8 @@ class ExploreShellClient:
         return {"content": [{"type": "text", "text": msg}]}
 
     def call_tool(self, name: str, arguments: dict) -> dict:
+        if "interpreter" in (arguments or {}) or "reset" in (arguments or {}):
+            return self._text("Refused: interpreters are not available to explore agents.")
         cmd = str((arguments or {}).get("command") or "").strip()
         if not cmd:
             return self._text("Error: empty command")
@@ -3392,6 +3511,23 @@ class SkillManageClient:
         return self._text(f"Unknown action: {action}")
 
 
+class _DelegatedShell:
+    """Forward shell commands, never a reference to the parent's live REPL."""
+
+    name = "local_shell"
+
+    def __init__(self, shell):
+        self._shell = shell
+
+    def permissions(self):
+        return self._shell.permissions()
+
+    def call_tool(self, name, arguments):
+        if "interpreter" in arguments or "reset" in arguments:
+            return self._shell._text("Refused: interpreters are not available to delegated agents.")
+        return self._shell.call_tool(name, arguments)
+
+
 class DelegateTaskClient:
     """delegate_task subagent (plan 3.1): runs a fresh chat_turn with clean
     context, a narrowed toolset, and its own round budget, returning only a
@@ -3654,6 +3790,8 @@ class DelegateTaskClient:
                 k: v for k, v in self._builtin_clients.items()
                 if k not in excluded
             }
+        if isinstance(sub_clients.get("local_shell"), LocalShellClient):
+            sub_clients["local_shell"] = _DelegatedShell(sub_clients["local_shell"])
         # The subagent gets its own file-tools copy (one per shared client):
         # it must read what it edits, and the parent then sees what the
         # subagent changed as changed-since-read.

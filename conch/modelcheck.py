@@ -237,6 +237,8 @@ def route_fingerprint(provider: str, model: str, config: dict) -> str:
     blob = json.dumps([
         _VERIFIED_CACHE_VERSION, provider, (model or "").strip(),
         _route_endpoint(provider, config), key_env, key_print,
+        config.get("openai_api", "auto") if provider == "openai" else "",
+        _needs_native_probe(provider, model, config),
     ]).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()[:32]
 
@@ -369,8 +371,11 @@ def _request(url: str, headers: Dict[str, str], timeout: float,
     if data is not None:
         merged.setdefault("Content-Type", "application/json")
     req = urllib.request.Request(
-        url, data=data, headers=merged, method="POST" if data is not None else "GET"
+        url, data=data, method="POST" if data is not None else "GET"
     )
+    for name, value in merged.items():
+        # In particular, never forward a probe's API key to a redirect target.
+        req.add_unredirected_header(name, value)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as response:
             raw = response.read()
@@ -580,6 +585,37 @@ def _named_auth_failure(provider: str, key_env: str, status: int,
     return auth_rejected_message(provider, key_env, status)
 
 
+def _needs_native_probe(provider: str, model: str, config: dict) -> bool:
+    from .providers import KNOWN_MODELS, uses_responses
+
+    if provider == "openai" and uses_responses(model, config):
+        return True
+    return (config.get("model_discovery") == "cloud" and provider in CLOUD_PROVIDERS
+            and model not in KNOWN_MODELS.get(provider, ()))
+
+
+def _native_check(provider, model, config, headers, timeout):
+    from .capabilities import probe_request, probe_result
+
+    cached = cached_check(provider, model, config)
+    if cached:
+        return cached
+    path, body = probe_request(provider, model, config)
+    url = cloud_base_url(provider, config).rstrip("/") + path
+    status, payload = _request(url, headers, timeout, body=body)
+    if status != 200:
+        kind, detail = _classify_http(status, payload, model)
+        if kind == OK:  # A rejected parameter is never a tool-capability pass.
+            kind, detail = CONFORMANCE_FAILED, f"HTTP {status}: tool request rejected"
+        return ProbeResult(provider, model, kind, detail)
+    ok, detail = probe_result(path, payload)
+    if not ok:
+        return ProbeResult(provider, model, CONFORMANCE_FAILED, detail)
+    result = ProbeResult(provider, model, OK, "native tool call verified")
+    remember_check(result, config)
+    return result
+
+
 def _probe_cloud(provider: str, model: str, config: dict, timeout: float) -> ProbeResult:
     from .providers import KNOWN_MODELS, api_key_env_for, suggest_models
 
@@ -602,9 +638,11 @@ def _probe_cloud(provider: str, model: str, config: dict, timeout: float) -> Pro
         )
     models_url, completions_url, headers = _cloud_endpoints(provider, config, api_key)
     try:
+        if _needs_native_probe(provider, model, config):
+            return _native_check(provider, model, config, headers, timeout)
         status, payload = _request(models_url, headers, timeout)
     except _Unreachable as exc:
-        return ProbeResult(provider, model, exc.status, f"{exc.detail} ({models_url})")
+        return ProbeResult(provider, model, exc.status, exc.detail)
     if status == 200:
         match = _listed(model, _model_ids(payload))
         if match:
@@ -922,7 +960,9 @@ def probe_model(provider: str, model: str, config: dict, *,
 
     Cloud providers: the catalog gate, then the models-list endpoint
     (the configured id must be listed), then — only when the list does
-    not settle it — a 1-token completion. Ollama: ``/api/tags`` plus the
+    not settle it — a 1-token completion. Direct Responses and new cloud
+    routes with discovery enabled instead require a native tool-call probe.
+    Ollama: ``/api/tags`` plus the
     advertised ``tools`` capability. Custom endpoints: ``/v1/models``
     plus the forced native tool-call conformance probe.
     """

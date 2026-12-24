@@ -7,27 +7,29 @@ name does not prove they refer to the same binding.
 from __future__ import annotations
 
 import ast
-import hashlib
 import io
-import json
 import keyword
 import os
 import re
-import subprocess
 import threading
 import time
 import tokenize
 from collections import defaultdict, deque
+from contextlib import contextmanager
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import unquote, urlsplit
 
-from .filetools import (FileToolsClient, WALK_SKIP_DIRS, _kill_group, _redact,
-                        _sensitive_context, _visible, sensitive_path_reason)
+from .filetools import (FileToolsClient, WALK_SKIP_DIRS, _redact, _sensitive_context,
+                        _visible, sensitive_path_reason)
+from .lsp import LanguageServer, _LANG, _MAX_RESULTS, _Refused, _at, _position
 from .policy import evaluate_required_policy
 from .repomap import _DECLARATIONS, syntax_tree
 
-_ACTIONS = ("definition", "references", "callers", "callees", "diagnostics", "rename", "affected_tests")
+_REFACTOR = ("rename", "code_actions", "organize_imports")
+_SEMANTIC = ("type_definition", "implementation", "hover")
+_ACTIONS = ("definition", "references", "callers", "callees", "diagnostics", "affected_tests",
+            *_SEMANTIC, *_REFACTOR)
 CODE_INTEL_TOOL = {
     "type": "function",
     "function": {
@@ -35,10 +37,11 @@ CODE_INTEL_TOOL = {
         "description": (
             "Navigate Python/JS/TS code in the session directory. Use path + symbol, "
             "adding 1-based line/column for ambiguous names. Diagnostics and affected_tests "
-            "need just path. Uses a trusted language server if enabled; structural results "
-            "are candidates. Rename needs a server: first preview with new_name, then "
-            "read_file each affected file and repeat with apply=true. Each file goes "
-            "through edit_file approval; stopping can leave a partial rename."
+            "need just path. Structural results are candidates. Semantic actions require "
+            "a trusted language server. List code_actions (optionally at a line/symbol, "
+            "including import fixes) or organize_imports, then preview with query. "
+            "Preview rename with new_name. To apply a preview, read_file each affected "
+            "file and repeat with apply=true. All edits require edit_file approval."
         ),
         "parameters": {
             "type": "object",
@@ -49,6 +52,7 @@ CODE_INTEL_TOOL = {
                 "line": {"type": "integer", "minimum": 1},
                 "column": {"type": "integer", "minimum": 1},
                 "new_name": {"type": "string"},
+                "query": {"type": "string", "description": "Listed action number or exact title to preview/apply"},
                 "apply": {"type": "boolean"},
             },
             "required": ["action", "path"], "additionalProperties": False,
@@ -56,8 +60,6 @@ CODE_INTEL_TOOL = {
     },
 }
 
-_LANG = {".py": "python", ".pyi": "python", ".js": "javascript", ".jsx": "javascriptreact",
-         ".ts": "typescript", ".tsx": "typescriptreact"}
 _SERVER = {
     "PYTHON": {"pyright-langserver": "--stdio", "basedpyright-langserver": "--stdio", "ruff": "server"},
     "TYPESCRIPT": {"typescript-language-server": "--stdio"},
@@ -65,8 +67,7 @@ _SERVER = {
 _MAX_SOURCE = 1 << 20
 _MAX_FILES = 2000
 _MAX_BYTES = 16 << 20
-_MAX_RESULTS = 150
-_TIMEOUT = 10
+_MAX_SITES = 150_000
 _IDENTIFIER = re.compile(r"(?:[^\W\d]|\$)[\w$]*")
 _JS_RESERVED = frozenset("""
     await break case catch class const continue debugger default delete do else enum
@@ -74,10 +75,6 @@ _JS_RESERVED = frozenset("""
     interface let new null package private protected public return static super switch
     this throw true try typeof var void while with yield
 """.split())
-
-
-class _Refused(ValueError):
-    """Expected refusal with a safe message for the model."""
 
 
 def _family(path):
@@ -93,10 +90,14 @@ def _checked(root, path, context=None):
     return path
 
 
-def _read(path):
+def _authorize(path):
     payload = {"tool": "read_file", "arguments": {"path": str(path)}}
     if not evaluate_required_policy("pre_tool_use", payload).allowed:
         raise _Refused("Read denied by required policy.")
+
+
+def _read(path):
+    _authorize(path)
     with path.open("rb") as f:
         data = f.read(_MAX_SOURCE + 1)
     if len(data) > _MAX_SOURCE or b"\x00" in data:
@@ -118,12 +119,10 @@ def _server(root, family):
     return [str(path), arg]
 
 
-def _position(line, column):
-    return {"line": line, "character": column}
-
-
 def _column(line, offset, encoding="utf-16-le"):
     """AST and Tree-sitter use byte offsets, LSP UTF-16, tools Unicode columns."""
+    if line.isascii() and 0 <= offset <= len(line):
+        return offset
     size = offset * (2 if encoding == "utf-16-le" else 1)
     data = line.encode(encoding)
     if not 0 <= size <= len(data):
@@ -149,131 +148,14 @@ def _identifier(text, args):
                 continue
             hits.append((match.group(), _position(i - 1, len(line[:match.start()].encode("utf-16-le")) // 2)))
             if len(hits) > 1:
-                if row or args["action"] == "rename":
+                if row or args["action"] in _SEMANTIC + _REFACTOR:
                     raise _Refused("Ambiguous identifier. Specify line and column.")
                 return name, None
     if not hits:
-        if row or args["action"] == "rename":
+        if row or args["action"] in _SEMANTIC + _REFACTOR:
             raise _Refused("Identifier not found at that position.")
         return name, None
     return hits[0]
-
-
-class _Lsp:
-    """A bounded, single-query stdio session. No stale buffers between edits."""
-
-    def __init__(self, command, root):
-        # In particular, do not forward model keys, NODE_OPTIONS or PYTHONPATH.
-        env = {k: os.environ[k] for k in ("HOME", "LANG", "TMPDIR", "SystemRoot") if k in os.environ}
-        env["PATH"] = os.pathsep.join(p for p in os.get_exec_path()
-                                     if os.path.isabs(p) and not Path(p).resolve().is_relative_to(root))
-        self.proc = subprocess.Popen(command, cwd=str(Path(command[0]).parent), env=env,
-                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.DEVNULL, start_new_session=True)
-        self.timer = threading.Timer(_TIMEOUT, _kill_group, (self.proc,))
-        self.timer.daemon = True
-        self.timer.start()
-        self.serial = 0
-        self.diagnostics = None
-
-    def close(self):
-        self.timer.cancel()
-        _kill_group(self.proc)
-        self.proc.wait()
-        self.proc.stdin.close()
-        self.proc.stdout.close()
-
-    def send(self, **body):
-        payload = json.dumps({"jsonrpc": "2.0", **body}).encode()
-        self.proc.stdin.write(f"Content-Length: {len(payload)}\r\n\r\n".encode() + payload)
-        self.proc.stdin.flush()
-
-    def receive(self):
-        stream = self.proc.stdout
-        length = 0
-        for _ in range(32):
-            header = stream.readline(4096)
-            if not header:
-                raise _Refused("Language server disconnected or timed out.")
-            if header == b"\r\n":
-                break
-            key, _, value = header.partition(b":")
-            if key.lower() == b"content-length":
-                length = int(value)
-        if not 0 < length <= 8 << 20:
-            raise _Refused("Invalid or oversized language server message.")
-        return json.loads(stream.read(length))
-
-    def request(self, method=None, **params):
-        if method:
-            self.serial += 1
-            self.send(id=self.serial, method=method, params=params)
-        while method or self.diagnostics is None:
-            msg = self.receive()
-            op = msg.get("method")
-            if op == "textDocument/publishDiagnostics":
-                info = msg["params"]
-                if info["uri"] == self.uri:
-                    self.diagnostics = info["diagnostics"]
-            elif op and "id" in msg:
-                # Do not execute server requests (applyEdit, showDocument, etc.).
-                if op == "workspace/configuration":
-                    self.send(id=msg["id"], result=[None] * len(msg["params"]["items"]))
-                else:
-                    self.send(id=msg["id"], error={"code": -32601, "message": "Unsupported"})
-            elif method and msg.get("id") == self.serial:
-                if "error" in msg:
-                    raise _Refused(f"Language server refused {method}.")
-                return msg["result"]
-        return self.diagnostics
-
-    def query(self, root, path, text, action, position, new_name):
-        self.uri = path.as_uri()
-        options = {}
-        if _family(path) == "TYPESCRIPT":
-            # Without a pinned path typescript-language-server launches the
-            # *project's* node_modules/typescript/lib/tsserver.js.
-            binary = Path(self.proc.args[0]).resolve()
-            tsserver = binary.parents[2] / "typescript" / "lib" / "tsserver.js"
-            if not tsserver.is_file() or tsserver.resolve().is_relative_to(root):
-                raise _Refused("Install TypeScript alongside the trusted typescript-language-server.")
-            options = {"tsserver": {"path": str(tsserver), "useSyntaxServer": "never"},
-                       "disableAutomaticTypingAcquisition": True}
-        caps = self.request("initialize", processId=os.getpid(), rootUri=root.as_uri(),
-                            workspaceFolders=[{"name": root.name, "uri": root.as_uri()}],
-                            initializationOptions=options,
-                            capabilities={"textDocument": {"diagnostic": {}, "callHierarchy": {},
-                                                           "publishDiagnostics": {"relatedInformation": True}},
-                                          "general": {"positionEncodings": ["utf-16"]}})["capabilities"]
-        if caps.get("positionEncoding", "utf-16") != "utf-16":
-            raise _Refused("Language server does not use UTF-16 positions.")
-        self.send(method="initialized", params={})
-        doc = {"uri": self.uri}
-        self.send(method="textDocument/didOpen", params={"textDocument": {
-            **doc, "languageId": _LANG[path.suffix], "version": 1, "text": text}})
-        if action == "diagnostics" or _family(path) == "PYTHON":
-            # Pyright accepts requests before it has enumerated the workspace;
-            # a rename at that point silently edits just the open document.
-            if "diagnosticProvider" in caps:
-                items = self.request("textDocument/diagnostic", textDocument=doc)["items"]
-            else:
-                items = self.request()  # push diagnostics
-            if action == "diagnostics":
-                return items
-        params = {"textDocument": doc, "position": position}
-        if action in ("callers", "callees"):
-            items = self.request("textDocument/prepareCallHierarchy", **params)
-            if not items:
-                return []
-            incoming = action == "callers"
-            result = self.request("callHierarchy/" + ("incomingCalls" if incoming else "outgoingCalls"),
-                                  item=items[0])
-            return [call["from" if incoming else "to"] for call in result or ()]
-        if action == "references":
-            params["context"] = {"includeDeclaration": False}
-        elif action == "rename":
-            params["newName"] = new_name
-        return self.request("textDocument/" + action, **params)
 
 
 class _Site(NamedTuple):
@@ -293,37 +175,37 @@ def _module(path):
     return name.parent if name.name == package else name
 
 
-def _python(path, text, imports, symbol):
+def _python(path, text, imports):
     """Structural sites plus import edges, without importing the user's code."""
     text = text.lstrip("\ufeff")
     tree = ast.parse(text)
-    if not symbol:
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                imports.update(Path(*a.name.split(".")) for a in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.level <= len(path.parents):
+    lines = text.split("\n")
+
+    def walk(node, owner="", call=False):
+        name, kind = None, "reference"
+        if isinstance(node, ast.Import):
+            imports.update(Path(*a.name.split(".")) for a in node.names)
+            return
+        if isinstance(node, ast.ImportFrom):
+            if node.level <= len(path.parents):
                 base = path.parents[node.level - 1] if node.level else Path()
                 if node.module:
                     base = base.joinpath(*node.module.split("."))
                     imports.add(base)
                 imports.update(base / a.name for a in node.names)
-        return
-    lines = text.split("\n")
-
-    def walk(node, owner="", call=False):
-        name, kind = None, "reference"
-        if isinstance(node, ast.ImportFrom) and any(a.name == symbol for a in node.names):
-            # ast.alias doesn't carry source positions until Python 3.10.
-            segment = ast.get_source_segment(text, node)
+            # ast.alias lacks positions on 3.9. Tokenize just this statement.
+            segment = lines[node.lineno - 1:node.end_lineno]
+            segment[-1] = segment[-1][:_column(segment[-1], node.end_col_offset, "utf-8")]
+            first = _column(segment[0], node.col_offset, "utf-8")
+            segment[0] = segment[0][first:]
             in_names = False
-            for token in tokenize.generate_tokens(io.StringIO(segment).readline):
+            for token in tokenize.generate_tokens(io.StringIO("\n".join(segment)).readline):
                 if token.string == "import":
                     in_names = True
-                elif in_names and token.string == symbol:
+                elif in_names and token.type == tokenize.NAME and token.string != "as":
                     row, col = token.start
-                    if row == 1:
-                        col += _column(lines[node.lineno - 1], node.col_offset, "utf-8")
-                    yield _Site(symbol, row + node.lineno - 1, col + 1, "import", owner)
+                    yield _Site(token.string, row + node.lineno - 1, col + 1 + (first if row == 1 else 0),
+                                "import", owner)
             return
         if isinstance(node, _DEFS):
             name, kind = node.name, "definition"
@@ -335,7 +217,7 @@ def _python(path, text, imports, symbol):
                 kind = "definition"
             elif call:
                 kind = "call"
-        if name and (name == symbol or (call and owner == symbol)):
+        if name:
             row = node.lineno
             line = lines[row - 1]
             if isinstance(node, ast.Attribute):
@@ -355,7 +237,7 @@ def _python(path, text, imports, symbol):
     yield from walk(tree)
 
 
-def _javascript(path, text, imports, symbol):
+def _javascript(path, text, imports):
     tree = syntax_tree(path.suffix, text.encode())
     if tree is None:
         raise _Refused("Install conch-shell[intel] for JS/TS indexing or configure CONCH_LSP_TYPESCRIPT.")
@@ -370,11 +252,11 @@ def _javascript(path, text, imports, symbol):
                 if module.startswith("."):
                     target = Path(os.path.normpath(path.parent / module))
                     imports.add(_module(target) if target.suffix in _LANG else target)
-        elif symbol and node.type in _DECLARATIONS:
+        elif node.type in _DECLARATIONS:
             name = node.child_by_field_name("name")
             if name:
                 owner = name.text.decode()
-        elif symbol and node.type in ("identifier", "property_identifier", "type_identifier"):
+        elif node.type in ("identifier", "property_identifier", "type_identifier"):
             name = node.text.decode()
             parent = node.parent
             kind = "reference"
@@ -384,9 +266,8 @@ def _javascript(path, text, imports, symbol):
                 target = parent if parent.type == "member_expression" and parent.child_by_field_name("property") == node else node
                 if target.parent.type == "call_expression" and target.parent.child_by_field_name("function") == target:
                     kind = "call"
-            if name == symbol or kind == "call" and owner == symbol:
-                row, offset = node.start_point
-                yield _Site(name, row + 1, _column(lines[row], offset, "utf-8") + 1, kind, owner)
+            row, offset = node.start_point
+            yield _Site(name, row + 1, _column(lines[row], offset, "utf-8") + 1, kind, owner)
         stack.extend((child, owner) for child in reversed(node.named_children))
 
 
@@ -410,40 +291,68 @@ def _tests(path, graph):
         if not re.search(r"^test(?:_|$)|_test$|\.(?:test|spec)$", test.stem) and "__tests__" not in test.parts:
             continue
         if test in seen:
-            yield f"{test} (import dependency or changed test)"
+            yield str(test), "import dependency or changed test"
         elif test.stem in (f"test_{stem}", f"{stem}_test", f"{stem}.test", f"{stem}.spec"):
-            yield f"{test} (filename match)"
+            yield str(test), "filename match"
 
 
-def _index(root, path, action, symbol):
+class _Entry(NamedTuple):
+    stamp: tuple
+    imports: set
+    sites: list
+
+
+def _index(root, path, action, symbol, cache):
     family = _family(path)
     deadline = time.monotonic() + 4
     context = _sensitive_context()
     graph, hits = {}, []
-    skipped = total = 0
+    skipped = total = site_count = 0
     limited = False
+    previous = cache.get(family, {})
+    current = {}
+
+    def walk_error(_):
+        nonlocal skipped
+        skipped += 1
     # No project commands, imports or git hooks. Bound both traversal and parsing.
-    for base, dirs, names in os.walk(root):
+    for base, dirs, names in os.walk(root, onerror=walk_error):
         dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in WALK_SKIP_DIRS
                          and d not in ("dist", "target", "build", "vendor"))
         for name in sorted(names):
             source = Path(base) / name
             if source.suffix not in _LANG or _family(source) != family:
                 continue
-            if (total >= _MAX_BYTES or len(graph) + skipped >= _MAX_FILES
+            if (total >= _MAX_BYTES or len(graph) + skipped >= _MAX_FILES or site_count >= _MAX_SITES
                     or len(hits) >= _MAX_RESULTS or time.monotonic() >= deadline):
                 limited = True
                 break
             rel = source.relative_to(root)
             try:
-                text = _read(_checked(root, source, context))
-                total += len(text)
-                if symbol and symbol not in text:
-                    graph[rel] = ()
+                _checked(root, source, context)
+                stat = source.stat()
+                stamp = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+                entry = previous.get(rel)
+                if entry and entry.stamp == stamp:
+                    _authorize(source)  # A cached symbol is still a read.
+                else:
+                    text = _read(source)
+                    imports, sites = set(), []
+                    parser = _python if family == "PYTHON" else _javascript
+                    for site in parser(rel, text, imports):
+                        if len(sites) + site_count >= _MAX_SITES:
+                            limited = True
+                            break
+                        sites.append(site)
+                    entry = _Entry(stamp, imports, sites)
+                total += stat.st_size
+                site_count += len(entry.sites)
+                graph[rel] = entry.imports
+                if not limited:
+                    current[rel] = entry
+                if not symbol:
                     continue
-                imports = set()
-                parser = _python if family == "PYTHON" else _javascript
-                for site in parser(rel, text, imports, symbol):
+                for site in entry.sites:
                     if action == "definition" and site.kind == "definition" and site.name == symbol:
                         detail = "definition"
                     elif action == "references" and site.kind != "definition" and site.name == symbol:
@@ -457,7 +366,6 @@ def _index(root, path, action, symbol):
                     hits.append(f"{rel}:{site.line}:{site.column} {detail}")
                     if len(hits) == _MAX_RESULTS:
                         break
-                graph[rel] = imports
             except _Refused:
                 if source == path:
                     raise
@@ -467,11 +375,20 @@ def _index(root, path, action, symbol):
         if limited or time.monotonic() >= deadline:
             limited = True
             break
+    cache[family] = current
     if action == "affected_tests":
         hits = list(_tests(path.relative_to(root), graph))
-    backend = "Python AST" if family == "PYTHON" else "Tree-sitter"
+        limited |= path.relative_to(root) not in graph
+    return hits, limited or bool(skipped), skipped
+
+
+def _candidates(root, path, action, symbol, cache):
+    hits, partial, skipped = _index(root, path, action, symbol, cache)
+    if action == "affected_tests":
+        hits = [f"{test} ({why})" for test, why in hits]
+    backend = "Python AST" if _family(path) == "PYTHON" else "Tree-sitter"
     header = f"{backend} {action} candidates (structural, not binding-resolved)"
-    if limited or skipped or len(hits) >= _MAX_RESULTS:
+    if partial or len(hits) >= _MAX_RESULTS:
         header += f" [partial index/results; {skipped} skipped]"
     return "\n".join([header] + (hits[:_MAX_RESULTS] or ["No matches."]))
 
@@ -527,47 +444,155 @@ def _locations(root, result):
     return hits
 
 
-def _changes(root, result, old, new, origin, position):
-    """Validate every edit before offering a preview. No commands, resource
-    operations, arbitrary replacement text, overlapping or out-of-range edits."""
-    if not result or set(result) - {"changes", "documentChanges"}:
-        raise _Refused("Server returned no rename or an unsupported workspace edit.")
-    docs = list(result.get("changes", {}).items())
+def _edit_offset(lines, starts, pos):
+    row, char = pos["line"], pos["character"]
+    if type(row) is not int or type(char) is not int or not 0 <= row < len(lines):
+        raise _Refused("Invalid workspace edit position.")
+    line = lines[row].removesuffix("\r")
+    try:
+        col = _column(line, char)
+    except UnicodeError:
+        raise _Refused("Workspace edit splits a Unicode character.") from None
+    return starts[row] + col, col
+
+
+def _changes(root, result, old, new, origin, position, documents=None):
+    """Only existing, in-scope text files. Validate the entire edit before preview."""
+    if not isinstance(result, dict) or set(result) not in ({"changes"}, {"documentChanges"}):
+        raise _Refused("Server returned no edit or an unsupported workspace edit.")
+    docs = [(uri, None, edits) for uri, edits in result.get("changes", {}).items()]
     for change in result.get("documentChanges", []):
-        if "kind" in change:
-            raise _Refused("File operations are not supported by rename.")
-        docs.append((change["textDocument"]["uri"], change["edits"]))
+        if set(change) != {"textDocument", "edits"}:
+            raise _Refused("File operations are not supported.")
+        doc = change["textDocument"]
+        docs.append((doc["uri"], doc.get("version"), change["edits"]))
     if not 0 < len(docs) <= 40:
-        raise _Refused("Rename must affect between 1 and 40 files.")
+        raise _Refused("Workspace edit must affect between 1 and 40 files.")
     plan = {}
     found = False
-    for uri, edits in docs:
+    total = 0
+    for uri, version, edits in docs:
         path = _uri_path(root, uri)
-        if path in plan or _family(path) != _family(origin) or not 0 < len(edits) <= 2000:
-            raise _Refused("Invalid or oversized rename.")
+        if (path in plan or _family(path) != _family(origin) or not isinstance(edits, list)
+                or not 0 < len(edits) <= 2000):
+            raise _Refused("Invalid or oversized workspace edit.")
+        snapshot = documents.get(path) if documents is not None else None
         text = _read(path)
-        if new in text and any(m.group() == new for m in _IDENTIFIER.finditer(text)):
+        if ((documents is not None and path == origin and not snapshot) or
+                (snapshot and text != snapshot.text) or
+                (version is not None and (type(version) is not int or not snapshot or version != snapshot.version))):
+            raise _Refused("Files changed during the request; preview again.")
+        if old and new in text and any(m.group() == new for m in _IDENTIFIER.finditer(text)):
             raise _Refused(f"Potential name collision in {path.relative_to(root)}; choose another name.")
         lines = text.split("\n")
-        offsets = []
+        starts = [0]
+        for line in lines:
+            starts.append(starts[-1] + len(line) + 1)
+        replacements = []
         for edit in edits:
+            if set(edit) != {"range", "newText"} or set(edit["range"]) != {"start", "end"}:
+                raise _Refused("Only plain text edits are supported.")
             start, end = edit["range"]["start"], edit["range"]["end"]
-            row = start["line"]
-            if (not 0 <= row < len(lines) or end["line"] != row or edit["newText"] != new
-                    or end["character"] - start["character"] != len(old.encode("utf-16-le")) // 2):
-                raise _Refused("Rename contains a non-identifier edit.")
-            col = _column(lines[row], start["character"])
-            match = _IDENTIFIER.match(lines[row], col)
-            if not match or match.group() != old or (col and _IDENTIFIER.fullmatch("a" + lines[row][col - 1])):
-                raise _Refused("Rename does not match the current source.")
-            found |= path == origin and start == position
-            offsets.append((row, col))
-        if len(set(offsets)) != len(offsets):
-            raise _Refused("Rename has overlapping edits.")
-        plan[path] = (hashlib.sha256(text.encode()).digest(), sorted(offsets, reverse=True))
-    if not found:
-        raise _Refused("Rename did not include the requested identifier.")
+            left, col = _edit_offset(lines, starts, start)
+            right, _ = _edit_offset(lines, starts, end)
+            replacement = edit["newText"]
+            if left > right or not isinstance(replacement, str) or "\x00" in replacement:
+                raise _Refused("Invalid text edit.")
+            if old:
+                match = _IDENTIFIER.match(text, left)
+                if (replacement != new or not match or match.group() != old or match.end() != right
+                        or (left and _IDENTIFIER.fullmatch("a" + text[left - 1]))):
+                    raise _Refused("Rename does not match the current identifier.")
+                found |= path == origin and start == position
+            replacements.append((left, right, replacement, start["line"] + 1, col + 1))
+        pieces, details = [], []
+        previous, cursor = -1, 0
+        for left, right, replacement, row, col in sorted(replacements):
+            if left < cursor or left == previous:
+                raise _Refused("Workspace edit has overlapping edits.")
+            pieces.extend((text[cursor:left], replacement))
+            previous, cursor = left, right
+            if len(details) < 10:
+                detail = f"{row}:{col}"
+                if not old:
+                    detail += f" {_visible(text[left:right], 240)!r} -> {_visible(replacement, 240)!r}"
+                details.append(detail)
+        pieces.append(text[cursor:])
+        updated = "".join(pieces)
+        data = updated.encode()
+        total += max(len(data), path.stat().st_size)
+        if updated == text or len(data) > _MAX_SOURCE or total > _MAX_BYTES:
+            raise _Refused("Empty or oversized workspace edit.")
+        if _family(path) == "PYTHON":
+            if _syntax(path, updated):
+                raise _Refused("Workspace edit would leave invalid Python syntax.")
+        else:
+            tree = syntax_tree(path.suffix, data)
+            if tree is not None and tree.has_error:
+                raise _Refused("Workspace edit would leave invalid JavaScript/TypeScript syntax.")
+        plan[path] = (text, updated, f"{len(edits)} edit(s) at " + (", " if old else "\n  ").join(details))
+    if origin not in plan or (old and not found):
+        raise _Refused("Workspace edit did not include the requested target.")
     return plan
+
+
+def _action_range(text, args):
+    if args.get("symbol"):
+        symbol, start = _identifier(text, args)
+        end = _position(start["line"], start["character"] + len(symbol.encode("utf-16-le")) // 2)
+    elif "line" in args:
+        row, col = args["line"], args.get("column")
+        lines = text.split("\n")
+        if type(row) is not int or not 1 <= row <= len(lines):
+            raise _Refused("Invalid code action line.")
+        line = lines[row - 1].removesuffix("\r")
+        if col is not None and (type(col) is not int or not 1 <= col <= len(line) + 1):
+            raise _Refused("Invalid code action column.")
+        start = _position(row - 1, len(line[:col - 1].encode("utf-16-le")) // 2 if col else 0)
+        end = start if col else _position(row - 1, len(line.encode("utf-16-le")) // 2)
+    elif "column" in args:
+        raise _Refused("Specify a line with column.")
+    else:
+        start, end = _position(0, 0), _at(text, len(text))
+    return {"start": start, "end": end}
+
+
+def _actions(server, items, organize):
+    provider = server.caps.get("codeActionProvider")
+    resolve = isinstance(provider, dict) and provider.get("resolveProvider")
+    choices = []
+    for item in items or ():
+        if not isinstance(item, dict) or "command" in item or "disabled" in item:
+            continue
+        kind = item.get("kind", "")
+        allowed = ("source.organizeImports",) if organize else (
+            "quickfix", "refactor", "source.organizeImports", "source.addMissingImports", "source.fixAll")
+        if not any(kind == k or kind.startswith(k + ".") for k in allowed):
+            continue
+        edit = item.get("edit")
+        if edit is not None:
+            if not isinstance(edit, dict) or set(edit) not in ({"changes"}, {"documentChanges"}):
+                continue
+            if not (edit.get("changes") or edit.get("documentChanges")):
+                continue
+            if any("kind" in change for change in edit.get("documentChanges", ())):
+                continue
+        elif not (resolve and "data" in item):
+            continue
+        choices.append(item)
+        if len(choices) == _MAX_RESULTS:
+            break
+    return choices
+
+
+def _hover(result):
+    contents = (result or {}).get("contents", [])
+    if not isinstance(contents, list):
+        contents = [contents]
+    return "\n".join(c if isinstance(c, str) else c["value"] for c in contents) or "No hover information."
+
+
+_INVALID = (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RuntimeError, tokenize.TokenError)
 
 
 class CodeIntelClient:
@@ -578,25 +603,64 @@ class CodeIntelClient:
         self._preview = None
         self._active = None
         self._lock = threading.Lock()
+        self._root = None
+        self._servers = {}
+        self._index = {}
 
     @property
     def cwd(self):
         return self.files.cwd
 
+    def _reset(self):
+        self._preview = None
+        self._index.clear()
+        for server in self._servers.values():
+            server.close()
+        self._servers.clear()
+
     def close(self):
         active = self._active
         if active is not None:
-            _kill_group(active.proc)
+            active.close()
         with self._lock:
-            self._preview = None
+            self._reset()
 
-    def _query(self, command, *args):
-        server = self._active = _Lsp(command, args[0])
+    def _workspace(self):
+        root = Path(self.cwd).resolve()
+        if root != self._root:
+            self._reset()
+            self._root = root
+        return root
+
+    @contextmanager
+    def _session(self, command, root, family):
+        server = self._servers.get(family)
+        if server is None or not server.arm():
+            if server is not None:
+                server.close()
+            server = self._servers[family] = LanguageServer(command, root)
+            if not server.arm():
+                server.close()
+                raise _Refused("Language server failed to start.")
+        self._active = server
         try:
-            return server.query(*args)
+            yield server
         finally:
             self._active = None
-            server.close()
+            if server.caps is None or not server.arm(idle=True):
+                self._servers.pop(family).close()
+
+    def affected_tests(self, path):
+        """Machine-readable post-edit test selection; uncertain results are partial."""
+        with self._lock:
+            try:
+                root = self._workspace()
+                source = _checked(root, Path(path))
+                _authorize(source)
+                hits, partial, _ = _index(root, source, "affected_tests", None, self._index)
+                return [test for test, _ in hits], partial
+            except _INVALID:
+                return [], True
 
     def _result(self, text, error=False):
         text = self.files._cap(_redact(text)[0])
@@ -610,7 +674,7 @@ class CodeIntelClient:
                 return self._run(arguments or {})
             except _Refused as exc:
                 return self._result(f"Error: {exc}", True)
-            except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, RuntimeError):
+            except _INVALID:
                 return self._result("Error: invalid source, arguments or language server response.", True)
 
     def after_edit(self, path):
@@ -625,101 +689,105 @@ class CodeIntelClient:
         action = args.get("action")
         if action not in _ACTIONS or not args.get("path"):
             raise _Refused("Specify a supported action and path.")
-        root = Path(self.cwd).resolve()
+        if type(args.get("apply", False)) is not bool or (args.get("apply") and action not in _REFACTOR):
+            raise _Refused("Only a previewed refactoring can be applied.")
+        root = self._workspace()
         path = _checked(root, Path(args["path"]))
         text = _read(path)
         if action == "affected_tests":
-            return self._result(_index(root, path, action, None))
+            return self._result(_candidates(root, path, action, None, self._index))
         family = _family(path)
         command = _server(root, family)
-        if action == "diagnostics":
-            rel = path.relative_to(root)
-            if command:
-                items = self._query(command, root, path, text, action, None, None)
-                lines = text.split("\n")
-                diagnostics = []
-                for item in items[:_MAX_RESULTS]:
-                    start = item["range"]["start"]
-                    row = start["line"]
-                    col = _column(lines[row], start["character"])
-                    diagnostics.append(f"{rel}:{row + 1}:{col + 1} {_visible(item['message'], 500)}")
-            else:
-                diagnostics = _syntax(rel, text)
-            backend = "LSP" if command else "Syntax only"
-            return self._result(backend + ":\n" + ("\n".join(diagnostics) or "No diagnostics."))
-        symbol, position = _identifier(text, args)
-        if command and command[1] == "server":  # Ruff is diagnostics-only.
-            command = None
+        previous = self._servers.get(family)
+        if previous and previous.command != command:
+            self._servers.pop(family).close()
+            self._preview = None
+        if command and command[1] == "server" and action not in ("diagnostics", "code_actions", "organize_imports"):
+            command = None  # Ruff offers diagnostics and fixes, not binding resolution.
+        if action in _SEMANTIC + _REFACTOR and not command:
+            raise _Refused(f"{action} requires CONCH_LSP_{family} with {action} support.")
+        position = symbol = new = None
+        if action in ("code_actions", "organize_imports"):
+            position = _action_range(text, args)
+        elif action != "diagnostics":
+            symbol, position = _identifier(text, args)
         if action == "rename":
             new = args.get("new_name")
             if (not new or len(new) > 128 or new == symbol or not _IDENTIFIER.fullmatch(new)
                     or family == "PYTHON" and (keyword.iskeyword(new) or not new.isidentifier())
                     or family == "TYPESCRIPT" and new in _JS_RESERVED):
                 raise _Refused("Provide a distinct, valid new_name.")
-            if not command:
-                raise _Refused(f"Safe rename requires CONCH_LSP_{family} with rename support.")
-            key = (root, path, symbol, position, new)
-            if args.get("apply") is True:
+        if action in _REFACTOR:
+            # Bind user inputs, not a derived range (the latter moves when the
+            # file changes, concealing the stale-preview explanation).
+            key = (root, command, path, action, args.get("symbol"), args.get("line"),
+                   args.get("column"), new, args.get("query"))
+            if args.get("apply"):
                 if not self._preview or self._preview[0] != key:
-                    raise _Refused("Preview this exact rename before applying it.")
-                return self._apply(root, symbol, new, self._preview[1])
+                    raise _Refused("Preview this exact refactoring before applying it.")
+                return self._apply(root, self._preview[1])
             self._preview = None
-            result = self._query(command, root, path, text, action, position, new)
-            plan = _changes(root, result, symbol, new, path, position)
-            self._preview = (key, plan)
-            summary = [f"Preview {symbol} -> {new}. No files written. read_file each, then repeat with apply=true."]
-            for target, (_, sites) in plan.items():
-                locations = ", ".join(f"{r + 1}:{c + 1}" for r, c in reversed(sites[-10:]))
-                summary.append(f"{target.relative_to(root)}: {len(sites)} edit(s) at {locations}")
-            return self._result("\n".join(summary))
-        if command and position is not None:
-            result = self._query(command, root, path, text, action, position, None)
-            hits = _locations(root, result)
-            return self._result("LSP " + action + ":\n" + ("\n".join(hits) or "No in-scope matches."))
-        return self._result(_index(root, path, action, symbol))
+        if not command or (position is None and action != "diagnostics"):
+            if action == "diagnostics":
+                errors = _syntax(path.relative_to(root), text)
+                return self._result("Syntax only:\n" + ("\n".join(errors) or "No diagnostics."))
+            return self._result(_candidates(root, path, action, symbol, self._index))
+        with self._session(command, root, family) as server:
+            result = server.query(path, text, action, position, new, lambda p: _read(_checked(root, p)))
+            if action in _REFACTOR:
+                if action == "rename":
+                    title = f"{symbol} -> {new}"
+                else:
+                    choices = _actions(server, result, action == "organize_imports")
+                    query = args.get("query")
+                    if not query:
+                        if not choices:
+                            return self._result("No supported edit-only actions. Commands are never executed.")
+                        rows = [f"{i}. {_visible(item['title'], 300)}" for i, item in enumerate(choices, 1)]
+                        return self._result("Choose a query number or exact title to preview:\n" + "\n".join(rows))
+                    selected = [item for i, item in enumerate(choices, 1)
+                                if str(i) == query or item["title"] == query]
+                    if len(selected) != 1:
+                        raise _Refused("Select one listed action number or exact title.")
+                    item = selected[0]
+                    title = _visible(item["title"], 300)
+                    if not item.get("edit"):
+                        item = server.request("codeAction/resolve", **item)
+                        if not _actions(server, [item], action == "organize_imports"):
+                            raise _Refused("Unsupported code action; commands are never executed.")
+                    result = item.get("edit")
+                plan = _changes(root, result, symbol, new, path, position, server.documents)
+                self._preview = (key, plan)
+                summary = [f"Preview {title}. No files written. read_file each, then repeat with apply=true."]
+                for target, (_, _, details) in plan.items():
+                    summary.append(f"{target.relative_to(root)}: {details}")
+                return self._result("\n".join(summary))
+        if action == "diagnostics":
+            lines = text.split("\n")
+            diagnostics = []
+            for item in result:
+                start = item["range"]["start"]
+                row = start["line"]
+                col = _column(lines[row], start["character"])
+                diagnostics.append(f"{path.relative_to(root)}:{row + 1}:{col + 1} {_visible(item['message'], 500)}")
+            return self._result("LSP:\n" + ("\n".join(diagnostics) or "No diagnostics."))
+        if action == "hover":
+            return self._result("LSP hover:\n" + _hover(result))
+        hits = _locations(root, result)
+        return self._result("LSP " + action + ":\n" + ("\n".join(hits) or "No in-scope matches."))
 
-    def _apply(self, root, old, new, plan):
+    def _apply(self, root, plan):
         changes = []
-        for path, (digest, sites) in plan.items():
-            original = _read(_checked(root, path))
-            data = original.encode()
-            if hashlib.sha256(data).digest() != digest:
-                raise _Refused("Files changed since preview; preview again.")
-            refusal = self.files._unread_error(str(path), str(path.relative_to(root)), data, "rename")
-            if refusal:
-                raise _Refused(refusal)
-            lines = original.split("\n")
-            for row, col in sites:
-                line = lines[row]
-                lines[row] = line[:col] + new + line[col + len(old):]
-            updated = "\n".join(lines)
-            if _family(path) == "PYTHON" and _syntax(path, updated):
-                raise _Refused("Rename would leave invalid Python syntax.")
-            edit = {"path": str(path), "old_string": original, "new_string": updated}
-            if not evaluate_required_policy("pre_tool_use", {"tool": "edit_file", "arguments": edit}).allowed:
-                raise _Refused("Rename denied by required edit_file policy.")
+        for path, (original, updated, _) in plan.items():
+            _authorize(_checked(root, path))
             changes.append((path, original, updated))
-        self._preview = None
-        changed, messages = [], []
-        for path, original, updated in changes:
-            try:
-                if root != Path(self.cwd).resolve() or _read(_checked(root, path)) != original:
-                    messages.append("Workspace changed; stopped.")
-                    break
-            except (OSError, ValueError, RuntimeError):
-                messages.append("File no longer accessible; stopped.")
-                break
-            result = self.files.call_tool("edit_file", {"path": str(path), "old_string": original,
-                                                        "new_string": updated})
-            messages.append(result["content"][0]["text"])
-            if not result.get("changed_path"):
-                break
-            changed.append(result["changed_path"])
-        partial = len(changed) != len(changes)
-        messages.insert(0, f"Rename {'stopped' if partial else 'complete'}: {len(changed)}/{len(changes)} files edited.")
-        result = self._result("\n".join(messages), partial)
-        if changed:
-            result["changed_paths"] = changed
-            if len(changed) == 1:
-                result["changed_path"] = changed[0]
+        if root != Path(self.cwd).resolve():
+            raise _Refused("Workspace changed; stopped.")
+        # The shared transaction checks the exact preview bytes, read_file
+        # history, required policy and approvals for every file before writing.
+        result = self.files.apply_edits(changes)
+        if not result.get("isError") or result.get("changed_paths"):
+            self._preview = None
+        for block in result["content"]:
+            block["text"] = _redact(block["text"])[0]
         return result

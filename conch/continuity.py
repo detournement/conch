@@ -529,7 +529,7 @@ def _evidence(messages, changes, checks):
     pending = {}
 
     def call(key, name, arguments):
-        if not isinstance(key, str) or name not in ('edit_file', 'write_file', 'local_shell'):
+        if not isinstance(key, str) or name not in ('edit_file', 'write_file', 'local_shell', 'code_intel'):
             return
         if isinstance(arguments, str) and len(arguments) <= 262144:
             try:
@@ -538,7 +538,9 @@ def _evidence(messages, changes, checks):
                 return
         if not isinstance(arguments, dict):
             return
-        arg = arguments.get('command' if name == 'local_shell' else 'path')
+        if 'interpreter' in arguments or (name == 'code_intel' and not arguments.get('apply')):
+            return
+        arg = arguments.get('command' if name == 'local_shell' else 'path', '')
         if isinstance(arg, str):
             pending[key] = name, arg
 
@@ -553,8 +555,19 @@ def _evidence(messages, changes, checks):
         if not isinstance(content, str):
             return
         if name != 'local_shell':
+            verified = re.match(r'^\[verification: (passed|failed|unverified)\]\n', content)
+            if verified:
+                checks.append(f'automatic tests: {verified[1]}')
+                content = content[verified.end():]
             if content.startswith(('Edited ', 'Created ', 'Overwrote ')):
-                changes.append(_line(arg, 120))
+                if arg and name != 'code_intel':
+                    changes.append(_line(arg, 120))
+                else:
+                    for line in content[:4096].splitlines():
+                        match = re.match(r'(?:Edited|Created) (.+?) \(\+\d+ ', line)
+                        if not match:
+                            break
+                        changes.append(_line(match[1], 120))
                 for label, status in _POST_EDIT.findall(content[:4096]):
                     checks.append(f'{_line(label, 90)}: {status}')
             return

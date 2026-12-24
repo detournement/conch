@@ -1336,6 +1336,7 @@ def normalize_messages_for_provider(messages: list, provider: str) -> list:
         # Keep assistant messages with tool_calls (OpenAI native format)
         if role == "assistant" and msg.get("tool_calls"):
             clean = dict(msg)
+            clean.pop("_responses_items", None)
             if clean.get("content") is None:
                 clean["content"] = ""
             for tc in clean["tool_calls"]:
@@ -2344,6 +2345,14 @@ def chat_turn(
     # any guidance. Terse guidance alone ("shorter") must not swap the toolset.
     relevance = [_latest_user_text(messages)]
     costs = _TurnCosts()
+    # Replay encrypted reasoning only on this turn's original OpenAI route.
+    # Never attach it to durable history, summaries or another provider.
+    response_items = {}
+    verification = None
+    if evaluation is None and config.get("auto_verify") == "docker":
+        from .verification import Verification
+
+        verification = Verification(config)
 
     def take_steering() -> List[dict]:
         # Blank guidance carries no instruction and providers reject it.
@@ -2432,6 +2441,13 @@ def chat_turn(
         active_model = config.get(
             "chat_model", config.get("model", "")
         )
+        if response_items and provider == "openai":
+            for message in send_messages:
+                calls = message.get("tool_calls")
+                if calls:
+                    items = response_items.get((active_model, calls[0].get("id")))
+                    if items:
+                        message["_responses_items"] = items
         if evaluation is None:
             _append_leading_system_context(
                 send_messages,
@@ -2768,6 +2784,9 @@ def chat_turn(
             response["tool_calls"] = tool_calls
             if provider == "anthropic":
                 _sync_anthropic_tool_call_ids(response, tool_calls)
+            elif provider == "openai" and response.get("_responses_items"):
+                model = config.get("chat_model", config.get("model", ""))
+                response_items[model, tool_calls[0]["id"]] = response["_responses_items"]
         if on_token is not None:
             sp = getattr(on_token, "__self__", None)
             if hasattr(sp, "end_waiting"):
@@ -2829,6 +2848,8 @@ def chat_turn(
                 continue
             from .tooling import run_hook
 
+            if verification and verification.status in ("failed", "unverified"):
+                reply = f"[Automatic verification: {verification.status}]\n{reply}"
             if evaluation is None:
                 run_hook("on_turn_end", {"reply": reply}, config)
             return reply, total_usage
@@ -2878,6 +2899,8 @@ def chat_turn(
         remaining_result_budget = round_result_budget
         remaining_result_count = len(tool_calls)
         results = []
+        round_paths = []
+        edit_result = None
 
         def add_result(tool_call: dict, result_text: Any) -> None:
             nonlocal remaining_result_budget, remaining_result_count
@@ -2939,6 +2962,7 @@ def chat_turn(
 
         def execute(tool_call, name, arguments, activity, future=None):
             """Only the file I/O may run off-thread; settle everything in order."""
+            nonlocal edit_result
             result_text = "Tool execution interrupted."
             is_error = True
             try:
@@ -2954,10 +2978,12 @@ def chat_turn(
                         )
                         tool_failed = bool(raw_result.get("isError"))
                         changed_path = raw_result.get("changed_path")
-                        # A partially applied rename reports only the files
-                        # actually changed, even when the tool returned an error.
-                        if name == "code_intel":
+                        if name in ("code_intel", "edit_file"):
                             changed_paths = raw_result.get("changed_paths")
+                        if verification and name in ("code_intel", "edit_file", "write_file"):
+                            if changed_paths or (changed_path and not tool_failed):
+                                round_paths.extend(changed_paths or [changed_path])
+                                edit_result = len(results)
                         content_blocks = raw_result.get("content", [])
                         if isinstance(content_blocks, list):
                             result_text = "\n".join(
@@ -3197,10 +3223,17 @@ def chat_turn(
                     arguments = rewritten
                     print("  \033[2m(arguments rewritten by pre_tool_use hook)\033[0m",
                           file=sys.stderr)
+                if name == "edit_file" and "patch" in arguments and "write_file" not in allowed_tool_names:
+                    from .filetools import patch_requires_write
+
+                    if patch_requires_write(arguments["patch"]):
+                        result_text = "Refused: creating files in a patch requires write_file."
+                        add_result(tool_call, result_text)
+                        return
                 if name == "code_intel" and (
                         "read_file" not in allowed_tool_names or
                         (arguments.get("apply") and "edit_file" not in allowed_tool_names)):
-                    result_text = "Refused: code navigation requires read_file; rename also requires edit_file."
+                    result_text = "Refused: code navigation requires read_file; applying changes also requires edit_file."
                     add_result(tool_call, result_text)
                     return
                 admitted = (tool_call, name, arguments, activity)
@@ -3230,12 +3263,30 @@ def chat_turn(
                         "Tool execution interrupted.", verbose=_verbose_tools,
                         error=True, activity=activity,
                     )
+        if edit_result is not None:
+            summary_args = {"files": len(set(round_paths))}
+            activity = _print_tool_preview("verify", summary_args, verbose=_verbose_tools)
+            try:
+                evidence = verification.check(round_paths, builtin_clients, allowed_tool_names, checkpoint)
+            finally:
+                _print_tool_result(verification.summary, verbose=_verbose_tools, activity=activity,
+                                   name="verify", arguments=summary_args,
+                                   error=verification.status != "passed")
+            total_usage["verification"] = verification.status
+            # Keep the outcome visible even if a large diff used up its share.
+            item = results[edit_result]
+            header, _, details = evidence.partition("] ")
+            item["content"] = truncate_middle(
+                f"{header}]\n{item['content']}\n\n{details}", len(item["content"]) + remaining_result_budget,
+            )
         if provider == "anthropic":
             append_results_anthropic(messages, response, results)
         else:
             append_results_openai(messages, response, results)
         guidance.extend(take_steering())
         messages.extend(guidance)
+        if verification and verification.exhausted and not guidance:
+            return ("Stopped at the automatic repair limit.\n" + verification.summary, total_usage)
         if guidance:
             # A superseded proposal is not a repeated execution attempt.
             previous_batch = ""

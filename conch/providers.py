@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import hashlib
+import http.client
 import ipaddress
 import json
 import logging
@@ -16,7 +17,7 @@ import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional
 
-from . import gateway_models, http_transport
+from . import gateway_models, http_transport, openai_responses
 from .render import emit_generation_detail
 from .images import IMAGE_TOKENS, to_provider as _wire_images, without_payloads
 from .seats import PROVIDERS as SEAT_PROVIDERS, complete as seat_complete
@@ -47,23 +48,10 @@ KNOWN_MODELS = {
     "cerebras": ["gpt-oss-120b"],
     "bedrock": list(gateway_models.BEDROCK),
     "openrouter": list(gateway_models.OPENROUTER),
-    # Conch requires native tool calling over /v1/chat/completions, so only
-    # models that pass the forced-tool probe there are listed (e.g. o1-mini
-    # is excluded: it supports neither tools nor system messages).
-    #
+    # Transport support (uses_responses), prices and context windows do
+    # not verify availability. Only list models after a live tool probe.
     # Pruned 2026-09-14:
     #   gpt-5.6 — does not exist; only the sol/terra/luna variants shipped.
-    # Quarantined 2026-09-14 (exist, but are v1/responses-only and reject
-    # tool calls on chat completions, which is the only API conch speaks):
-    #   gpt-5.3-codex, gpt-5.4-pro, o3-pro, o1-pro
-    # Quarantined 2026-09-23 for the same reason:
-    #   gpt-6-astra — tool calling requires v1/responses, and it does not
-    #   support reasoning_effort="none", so the chat-completions escape
-    #   hatch the other GPT-6 models have is unavailable.
-    # Quarantined 2026-11-25 for the same reason (tools need v1/responses
-    # and effort "none" is rejected: only low/medium/high/xhigh):
-    #   gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-sol
-    # Re-add them only if/when conch grows a v1/responses adapter.
     # Pruned 2026-11-25 (absent from /v1/models AND probe 404 "deprecated"):
     #   gpt-4.1-nano, o4-mini, o3-mini, o1
     "openai": [
@@ -221,6 +209,11 @@ MODEL_CONTEXT_WINDOWS = {
     **{name: spec.context for name, spec in gateway_models.BEDROCK.items()},
     **{name: spec.context for name, spec in gateway_models.OPENROUTER.items()},
     # openai
+    "gpt-6.3-astra": 1050000,
+    "gpt-6.2-astra": 1050000,
+    "gpt-6.2-sol": 1050000,
+    "gpt-6.1-sol": 1050000,
+    "gpt-6-astra": 1050000,
     "gpt-6.1-terra": 1050000,
     "gpt-6-sol": 1050000,
     "gpt-6-luna": 1050000,
@@ -1027,6 +1020,12 @@ MODEL_PRICING = {
     **{name: spec.price for name, spec in gateway_models.BEDROCK.items()},
     **{name: spec.price for name, spec in gateway_models.OPENROUTER.items()},
     # Standard base rates, developers.openai.com/api/docs/pricing (2026-12-24).
+    # Direct OpenAI short-context rates (not a model verification).
+    "gpt-6.3-astra":               (8.00, 40.00),
+    "gpt-6.2-astra":               (8.00, 40.00),
+    "gpt-6.2-sol":                 (2.00, 10.00),
+    "gpt-6.1-sol":                 (2.00, 10.00),
+    "gpt-6-astra":                 (10.00, 50.00),
     "gpt-6.1-terra":               (1.00, 5.00),
     "gpt-6-sol":                   (2.00, 10.00),
     "gpt-6-luna":                  (0.10, 0.50),
@@ -1113,6 +1112,55 @@ def _sanitize_tools_for_openai(tools: List[dict]) -> List[dict]:
     return sanitized
 
 
+def uses_responses(model: str, config: Optional[dict] = None) -> bool:
+    """Select the direct OpenAI API, not a model availability assertion.
+
+    Auto keeps verified Chat models on their existing route. Some models
+    accept text over Chat but need Responses for native function calls.
+    """
+    route = str((config or {}).get("openai_api", "auto")).strip().lower()
+    if route in ("responses", "chat"):
+        return route == "responses"
+    return bool(re.fullmatch(
+        r"(?:gpt-6(?:\.\d+)?-astra|gpt-6\.[1-9]\d*-sol|"
+        r"gpt-5(?:\.\d+)?-(?:pro|codex(?:-max|-mini|-spark)?)|o[13]-pro|codex-mini-latest)"
+        r"(?:-\d{4}-\d{2}-\d{2})?",
+        (model or "").strip().lower(),
+    ))
+
+
+def build_openai_responses_request_body(
+    model: str,
+    messages: List[dict],
+    *,
+    max_output_tokens: int,
+    tools: Optional[List[dict]] = None,
+    reasoning_effort: str = "",
+    tool_choice: str = "",
+) -> Dict[str, Any]:
+    """Build a stateless Responses request, including optional forced function."""
+    body: Dict[str, Any] = {
+        "model": model,
+        "input": openai_responses.input_items(_wire_images("openai", messages)),
+        "max_output_tokens": max_output_tokens,
+        "store": False,
+        "include": ["reasoning.encrypted_content"],
+    }
+    if reasoning_effort:
+        body["reasoning"] = {"effort": reasoning_effort}
+    if tools:
+        # Responses defaults to strict schema normalization, which makes
+        # optional Conch arguments required. Respect explicitly strict tools.
+        body["tools"] = [
+            {"type": "function", "strict": False, **tool["function"]}
+            for tool in _sanitize_tools_for_openai(tools)
+        ]
+    if tool_choice:
+        body["tool_choice"] = {"type": "function", "name": tool_choice}
+        body["parallel_tool_calls"] = False
+    return body
+
+
 def build_openai_chat_request_body(
     model: str,
     messages: List[dict],
@@ -1123,6 +1171,12 @@ def build_openai_chat_request_body(
     reasoning_effort: str = "",
 ) -> Dict[str, Any]:
     """Build a Chat Completions body that works across GPT and o-series models."""
+    if any("_responses_items" in message for message in messages):
+        messages = [
+            {k: v for k, v in message.items() if k != "_responses_items"}
+            if "_responses_items" in message else message
+            for message in messages
+        ]
     body: Dict[str, Any] = {
         "model": model,
         "messages": messages,
@@ -1173,8 +1227,7 @@ def _openai_tools_require_effort_none(model: str) -> bool:
     "none" the forced probe passes; without it: "Function tools with
     reasoning_effort are not supported ... use /v1/responses or set
     reasoning_effort to 'none'"). gpt-6-astra, gpt-6.1-sol, and
-    gpt-6.2-{sol,astra} are NOT handled here: they reject effort "none",
-    so they stay out of the catalog until a v1/responses adapter exists.
+    gpt-6.2-{sol,astra} reject effort "none" and use Responses instead.
     """
     name = model.lower().strip()
     return name.startswith("gpt-5.6") or name.startswith(
@@ -1535,10 +1588,10 @@ def _evaluation_metadata(config: dict, data: dict, provider: str) -> dict:
     if provider == "ollama":
         counts = {"input_tokens": data.get("prompt_eval_count"),
                   "output_tokens": data.get("eval_count")}
-    elif provider == "anthropic":
+    elif provider in ("anthropic", "responses"):
         counts = {"input_tokens": usage.get("input_tokens"),
                   "output_tokens": usage.get("output_tokens")}
-        if type(counts["input_tokens"]) is int:
+        if provider == "anthropic" and type(counts["input_tokens"]) is int:
             for key in ("cache_read_input_tokens", "cache_creation_input_tokens"):
                 value = usage.get(key, 0)
                 if type(value) is not int or value < 0:
@@ -1601,35 +1654,89 @@ def raw_cerebras(config: dict, messages: List[dict], tools: Optional[List[dict]]
 
 
 def raw_openai(config: dict, messages: List[dict], tools: Optional[List[dict]] = None) -> dict:
-    api_key = os.environ.get(config.get("api_key_env", "OPENAI_API_KEY"), "").strip()
+    return _openai(config, messages, tools)
+
+
+def _openai(config: dict, messages: list, tools, *, stream=False, on_token=None,
+            force_tool: str = "") -> dict:
+    """Direct OpenAI only. Ask forces a single function and uses the ask model."""
+    from .config import get_int
+
+    model = config.get("model", "gpt-4o-mini")
+    if not force_tool:
+        model = config.get("chat_model", model)
+    responses = uses_responses(model, config)
+    url = "https://api.openai.com/v1/" + ("responses" if responses else "chat/completions")
+    policy_error = local_endpoint_policy_error("openai", url, config)
+    if policy_error:
+        return error_response(policy_error)
+    key_env = api_key_env_for("openai", config)
+    api_key = os.environ.get(key_env, "").strip()
     if not api_key:
-        return missing_api_key_response("openai", config.get("api_key_env", "OPENAI_API_KEY"))
-    model = config.get("chat_model", config.get("model", "gpt-4o-mini"))
-    body = build_openai_chat_request_body(
-        model,
-        _wire_images("openai", messages),
-        temperature=0.7,
-        max_completion_tokens=config["_evaluation_policy"].output_tokens if config.get("_evaluation_policy") else 16384,
-        tools=tools,
-        reasoning_effort=_model_effort(config, "openai", model),
-    )
+        return missing_api_key_response("openai", key_env)
+    limit = get_int(config, "max_output_tokens")
+    if limit <= 0:
+        limit = 2048 if force_tool else 16384
+    if config.get("_evaluation_policy"):
+        limit = config["_evaluation_policy"].output_tokens
+    effort = _model_effort(config, "openai", model)
+    if responses:
+        body = build_openai_responses_request_body(
+            model, messages, max_output_tokens=limit, tools=tools,
+            reasoning_effort=effort, tool_choice=force_tool,
+        )
+        if stream:
+            body["stream"] = True
+    else:
+        body = build_openai_chat_request_body(
+            model, _wire_images("openai", messages),
+            temperature=0.2 if force_tool else 0.7,
+            max_completion_tokens=limit, tools=tools, reasoning_effort=effort,
+        )
+        if force_tool:
+            body["tool_choice"] = {"type": "function", "function": {"name": force_tool}}
+        if stream:
+            return _stream_openai_compat(
+                url, {"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
+                body, model, "openai", on_token, config=config,
+            )
+
     req = urllib.request.Request(
-        "https://api.openai.com/v1/chat/completions",
-        data=json.dumps(body).encode(),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        },
-        method="POST",
+        url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}
     )
+    # Never copy the key to another host if urllib follows a redirect.
+    req.add_unredirected_header("Authorization", f"Bearer {api_key}")
+    timeout = 120 if stream else (30 if force_tool else 60)
     try:
-        with http_transport.urlopen(req, timeout=60, config=config) as response:
-            data = json.loads(response.read().decode())
+        with http_transport.urlopen(req, timeout=timeout, config=config) as response:
+            if stream:
+                display = _ReasoningStreamFilter(
+                    on_token, lambda text: emit_generation_detail(on_token, "reasoning", text)
+                )
+                data = openai_responses.read_stream(_iter_sse(response), on_token, display.feed)
+                display.finish()
+            else:
+                data = json.loads(response.read().decode())
     except urllib.error.HTTPError as exc:
         return http_error_response("openai", config, exc)
-    except Exception as exc:
+    except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError, AttributeError) as exc:
         return error_response(str(exc))
-    if isinstance(data, dict) and data.get("error"):
+    if not isinstance(data, dict) or not isinstance(data.get("usage") or {}, dict):
+        return error_response("Malformed OpenAI response")
+    if responses:
+        try:
+            result = openai_responses.parse(data)
+            result["content"] = strip_think_blocks(result["content"].strip())
+        except ValueError as exc:
+            result = error_response(str(exc))
+        except (KeyError, TypeError, AttributeError):
+            result = error_response("Malformed OpenAI Responses output")
+        result["_usage"] = openai_responses.usage(data)
+        result["_model"] = model
+        result.update(_evaluation_metadata(config, data, "responses"))
+        return result
+
+    if data.get("error"):
         err = data["error"]
         msg = err.get("message", json.dumps(err)) if isinstance(err, dict) else str(err)
         return error_response(msg)
@@ -1640,7 +1747,7 @@ def raw_openai(config: dict, messages: List[dict], tools: Optional[List[dict]] =
         "content": content,
         "tool_calls": message.get("tool_calls"),
         "_usage": _normalize_usage(data, "openai"),
-        "_model": body["model"],
+        "_model": model,
         **_evaluation_metadata(config, data, "openai"),
     }
 
@@ -2633,9 +2740,9 @@ def _iter_sse(response):
         line = raw_line.decode("utf-8", errors="replace").strip()
         if not line or line.startswith(":"):
             continue
-        if not line.startswith("data: "):
+        if not line.startswith("data:"):
             continue
-        payload = line[6:]
+        payload = line[5:].lstrip()
         if payload.strip() == "[DONE]":
             return
         try:
@@ -2703,6 +2810,9 @@ def _stream_openai_compat(
         headers=headers,
         method="POST",
     )
+
+    if provider == "openai" and "Authorization" in req.headers:
+        req.add_unredirected_header("Authorization", req.headers.pop("Authorization"))
 
     content_parts: list[str] = []
     reasoning_filter = _ReasoningStreamFilter(
@@ -2860,33 +2970,7 @@ def stream_cerebras(
 def stream_openai(
     config: dict, messages: list, tools=None, on_token=None
 ) -> dict:
-    api_key = os.environ.get(
-        config.get("api_key_env", "OPENAI_API_KEY"), ""
-    ).strip()
-    if not api_key:
-        return missing_api_key_response("openai", config.get("api_key_env", "OPENAI_API_KEY"))
-    model = config.get("chat_model", config.get("model", "gpt-4o-mini"))
-    body = build_openai_chat_request_body(
-        model,
-        _wire_images("openai", messages),
-        temperature=0.7,
-        max_completion_tokens=16384,
-        tools=tools,
-        reasoning_effort=_model_effort(config, "openai", model),
-    )
-    body["stream_options"] = {"include_usage": True}
-    return _stream_openai_compat(
-        "https://api.openai.com/v1/chat/completions",
-        {
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        },
-        body,
-        model,
-        "openai",
-        on_token,
-        config=config,
-    )
+    return _openai(config, messages, tools, stream=True, on_token=on_token)
 
 
 def stream_anthropic(

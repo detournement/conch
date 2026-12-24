@@ -229,11 +229,13 @@ class AgentSession:
         if self._owns_pause_controller:
             self._pause_controller.close()
         shell = self.builtin_clients.get("local_shell")
-        if self._owns_clients and hasattr(shell, "stop_background_processes"):
-            try:
-                shell.stop_background_processes()
-            except Exception:
-                pass
+        if self._owns_clients:
+            for stop in ("stop_interpreters", "stop_background_processes"):
+                try:
+                    if hasattr(shell, stop):
+                        getattr(shell, stop)()
+                except Exception:
+                    pass
         fanout = self.builtin_clients.get("fan_out")
         if fanout is not None and (self._owns_clients or getattr(fanout, "_session", None) is self):
             try:

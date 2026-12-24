@@ -1,4 +1,5 @@
 """Real source trees and, when installed, real stdio language servers."""
+import ast
 import contextlib
 import io
 import os
@@ -8,8 +9,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from conch.code_intel import CodeIntelClient, _changes, _Refused
+from conch.code_intel import CodeIntelClient, _actions, _changes, _Refused
 from conch.filetools import FileToolsClient
+from conch.lsp import _delta
 from conch.policy import PolicyRegistry
 from conch.repomap import syntax_tree
 from conch.tooling import LocalShellPolicy, PermissionState
@@ -68,6 +70,34 @@ class CodeIntelTests(unittest.TestCase):
         self.assertIn("core.py:2:5", definitions)
         self.assertNotIn("lib.py", definitions)
 
+    def test_incremental_index_refreshes_changed_files_and_rechecks_policy(self):
+        self.assertEqual(self.client.affected_tests(self.lib), (["tests/test_ui.py"], False))
+        with patch("conch.code_intel.ast.parse", wraps=ast.parse) as parse:
+            self.assertIn("lib.py:1:5", self.query("definition", symbol="greet"))
+            self.assertEqual(parse.call_count, 0)
+            original = self.app.stat()
+            self.app.write_text(self.app.read_text().replace("lib", "foo"))
+            os.utime(self.app, ns=(original.st_atime_ns, original.st_mtime_ns))
+            self.assertEqual(self.client.affected_tests(self.lib), ([], False))
+            self.assertEqual(parse.call_count, 1)
+        self.put("tests/test_new.py", "from lib import greet\n")
+        self.assertEqual(self.client.affected_tests("lib.py"), (["tests/test_new.py"], False))
+        registry = PolicyRegistry()
+        registry.register("no test reads", lambda _, p: not p["arguments"]["path"].endswith("test_new.py"))
+        with patch("conch.policy.REQUIRED_POLICY", registry):
+            self.assertEqual(self.client.affected_tests(self.lib), ([], True))
+        (self.root / "tests/test_new.py").unlink()
+        self.assertEqual(self.client.affected_tests(self.lib), ([], False))
+        self.assertEqual(self.client.affected_tests(".env"), ([], True))
+
+    def test_incremental_utf16_ranges_do_not_split_crlf(self):
+        self.assertEqual(_delta("𝄞a\r\nnext", "𝄞b\r\nnext"), {
+            "range": {"start": {"line": 0, "character": 2}, "end": {"line": 0, "character": 3}},
+            "text": "b"})
+        self.assertEqual(_delta("x\r\n", "x\n"), {
+            "range": {"start": {"line": 0, "character": 1}, "end": {"line": 1, "character": 0}},
+            "text": "\n"})
+
     def test_syntax_after_edit_and_invalid_position(self):
         self.assertEqual(self.client.after_edit(self.lib), "")
         self.lib.write_text("def bad(:\n")
@@ -85,7 +115,7 @@ class CodeIntelTests(unittest.TestCase):
         self.assertNotIn("linked", refs)
         exe = self.put("pyright-langserver", "#!/bin/sh\nexit 1\n")
         exe.chmod(0o700)
-        with patch("conch.code_intel.subprocess.Popen") as launch:
+        with patch("conch.lsp.subprocess.Popen") as launch:
             self.files.configure({"CONCH_LSP_PYTHON": str(exe)})
             self.query("diagnostics", server=str(exe))
             for value in (str(exe), "pyright-langserver", "/bin/sh"):
@@ -112,7 +142,26 @@ class CodeIntelTests(unittest.TestCase):
             with self.assertRaises(_Refused):
                 _changes(self.root, result, "greet", "hello", self.lib, start)
 
-    def test_required_policy_and_partial_approval(self):
+    def test_rejects_commands_stale_versions_and_nonlocal_code_actions(self):
+        start = {"line": 0, "character": 0}
+        edit = {"range": {"start": start, "end": start}, "newText": "import os\n"}
+        uri = self.lib.as_uri()
+        changes = {"changes": {uri: [edit]}}
+        action = {"title": "Add import", "kind": "quickfix", "edit": changes}
+        server = type("Server", (), {"caps": {}})
+        choices = _actions(server, [action, {**action, "command": {"command": "run"}},
+                                    {**action, "disabled": {"reason": "not available"}}], False)
+        self.assertEqual(choices, [action])
+        for result in ({"documentChanges": [{"textDocument": {"uri": uri, "version": 9}, "edits": [edit]}]},
+                       {"changes": {uri: [edit, edit]}},
+                       {"changes": {self.put("cross.ts", "").as_uri(): [edit]}},
+                       {"changes": {Path(__file__).as_uri(): [edit]}},
+                       {"changes": {uri: [{**edit, "newText": "def wrong(:"}]}},
+                       {**changes, "command": "execute"}):
+            with self.assertRaises(_Refused):
+                _changes(self.root, result, None, None, self.lib, None)
+
+    def test_required_policy_and_atomic_approval(self):
         def document(path, positions):
             return {"textDocument": {"uri": path.as_uri()}, "edits": [
                 {"newText": "hello", "range": {
@@ -130,17 +179,19 @@ class CodeIntelTests(unittest.TestCase):
         registry.register("no app writes", lambda _, p: (
             p["tool"] != "edit_file" or p["arguments"]["path"] != str(self.app)
         ))
-        with patch("conch.policy.REQUIRED_POLICY", registry), self.assertRaises(_Refused):
-            self.client._apply(self.root, "greet", "hello", plan)
+        with patch("conch.policy.REQUIRED_POLICY", registry):
+            result = self.client._apply(self.root, plan)
+            self.assertTrue(result["isError"])
+            self.assertIn("policy", result["content"][0]["text"])
         self.assertIn("def greet", self.lib.read_text())
         answers = iter(["y", "n", ""])
         self.files.bind_permissions(PermissionState())
         self.files.set_policy(LocalShellPolicy(interactive=True, input_fn=lambda _: next(answers)))
         with contextlib.redirect_stdout(io.StringIO()):
-            result = self.client._apply(self.root, "greet", "hello", plan)
+            result = self.client._apply(self.root, plan)
         self.assertTrue(result["isError"])
-        self.assertEqual([str(self.lib)], result["changed_paths"])
-        self.assertIn("def hello", self.lib.read_text())
+        self.assertNotIn("changed_paths", result)
+        self.assertIn("def greet", self.lib.read_text())
         self.assertIn("from lib import greet", self.app.read_text())
 
     def test_typescript_index(self):
@@ -160,6 +211,53 @@ class CodeIntelTests(unittest.TestCase):
         os.environ["CONCH_LSP_PYTHON"] = shutil.which("ruff")
         self.lib.write_text("import os\n")
         self.assertIn("unused", self.query("diagnostics").lower())
+        process = self.client._servers["PYTHON"].proc
+        self.lib.write_text('import os\nprint(os.name)\n')
+        self.assertEqual(self.client.after_edit(self.lib), "")
+        self.lib.write_text("import sys\n")
+        self.assertIn("unused", self.client.after_edit(self.lib).lower())
+        self.assertIs(self.client._servers["PYTHON"].proc, process)
+        self.files.set_cwd(self.root / "tests")
+        self.query("diagnostics", "test_other.py")
+        self.assertIsNotNone(process.poll())
+        other = self.client._servers["PYTHON"].proc
+        self.client.close()
+        self.assertIsNotNone(other.poll())
+
+    @unittest.skipUnless(shutil.which("ruff"), "Ruff not installed")
+    def test_idle_server_reaps_and_restarts(self):
+        os.environ["CONCH_LSP_PYTHON"] = shutil.which("ruff")
+        with patch("conch.lsp._IDLE", 0.05):
+            self.query("diagnostics")
+        process = self.client._servers["PYTHON"].proc
+        process.wait(timeout=2)
+        self.lib.write_text("import os\n")
+        self.assertIn("unused", self.query("diagnostics").lower())
+        self.assertIsNot(process, self.client._servers["PYTHON"].proc)
+
+    @unittest.skipUnless(shutil.which("ruff"), "Ruff not installed")
+    def test_ruff_import_actions_are_previewed_and_guarded(self):
+        os.environ["CONCH_LSP_PYTHON"] = shutil.which("ruff")
+        self.lib.write_text("import sys\nimport os\n")
+        self.assertIn("import", self.query("code_actions", line=1).lower())
+        self.assertIn("import", self.query("organize_imports").lower())
+        self.assertIn("lib.py", self.query("organize_imports", query="1"))
+        self.assertEqual(self.lib.read_text(), "import sys\nimport os\n")
+        self.assertIn("read_file", self.query("organize_imports", query="1", apply=True, error=True))
+        self.files.call_tool("read_file", {"path": "lib.py"})
+        self.query("code_actions", query="1", apply=True, error=True)
+        self.lib.write_text("import sys\nimport os\nprint(sys.version)\n")
+        self.assertIn("changed", self.query("organize_imports", query="1", apply=True, error=True))
+        self.files.call_tool("read_file", {"path": "lib.py"})
+        self.query("organize_imports", query="1")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.query("organize_imports", apply=True, query="1")
+        self.assertEqual(self.lib.read_text(), "import os\nimport sys\n\nprint(sys.version)\n")
+        self.query("organize_imports", apply=True, query="1", error=True)
+        self.assertIn("import os", self.query("code_actions", line=1, query="1"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.query("code_actions", line=1, query="1", apply=True)
+        self.assertEqual(self.lib.read_text(), "import sys\n\nprint(sys.version)\n")
 
     @unittest.skipUnless(shutil.which("typescript-language-server"), "TypeScript LSP not installed")
     def test_typescript_lsp(self):
@@ -171,6 +269,30 @@ class CodeIntelTests(unittest.TestCase):
         self.assertIn("label.ts", self.query("rename", "format.ts", symbol="format", new_name="formatLabel"))
         self.put("bad.ts", 'const n: number = "wrong";\n')
         self.assertIn("bad.ts:1:7", self.query("diagnostics", "bad.ts"))
+        self.put("bad.ts", "const n: number = 1;\n")
+        self.assertIn("No diagnostics.", self.query("diagnostics", "bad.ts"))
+        self.put("type.ts", "interface Face { show(): void }\nclass View implements Face { show() {} }\nconst ui = new View();\n")
+        self.assertIn("type.ts:2:7", self.query("type_definition", "type.ts", symbol="ui"))
+        self.assertIn("type.ts:2:7", self.query("implementation", "type.ts", symbol="Face", line=1))
+        self.assertIn("View", self.query("hover", "type.ts", symbol="ui"))
+        missing = self.put("missing.ts", "format();\n")
+        self.assertIn("import", self.query("code_actions", "missing.ts", symbol="format").lower())
+        self.assertIn("format", self.query("code_actions", "missing.ts", symbol="format", query="1"))
+        self.files.call_tool("read_file", {"path": "missing.ts"})
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.query("code_actions", "missing.ts", symbol="format", query="1", apply=True)
+        self.assertIn("import", missing.read_text())
+        self.assertIn("No diagnostics.", self.query("diagnostics", "missing.ts"))
+
+    @unittest.skipUnless(shutil.which("pyright-langserver"), "Pyright not installed")
+    def test_pyright_push_diagnostics_refresh_when_an_open_dependency_changes(self):
+        os.environ["CONCH_LSP_PYTHON"] = shutil.which("pyright-langserver")
+        self.query("diagnostics", "lib.py")
+        self.assertIn("No diagnostics.", self.query("diagnostics", "app.py"))
+        self.lib.write_text("def other(): pass\n")
+        self.assertIn("greet", self.query("diagnostics", "app.py"))
+        self.lib.write_text("def greet(value: str): return value\n")
+        self.assertIn("No diagnostics.", self.query("diagnostics", "app.py"))
 
     @unittest.skipUnless(shutil.which("pyright-langserver"), "Pyright not installed")
     def test_pyright_cross_file_rename_and_guards(self):
@@ -197,7 +319,9 @@ class CodeIntelTests(unittest.TestCase):
         self.files.bind_permissions(PermissionState())
         self.files.set_policy(LocalShellPolicy(interactive=False))
         with contextlib.redirect_stdout(io.StringIO()):
-            self.assertIn("0/2", self.query("rename", apply=True, error=True, **args))
+            self.query("rename", apply=True, error=True, **args)
+        self.assertIn("def greet", self.lib.read_text())
+        self.assertIn("from lib import greet", self.app.read_text())
         self.files.bind_permissions(PermissionState(permission_mode="yolo"))
         self.query("rename", **args)
         edits = []
@@ -205,7 +329,7 @@ class CodeIntelTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             result = self.client.call_tool("code_intel", {"action": "rename", "path": "lib.py", "apply": True, **args})
         self.assertEqual(set(result["changed_paths"]), {str(self.app), str(self.lib)})
-        self.assertEqual(len(edits), 2)
+        self.assertEqual(len(edits), 1)
         self.assertIn(b"def welcome(value: str):\r\n", self.lib.read_bytes())
         self.assertIn('"𝄞" + welcome("world")', self.app.read_text())
         self.assertIn("from lib import welcome", self.app.read_text())

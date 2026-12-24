@@ -140,6 +140,17 @@ class TestConversationCapture(CaptureCase):
         conversation.save()
         return conversation
 
+    def test_cell_source_is_not_captured_as_a_shell_command(self):
+        conversation = self.make_conversation([
+            {"role": "user", "content": "calculate"},
+            {"role": "assistant", "tool_calls": [{"function": {
+                "name": "local_shell", "arguments": {"interpreter": "python", "command": "x = 42"},
+            }}]},
+        ])
+        block = capture_from_conversation(conversation)["block"]
+        self.assertIn("interpreter cell", block)
+        self.assertNotIn("x = 42", block)
+
     def test_trace_extracts_commands_and_tools(self):
         conversation = self.make_conversation([
             {"role": "user", "content": "deploy the api"},

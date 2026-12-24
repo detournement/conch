@@ -187,6 +187,8 @@ class RemoteShellClient(LocalShellClient):
         self._sender = sender
 
     def call_tool(self, name: str, arguments: dict) -> dict:
+        if "interpreter" in arguments or "reset" in arguments:
+            return self._text("Refused: interpreters are not available in remote channel sessions.")
         cmd = (arguments.get("command") or "").strip()
         timeout = int(arguments.get("timeout", 60))
         if not cmd:

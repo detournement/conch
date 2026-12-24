@@ -38,36 +38,19 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from conch.capabilities import probe_request, probe_result  # noqa: E402
 from conch.providers import (  # noqa: E402
     DEFAULT_API_KEY_ENVS,
     DEFAULT_CHAT_MODEL_BY_PROVIDER,
     KNOWN_MODELS,
-    _bedrock_body,
-    _openrouter_body,
     anthropic_forced_tool_choice_supported,
-    build_openai_chat_request_body,
     get_bedrock_base_url,
 )
 
 CLOUD_PROVIDERS = ["cerebras", "bedrock", "openrouter", "openai", "anthropic"]
-PROBE_TOOL = "conch_probe"
 PROBE_TIMEOUT = 20.0
 LIST_TIMEOUT = 10.0
 INTER_PROBE_DELAY = 0.5
-
-PROBE_TOOL_SCHEMA = {
-    "name": PROBE_TOOL,
-    "description": "Verify native tool-call support.",
-    "parameters": {
-        "type": "object",
-        "properties": {"token": {"type": "string", "enum": ["conch-ok"]}},
-        "required": ["token"],
-        "additionalProperties": False,
-    },
-}
-PROBE_USER_MSG = (
-    "Call conch_probe with token conch-ok. Do not answer in text."
-)
 
 
 def _key_for(provider: str) -> str:
@@ -135,74 +118,17 @@ def list_models(provider: str) -> "list[str] | None":
 
 
 def _probe_body(provider: str, model: str) -> "tuple[str, dict, dict]":
-    """Return (url, headers, body) for one forced-tool-call probe."""
-    if provider == "anthropic":
-        return (
-            "https://api.anthropic.com/v1/messages",
-            {
-                "x-api-key": _key_for(provider),
-                "anthropic-version": "2023-06-01",
-            },
-            {
-                "model": model,
-                # Adaptive-thinking models (Opus 5.5 family) may spend
-                # tokens thinking before the tool call; 64 is enough for
-                # forced-choice models but starves them.
-                "max_tokens": (
-                    64 if anthropic_forced_tool_choice_supported(model) else 512
-                ),
-                "messages": [{"role": "user", "content": PROBE_USER_MSG}],
-                "tools": [
-                    {
-                        "name": PROBE_TOOL,
-                        "description": PROBE_TOOL_SCHEMA["description"],
-                        "input_schema": PROBE_TOOL_SCHEMA["parameters"],
-                    }
-                ],
-                # Opus 5.5 / Fable 5.1 reject forced tool_choice ("tool" and
-                # "any" both 400, verified live 2026-09-23); "auto" plus the
-                # strict tool_use extraction below keeps the probe honest.
-                "tool_choice": (
-                    {"type": "tool", "name": PROBE_TOOL}
-                    if anthropic_forced_tool_choice_supported(model)
-                    else {"type": "auto"}
-                ),
-            },
-        )
-    urls = {
-        "openai": "https://api.openai.com/v1/chat/completions",
-        "cerebras": "https://api.cerebras.ai/v1/chat/completions",
-        "openrouter": "https://openrouter.ai/api/v1/chat/completions",
-        "bedrock": f"{get_bedrock_base_url()}/chat/completions",
+    path, body = probe_request(provider, model)
+    roots = {
+        "openai": "https://api.openai.com/v1",
+        "anthropic": "https://api.anthropic.com/v1",
+        "cerebras": "https://api.cerebras.ai/v1",
+        "openrouter": "https://openrouter.ai/api/v1",
+        "bedrock": get_bedrock_base_url(),
     }
-    messages = [{"role": "user", "content": PROBE_USER_MSG}]
-    tools = [{"type": "function", "function": PROBE_TOOL_SCHEMA}]
-    if provider == "openai":
-        # Mirror conch's real request builder so quirks it handles
-        # (o-series params, gpt-5.6 reasoning_effort) are exercised.
-        # 2048 leaves room for reasoning tokens while capping spend.
-        body = build_openai_chat_request_body(
-            model, messages, temperature=0,
-            max_completion_tokens=2048, tools=tools,
-        )
-    elif provider in ("openrouter", "bedrock"):
-        builder = _openrouter_body if provider == "openrouter" else _bedrock_body
-        body = builder({"chat_model": model}, messages, tools)
-        body["max_tokens"] = min(1024, body["max_tokens"])
-    else:
-        body = {
-            "model": model,
-            "messages": messages,
-            "tools": tools,
-            "temperature": 0,
-            # Thinking models (kimi-k2-thinking) burn tokens before the
-            # tool call; too small a cap yields false "no tool call".
-            "max_tokens": 4096,
-        }
-    # One tool offered → "required" is forced and broadly compatible.
-    body["tool_choice"] = ("auto" if provider == "openrouter"
-                           and not anthropic_forced_tool_choice_supported(model) else "required")
-    return urls[provider], _bearer(provider), body
+    headers = ({"x-api-key": _key_for(provider), "anthropic-version": "2023-06-01"}
+               if provider == "anthropic" else _bearer(provider))
+    return roots[provider] + path, headers, body
 
 
 def _anthropic_choice_mode(model: str) -> str:
@@ -210,40 +136,6 @@ def _anthropic_choice_mode(model: str) -> str:
     Opus 5.5 / Fable 5.1 reject forced choice, so they are tools-verified
     through {"type":"auto"} plus strict tool_use extraction."""
     return "forced" if anthropic_forced_tool_choice_supported(model) else "auto"
-
-
-def _extract_tool_ok(provider: str, payload: dict) -> "tuple[bool, str]":
-    if provider == "anthropic":
-        # A policy refusal (stop_reason=refusal, e.g. category "cyber") is a
-        # distinct outcome from a model that simply didn't call the tool;
-        # report it as such so the audit never files it under "no tool call".
-        if payload.get("stop_reason") == "refusal":
-            details = payload.get("stop_details") or {}
-            category = details.get("category")
-            explanation = (details.get("explanation") or "").split(". ", 1)[0].strip()
-            tag = f"refused ({category})" if category else "refused"
-            return False, f"{tag}: {explanation}" if explanation else tag
-        for block in payload.get("content") or []:
-            if block.get("type") == "tool_use" and block.get("name") == PROBE_TOOL:
-                if block.get("input") == {"token": "conch-ok"}:
-                    return True, ""
-                return False, "tool called (arguments differ)"
-        return False, "no native tool_use block returned"
-    message = (payload.get("choices") or [{}])[0].get("message", {})
-    for call in message.get("tool_calls") or []:
-        fn = call.get("function", {}) if isinstance(call, dict) else {}
-        if fn.get("name") != PROBE_TOOL:
-            continue
-        arguments = fn.get("arguments")
-        if isinstance(arguments, str):
-            try:
-                arguments = json.loads(arguments)
-            except json.JSONDecodeError:
-                arguments = None
-        if arguments == {"token": "conch-ok"}:
-            return True, ""
-        return False, "tool called (arguments differ)"
-    return False, "no native tool call returned"
 
 
 def _http_error_detail(exc: urllib.error.HTTPError) -> str:
@@ -264,7 +156,7 @@ def probe_model(provider: str, model: str) -> "tuple[bool, str]":
     for attempt in range(2):
         try:
             payload = _post_json(url, headers, body, PROBE_TIMEOUT)
-            return _extract_tool_ok(provider, payload)
+            return probe_result("/" + url.rsplit("/", 1)[-1], payload)
         except urllib.error.HTTPError as exc:
             last_reason = _http_error_detail(exc)
             if exc.code in (429, 500, 502, 503, 504) and attempt == 0:

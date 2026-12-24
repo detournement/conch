@@ -9,6 +9,21 @@ Releases before 0.6.0 predate this changelog.
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-24
+
+### Added
+
+- Comparative Conch, Pi and OMP repository benchmark with isolated grading.
+- Hashed line anchors, declaration edits, unified and apply-patch updates,
+  multi-file approvals and rollback for failed writes.
+- Reusable language servers and indexes, hover, type definitions,
+  implementations, code actions and import organization.
+- Explicitly approved, session-local Python and JavaScript cells.
+- OpenAI Responses support for chat, streaming and ask mode, plus opt-in
+  cloud model discovery and native tool checks.
+- Opt-in Docker verification for affected tests with bounded repair attempts.
+  See [the roadmap](PLAN.md) for goals and evaluation criteria.
+
 ## [1.0.9] - 2026-12-24
 
 ### Changed
@@ -949,6 +964,7 @@ Releases before 0.6.0 predate this changelog.
   values in place of private deployment identifiers, and the live-test org
   id is now supplied by the environment rather than a hardcoded default.
 
+[1.1.0]: https://github.com/detournement/conch/releases/tag/v1.1.0
 [1.0.9]: https://github.com/detournement/conch/releases/tag/v1.0.9
 [1.0.8]: https://github.com/detournement/conch/releases/tag/v1.0.8
 [1.0.7]: https://github.com/detournement/conch/releases/tag/v1.0.7

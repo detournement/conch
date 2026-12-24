@@ -3,9 +3,8 @@
 
 Why dedicated tools instead of ``cat`` / heredocs / ``sed -i`` through
 local_shell: the operator approves a *diff* of exactly what will change
-(not an opaque shell one-liner), edits are exact-substring replacements
-that fail loudly instead of silently mangling a file, writes are atomic
-and keep the file's mode and line endings, and reads come back numbered,
+(not an opaque shell one-liner), edits reject stale or ambiguous targets,
+writes are atomic and keep the file's mode and line endings, and reads come back numbered,
 bounded, and credential-redacted.
 
 All five tools are served by one :class:`FileToolsClient` (group
@@ -46,6 +45,9 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .approvals import in_scope, preview
+from .policy import evaluate_required_policy
+from .text_edits import edit_text, hashline
+from .text_patch import parse_patch, patch_requires_write as patch_requires_write
 from .tooling import LocalShellPolicy, PermissionState, default_permissions
 
 READ_DEFAULT_LIMIT = 2000
@@ -89,6 +91,10 @@ READ_FILE_TOOL = {
                     "type": "integer",
                     "description": "Maximum lines to return (default 2000)",
                 },
+                "hashline": {
+                    "type": "boolean",
+                    "description": "Prefix lines with line:hash anchors for edit_file.",
+                },
             },
             "required": ["path"],
             "additionalProperties": False,
@@ -96,38 +102,46 @@ READ_FILE_TOOL = {
     },
 }
 
+_EDIT_FIELDS = {
+    "path": {"type": "string"},
+    "old_string": {"type": "string", "description": "Exact, unique text to replace"},
+    "replace_all": {"type": "boolean", "description": "Replace all old_string matches"},
+    "anchor": {"type": "string", "description": "line:hash from read_file(hashline=true); replace whole line"},
+    "end_anchor": {"type": "string", "description": "Optional inclusive last line:hash"},
+    "symbol": {"type": "string", "description": "Python/JS/TS declaration name (JS/TS requires Tree-sitter)"},
+    "line": {"type": "integer", "description": "1-based declaration line to disambiguate symbol"},
+    "new_string": {"type": "string", "description": "Replacement; empty to delete. For symbol, supply the complete "
+                   "declaration starting at its keyword, preserving indentation on subsequent lines."},
+}
+
 EDIT_FILE_TOOL = {
     "type": "function",
     "function": {
         "name": "edit_file",
         "description": (
-            "Change an existing UTF-8 text file by replacing an exact "
-            "substring. old_string must match the file exactly (including "
-            "indentation) and be unique unless replace_all is true; include "
-            "surrounding lines to make it unique. The file must have been "
-            "read with read_file in this session and not changed on disk "
-            "since (otherwise the edit is refused: read it again). Use this "
-            "instead of sed -i, perl -pi, or "
-            "rewriting the file through the shell. " + _HOST_PATHS
+            "Edit UTF-8 files. Read each existing file with read_file first. Use path + new_string "
+            "with exactly one selector: old_string (exact), anchor (whole lines), or symbol (AST). "
+            "Alternatively send ONLY edits or ONLY patch for one transaction: cwd-relative paths, "
+            "no traversal, symlinks or .git. Targets must still match. " + _HOST_PATHS
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "File path"},
-                "old_string": {
-                    "type": "string",
-                    "description": "Exact text to replace",
+                **_EDIT_FIELDS,
+                "edits": {
+                    "type": "array",
+                    "description": "Non-overlapping replacements against the original files.",
+                    "items": {"type": "object", "properties": _EDIT_FIELDS,
+                              "required": ["path", "new_string"], "additionalProperties": False},
                 },
-                "new_string": {
+                "patch": {
                     "type": "string",
-                    "description": "Replacement text",
-                },
-                "replace_all": {
-                    "type": "boolean",
-                    "description": "Replace every occurrence (default false)",
+                    "description": "Unified diff (---/+++ and @@ ranges) or *** Begin Patch / "
+                                   "*** Update File: or *** Add File: / *** End Patch. Additions "
+                                   "require write_file. No deletion or move.",
                 },
             },
-            "required": ["path", "old_string", "new_string"],
+            "required": [],
             "additionalProperties": False,
         },
     },
@@ -377,7 +391,7 @@ def _visible(text: str, limit: int = 0) -> str:
 
 def _atomic_write(path: str, data: bytes, mode: Optional[int]) -> None:
     """Write *data* to *path* via a temp file in the same directory and
-    ``os.replace`` — readers see the old or the new file, never a torn
+    atomic replace (or exclusive link for a new file) — readers never see a torn
     one. *mode* (the replaced file's permission bits) is restored; a new
     file gets the usual umask-filtered 0666."""
     directory = os.path.dirname(path) or "."
@@ -385,7 +399,8 @@ def _atomic_write(path: str, data: bytes, mode: Optional[int]) -> None:
     while True:
         tmp = os.path.join(directory, f".{base}.{os.urandom(4).hex()}.conch-tmp")
         try:
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                         0o666 if mode is None else 0o600)
             break
         except FileExistsError:
             continue
@@ -393,10 +408,17 @@ def _atomic_write(path: str, data: bytes, mode: Optional[int]) -> None:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
             handle.flush()
+            if mode is not None:
+                os.fchmod(handle.fileno(), mode)
             os.fsync(handle.fileno())
-        if mode is not None:
-            os.chmod(tmp, mode)
-        os.replace(tmp, path)
+        if os.path.realpath(path) != path:
+            raise ValueError("Target changed during write.")
+        if mode is None:
+            # Unlike replace, link cannot clobber a file created during approval.
+            os.link(tmp, path)
+            os.unlink(tmp)
+        else:
+            os.replace(tmp, path)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -416,9 +438,80 @@ def _decode_text(data: bytes) -> Optional[str]:
         return None
 
 
-def _uses_crlf(text: str) -> bool:
-    """True when every line ending is CRLF (mixed files are edited raw)."""
-    return "\r\n" in text and "\n" not in text.replace("\r\n", "")
+# Keep the final revalidation/write/rollback phase indivisible across clients.
+_EDIT_LOCK = threading.RLock()
+
+
+@dataclasses.dataclass
+class _Change:
+    path: str
+    target: str
+    shown: str
+    original: Optional[bytes]
+    updated: bytes
+    mode: Optional[int]
+    summary: str
+    diff: List[str]
+
+    def validate(self, expected: Optional[bytes]) -> None:
+        if os.path.realpath(self.path) != self.target or os.path.realpath(self.target) != self.target:
+            raise ValueError(f"{self.shown}: edit target changed during approval.")
+        if expected is None:
+            if os.path.lexists(self.target):
+                raise ValueError(f"{self.shown} appeared during approval.")
+            return
+        info = os.stat(self.target)
+        if (not _stat.S_ISREG(info.st_mode)
+                or self.mode is not None and _stat.S_IMODE(info.st_mode) != self.mode
+                or Path(self.target).read_bytes() != expected):
+            raise ValueError(f"{self.shown} changed while the edit awaited approval; read_file again.")
+
+
+def _commit_changes(changes: List[_Change]) -> None:
+    """Replace one file at a time; restore only our own writes on failure."""
+    applied = []
+    created_dirs = []
+    try:
+        for change in changes:
+            change.validate(change.original)
+        for change in changes:
+            if change.original is None:
+                missing = []
+                for folder in Path(change.target).parents:
+                    if folder.exists():
+                        if not folder.is_dir():
+                            raise ValueError(f"{change.shown}: parent is not a directory.")
+                        break
+                    missing.append(folder)
+                for folder in reversed(missing):
+                    folder.mkdir()
+                    created_dirs.append(folder)
+            if len(changes) > 1 or change.original is None:
+                change.validate(change.original)
+            _atomic_write(change.target, change.updated, change.mode)
+            applied.append(change)
+    except BaseException as exc:
+        failures = []
+        for change in reversed(applied):
+            try:
+                change.validate(change.updated)
+                if change.original is None:
+                    os.unlink(change.target)
+                else:
+                    _atomic_write(change.target, change.original, change.mode)
+            except (OSError, ValueError):
+                failures.append(change.shown)
+        for folder in reversed(created_dirs):
+            try:
+                folder.rmdir()
+            except OSError:
+                # Never remove contents someone else left behind.
+                failures.append(str(folder))
+        if failures:
+            raise ValueError("Incomplete rollback; inspect: " + ", ".join(failures)) from exc
+        if applied and isinstance(exc, (OSError, ValueError)):
+            raise ValueError(f"{exc} Earlier changes rolled back.") from exc
+        raise
 
 
 def _diff(old: str, new: str, fromfile: str, tofile: str) -> Tuple[List[str], int, int]:
@@ -715,7 +808,7 @@ class FileToolsClient:
                 return self._text(
                     f"Error: {name} failed: {exc.strerror or exc}", error=True
                 )
-        if not raw:
+        if not raw and name != "edit_file":
             return self._text("Error: path is required.", error=True)
         try:
             if name == "read_file":
@@ -729,6 +822,8 @@ class FileToolsClient:
                 "Error: the text contains characters that cannot be encoded "
                 "as UTF-8 (lone surrogates); nothing was written.", error=True,
             )
+        except ValueError as exc:
+            return self._text(f"Error: {exc}", error=True)
         except OSError as exc:
             shown = self._shown(self._resolve(raw))
             return self._text(
@@ -811,7 +906,8 @@ class FileToolsClient:
                     )
                 # Unpadded: the tool loop strips result text, which would
                 # leave only the first row's padding missing.
-                numbered.append(f"{line_no}\t{line}")
+                label = hashline(line_no, raw_line) if arguments.get("hashline") else line_no
+                numbered.append(f"{label}\t{line}")
         # Any successful read (partial ones included) counts for
         # read-before-edit.
         self._remember(target)
@@ -869,96 +965,161 @@ class FileToolsClient:
 
     # -- edit_file / write_file ---------------------------------------------
 
+    def _batch_path(self, name: str) -> str:
+        if (not isinstance(name, str) or not name or not name.isprintable()
+                or name.startswith("~") or "\\" in name or ":" in name
+                or any(part.casefold() in ("", ".", "..", ".git") for part in name.split("/"))):
+            raise ValueError("Use ordinary cwd-relative paths without traversal or .git.")
+        root = os.path.realpath(self.cwd)
+        path = os.path.join(root, name)
+        if os.path.realpath(path) != path or not _within(path, root):
+            raise ValueError("Batch targets must be inside cwd without symlinks.")
+        return path
+
     def _edit(self, raw: str, arguments: dict) -> dict:
-        old_string = arguments.get("old_string")
-        new_string = arguments.get("new_string")
-        if not isinstance(old_string, str) or not isinstance(new_string, str):
-            return self._text(
-                "Error: old_string and new_string must be strings.", error=True
-            )
-        replace_all = bool(arguments.get("replace_all") or False)
-        path = self._resolve(raw)
-        shown = self._shown(path)
-        if not old_string:
-            return self._text(
-                "Error: old_string is empty; use write_file to create or "
-                "replace a whole file.", error=True,
-            )
-        if old_string == new_string:
-            return self._text(
-                "Error: old_string and new_string are identical; nothing to change.",
-                error=True,
-            )
-        if not os.path.exists(path):
-            return self._text(
-                f"Error: {shown} does not exist; use write_file to create it.",
-                error=True,
-            )
-        if not os.path.isfile(path):
-            return self._text(f"Error: {shown} is not a regular file.", error=True)
+        if "patch" in arguments:
+            if arguments.keys() != {"patch"}:
+                raise ValueError("Supply patch alone, without path or other edit fields.")
+            changes = [self._prepare_edit(self._batch_path(file.path), patch=file)
+                       for file in parse_patch(arguments["patch"])]
+        elif "edits" in arguments:
+            edits = arguments["edits"]
+            if arguments.keys() != {"edits"} or not isinstance(edits, list) or not edits:
+                raise ValueError("Supply a non-empty edits array alone, without path or other fields.")
+            grouped = {}
+            for edit in edits:
+                if not isinstance(edit, dict):
+                    raise ValueError("Each edit must be an object.")
+                grouped.setdefault(self._batch_path(edit.get("path")), []).append(edit)
+            changes = [self._prepare_edit(path, edits=group) for path, group in grouped.items()]
+        else:
+            if not raw:
+                raise ValueError("path is required.")
+            changes = [self._prepare_edit(self._resolve(raw), edits=[arguments], single=True)]
+        return self._apply_changes(changes)
+
+    def apply_edits(self, changes: List[Tuple[Path, str, str]]) -> dict:
+        """Apply a refactor against exact original contents, with one undo checkpoint."""
+        try:
+            root = Path(self.cwd).resolve()
+            plans = []
+            for path, original, updated in changes:
+                if (not isinstance(path, Path) or not path.is_absolute() or not path.is_relative_to(root)
+                        or not isinstance(original, str) or not isinstance(updated, str)):
+                    raise ValueError("Expected absolute paths inside cwd and UTF-8 text changes.")
+                target = self._batch_path(path.relative_to(root).as_posix())
+                plans.append(self._prepare_edit(target, replacement=(original, updated)))
+            return self._apply_changes(plans)
+        except (OSError, ValueError) as exc:
+            return self._text(f"Error: {exc}", error=True)
+
+    def _prepare_edit(self, path, *, edits=None, patch=None, replacement=None, single=False):
         target = os.path.realpath(path)
-        with open(target, "rb") as handle:
-            original = handle.read()
-        text = _decode_text(original)
-        if text is None:
-            return self._text(
-                f"Error: {shown} is not UTF-8 text; edit_file only changes "
-                "UTF-8 files.", error=True,
-            )
-        stale = self._unread_error(target, shown, original, "edit")
-        if stale:
-            return self._text(stale, error=True)
-        crlf = _uses_crlf(text)
-        working = text.replace("\r\n", "\n") if crlf else text
-        old_n = old_string.replace("\r\n", "\n") if crlf else old_string
-        new_n = new_string.replace("\r\n", "\n") if crlf else new_string
-        count = working.count(old_n)
-        if count == 0:
-            hint = (
-                " old_string contains a redaction marker: the file holds a "
-                "credential there that you were never shown; edit around it."
-                if REDACTION_MARKER in old_string else ""
-            )
-            return self._text(
-                f"Error: old_string was not found in {shown}. Read the file "
-                "with read_file and copy the exact text (including "
-                f"whitespace and indentation).{hint}", error=True,
-            )
-        if count > 1 and not replace_all:
-            return self._text(
-                f"Error: old_string matches {count} places in {shown}. Include "
-                "more surrounding context to make it unique, or set "
-                "replace_all to true to change every occurrence.", error=True,
-            )
-        updated = (
-            working.replace(old_n, new_n) if replace_all
-            else working.replace(old_n, new_n, 1)
-        )
-        if crlf:
-            updated = updated.replace("\n", "\r\n")
-        lines, added, removed = _diff(text, updated, *_diff_names(shown))
-        refusal = self._approve_change("Edit", shown, path, lines, target=target)
-        if refusal:
-            return self._text(refusal)
-        if os.path.realpath(path) != target:
-            return self._text("Refused: edit target changed during approval.", error=True)
-        with open(target, "rb") as handle:
-            if handle.read() != original:
-                return self._text(
-                    f"Error: {shown} changed while the edit awaited approval; "
-                    "nothing was written. Read it again and retry.", error=True,
-                )
-        mode = _stat.S_IMODE(os.stat(target).st_mode)
-        self._fire_before_run(f"edit {shown}")
-        if os.path.realpath(target) != target:
-            return self._text("Refused: edit target changed before execution.", error=True)
-        written = updated.encode("utf-8")
-        _atomic_write(target, written, mode)
-        self._remember(target, written)
-        summary = f"Edited {shown} (+{added} \u2212{removed} lines)"
-        if replace_all and count > 1:
+        if not single and target != path:
+            raise ValueError("Batch target changed or contains a symlink.")
+        shown = self._shown(path)
+        create = patch is not None and patch.create
+        original = mode = None
+        text = ""
+        if create:
+            if os.path.lexists(path):
+                raise ValueError(f"{shown} already exists; use an update.")
+            for parent in Path(target).parents:
+                if parent.exists():
+                    if not parent.is_dir():
+                        raise ValueError(f"{shown}: parent is not a directory.")
+                    break
+        else:
+            if not os.path.exists(path):
+                raise ValueError(f"{shown} does not exist; use write_file to create it.")
+            if not os.path.isfile(path):
+                raise ValueError(f"{shown} is not a regular file.")
+            with open(target, "rb") as handle:
+                mode = _stat.S_IMODE(os.fstat(handle.fileno()).st_mode)
+                original = handle.read()
+            text = _decode_text(original)
+            if text is None:
+                raise ValueError(f"{shown} is not UTF-8 text; edit_file only changes UTF-8 files.")
+            stale = self._unread_error(target, shown, original, "edit")
+            if stale:
+                raise ValueError(stale.removeprefix("Error: "))
+
+        count = 1
+        if patch is not None:
+            updated = patch.apply(text)
+            data = updated.encode()
+        elif replacement is not None:
+            expected, updated = replacement
+            if text != expected:
+                raise ValueError(f"{shown} changed since preview; read_file again.")
+            if "\r\n" in text and "\n" not in text.replace("\r\n", ""):
+                updated = updated.replace("\r\n", "\n").replace("\n", "\r\n")
+            data = updated.encode()
+        else:
+            data, count = edit_text(original, edits, shown, REDACTION_MARKER)
+            updated = data.decode()
+        if b"\x00" in data:
+            raise ValueError("edit_file only writes UTF-8 text without NUL bytes.")
+        if data == original:
+            raise ValueError(f"No change to {shown}.")
+
+        # Each effective destination must independently pass the same policy
+        # as a direct edit, including paths introduced by a patch or refactor.
+        for destination in dict.fromkeys((path, target)):
+            edit = {"path": destination, "old_string": text, "new_string": updated}
+            requests = [("edit_file", edit)]
+            if create:
+                requests.append(("write_file", {"path": destination, "content": updated}))
+            for tool, arguments in requests:
+                decision = evaluate_required_policy("pre_tool_use", {"tool": tool, "arguments": arguments})
+                if not decision.allowed:
+                    raise ValueError(f"{shown}: denied by required {tool} policy.")
+                if not single and self._config and self._config.get("hook_pre_tool_use"):
+                    from .tooling import run_hook
+
+                    allowed, rewrite = run_hook("pre_tool_use", {"tool": tool, "arguments": arguments},
+                                                self._config)
+                    if not allowed or rewrite:
+                        raise ValueError(f"{shown}: {tool} hook vetoed or rewrote a transaction target.")
+        before, after = _diff_names(shown)
+        lines, added, removed = _diff(text, updated, "/dev/null" if create else before, after)
+        action = "Created" if create else "Edited"
+        summary = f"{action} {shown} (+{added} \u2212{removed} lines)"
+        if count > 1:
             summary += f", {count} replacements"
-        return self._changed(summary, target)
+        return _Change(path, target, shown, original, data, mode, summary, lines)
+
+    def _apply_changes(self, changes: List[_Change]) -> dict:
+        if not changes:
+            raise ValueError("No edits supplied.")
+        targets = [change.target for change in changes]
+        unique = set(targets)
+        if len(unique) != len(targets):
+            raise ValueError("Duplicate file target; combine hunks for each file.")
+        if len(changes) > 1:
+            for change in changes:
+                if change.original is None and any(str(p) in unique for p in Path(change.target).parents):
+                    raise ValueError("A patch cannot create both a file and its descendants.")
+        for change in changes:
+            if os.path.realpath(change.path) != change.target:
+                raise ValueError("Edit target changed before approval.")
+            verb = "Create" if change.original is None else "Edit"
+            refusal = self._approve_change(verb, change.shown, change.path, change.diff, target=change.target)
+            if refusal:
+                return self._text(refusal, error=True)
+        with _EDIT_LOCK:
+            if self._before_run is not None:
+                for change in changes:
+                    change.validate(change.original)
+                self._fire_before_run("edit " + ", ".join(c.shown for c in changes))
+            _commit_changes(changes)
+            for change in changes:
+                self._remember(change.target, change.updated)
+        result = self._text(self._cap("\n".join(c.summary for c in changes)))
+        result["changed_paths"] = targets
+        if len(targets) == 1:
+            result["changed_path"] = targets[0]
+        return result
 
     def _write(self, raw: str, arguments: dict) -> dict:
         content = arguments.get("content")
@@ -1010,28 +1171,14 @@ class FileToolsClient:
                 f"Error: {shown} appeared while the write awaited approval; "
                 "nothing was written.", error=True,
             )
-        self._fire_before_run(f"write {shown}")
-        if os.path.realpath(target) != target:
-            return self._text("Refused: write target changed before execution.", error=True)
-        parent = os.path.dirname(target)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
         written = content.encode("utf-8")
-        _atomic_write(target, written, mode)
-        target = os.path.realpath(target)
-        self._remember(target, written)
-        if exists:
-            return self._changed(
-                f"Overwrote {shown} (+{added} \u2212{removed} lines)", target
-            )
-        return self._changed(
-            f"Created {shown} ({len(content.splitlines())} lines)", target
-        )
-
-    def _changed(self, summary: str, target: str) -> dict:
-        """A successful edit/write result. ``changed_path`` tells the agent
-        loop which file to run ``post_edit_check`` on; it never reaches
-        the model."""
+        summary = (f"Overwrote {shown} (+{added} \u2212{removed} lines)" if exists
+                   else f"Created {shown} ({len(content.splitlines())} lines)")
+        change = _Change(path, target, shown, original, written, mode, summary, lines)
+        with _EDIT_LOCK:
+            self._fire_before_run(f"write {shown}")
+            _commit_changes([change])
+            self._remember(target, written)
         result = self._text(summary)
         result["changed_path"] = target
         return result

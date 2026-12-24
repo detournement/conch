@@ -1,0 +1,158 @@
+{
+  "mode": "live",
+  "repository": "https://github.com/detournement/conch",
+  "revision": "06a4adcd5dee14c2576da54ffb44ceccfb0100e7",
+  "image": "sha256:a6458577c0c86ed0e4928e0991f319af577941e27922f74479b1d2ae0cd4d68f",
+  "provider": "openrouter",
+  "model": "openai/gpt-4.1-nano",
+  "limits": {
+    "calls": 4,
+    "seconds": 25,
+    "output_tokens": 768,
+    "input_bytes": 65536,
+    "max_price": {
+      "prompt": 0.1,
+      "completion": 0.4,
+      "request": 0
+    }
+  },
+  "rows": [
+    {
+      "task": "theme-aliases",
+      "agent": "conch",
+      "status": "passed",
+      "interventions": 0,
+      "verified": true,
+      "source_sha256": "adfcc45cdbd6da36370e812fd432ccba506ffb048878f65275b5a49fcad1c121",
+      "agent_seconds": 6.745,
+      "candidate_sha256": "d2264f9e803b53b33486eeccb2cf2903f31e62a7378b634274ed901f1ae4f0c3",
+      "elapsed_seconds": 7.062,
+      "calls": 3,
+      "tool_requests": 3,
+      "observed_models": [
+        "openai/gpt-4.1-nano"
+      ],
+      "cost_usd": 0.00035016
+    },
+    {
+      "task": "theme-aliases",
+      "agent": "pi",
+      "status": "failed",
+      "interventions": 0,
+      "verified": false,
+      "source_sha256": "adfcc45cdbd6da36370e812fd432ccba506ffb048878f65275b5a49fcad1c121",
+      "agent_seconds": 4.544,
+      "candidate_sha256": "3e9680f72eb32cd74c115579caec2c976e99d138c973f3ce534d9e5943adfb6e",
+      "elapsed_seconds": 4.876,
+      "calls": 3,
+      "tool_requests": 4,
+      "observed_models": [
+        "openai/gpt-4.1-nano"
+      ],
+      "cost_usd": 0.00053122
+    },
+    {
+      "task": "theme-aliases",
+      "agent": "omp",
+      "status": "invalid_submission",
+      "interventions": 0,
+      "verified": false,
+      "source_sha256": "adfcc45cdbd6da36370e812fd432ccba506ffb048878f65275b5a49fcad1c121",
+      "agent_seconds": 11.394,
+      "candidate_sha256": "de27b43be69ea993fdd6a911b406f91b8d35f0aa2319776fc2dcfa87a390af7d",
+      "elapsed_seconds": 11.585,
+      "calls": 4,
+      "tool_requests": 4,
+      "observed_models": [
+        "openai/gpt-4.1-nano"
+      ],
+      "cost_usd": 0.00107186
+    },
+    {
+      "task": "routing-samples",
+      "agent": "conch",
+      "status": "passed",
+      "interventions": 0,
+      "verified": true,
+      "source_sha256": "efa15b0808d563ac39b86fcfda039e791eefc5258ac0deaa4d6ad7da1973cc4e",
+      "agent_seconds": 5.992,
+      "candidate_sha256": "5a4df26b09f6bf8e42397ab45b6a636e5c04adf90534348b38fbdc356c277612",
+      "elapsed_seconds": 6.171,
+      "calls": 4,
+      "tool_requests": 4,
+      "observed_models": [
+        "openai/gpt-4.1-nano"
+      ],
+      "cost_usd": 0.00042456
+    },
+    {
+      "task": "routing-samples",
+      "agent": "pi",
+      "status": "failed",
+      "interventions": 0,
+      "verified": false,
+      "source_sha256": "efa15b0808d563ac39b86fcfda039e791eefc5258ac0deaa4d6ad7da1973cc4e",
+      "termination": "call_budget",
+      "agent_seconds": 5.107,
+      "reason": "unchanged",
+      "elapsed_seconds": 5.107,
+      "calls": 4,
+      "tool_requests": 5,
+      "observed_models": [
+        "openai/gpt-4.1-nano"
+      ],
+      "cost_usd": 0.00040596
+    },
+    {
+      "task": "routing-samples",
+      "agent": "omp",
+      "status": "failed",
+      "interventions": 0,
+      "verified": false,
+      "source_sha256": "efa15b0808d563ac39b86fcfda039e791eefc5258ac0deaa4d6ad7da1973cc4e",
+      "termination": "call_budget",
+      "agent_seconds": 11.346,
+      "reason": "unchanged",
+      "elapsed_seconds": 11.346,
+      "calls": 4,
+      "tool_requests": 5,
+      "observed_models": [
+        "openai/gpt-4.1-nano"
+      ],
+      "cost_usd": 0.00135076
+    }
+  ],
+  "versions": {
+    "conch": "1.0.9",
+    "pi": "1.11.0",
+    "omp": "19.8.14",
+    "conch_revision": "06a4adcd5dee14c2576da54ffb44ceccfb0100e7"
+  },
+  "controls": {
+    "theme-aliases": {
+      "original": "failed",
+      "reference": "passed"
+    },
+    "routing-samples": {
+      "original": "failed",
+      "reference": "passed"
+    }
+  },
+  "summary": {
+    "conch": {
+      "verified": 2,
+      "attempts": 2,
+      "cost_usd": 0.00077472
+    },
+    "pi": {
+      "verified": 0,
+      "attempts": 2,
+      "cost_usd": 0.00093718
+    },
+    "omp": {
+      "verified": 0,
+      "attempts": 2,
+      "cost_usd": 0.00242262
+    }
+  }
+}

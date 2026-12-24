@@ -128,6 +128,16 @@ api_key_env=
 #chat_model=moonshotai/kimi-k3
 #api_key_env=OPENROUTER_API_KEY
 
+# --- Cloud model discovery and direct OpenAI ---------------------------------
+# opt-in: /models fetches metadata only from providers with a configured key.
+# Adding a candidate does not select it. Switching to an added model with
+# discovery enabled, or a direct Responses route, uses a billable native
+# tool-call probe when model_check is on. No cloud discovery in local_only.
+#model_discovery=cloud
+# auto keeps Chat Completions for existing models, uses Responses where
+# needed. Override for direct OpenAI only: auto | chat | responses.
+#openai_api=auto
+
 # --- Startup model check -----------------------------------------------------
 # Every start probes the configured model once: native seat login plus a
 # structured tool response; catalog + models list for API providers; /api/tags
@@ -709,12 +719,20 @@ api_key_env=
 # stdout+stderr are appended to the edit's tool result, so the model sees
 # lint and type errors at once. A post_edit_check.<ext> entry overrides the
 # default for that file extension; an empty (or "off") one disables it.
-# Treat it like a hook: a project .conchrc can set it too.
+# Like hooks, host commands must come from trusted user config, not project rc.
 #post_edit_check=
 #post_edit_check.py=ruff check --quiet {path}
 #post_edit_check.ts=npx --no-install eslint {path}
 #post_edit_check.md=
 #post_edit_check_timeout=30
+#
+# Optional: run affected tests in separate, offline, read-only containers
+# after each batch of edits in interactive sessions. Never pulls an image.
+# Install the appropriate trusted local image with your dependencies first.
+#auto_verify=docker
+#verify_image=python:3.12-slim
+#verify_python=auto
+#verify_repairs=1
 # edit_file, and write_file replacing an existing file, refuse files not read
 # with read_file this session or changed on disk since the last read/write.
 #require_read_before_edit=true

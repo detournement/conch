@@ -8,10 +8,10 @@ one-off commands to durable missions running across your machines.
 **Capture → compile → operate.**
 
 [Official website](https://conch-site-gamma.vercel.app/) ·
-[Current release: v1.0.9][release] ·
+[Current release: v1.1.0][release] ·
 [Changelog](CHANGELOG.md) · [MIT License](LICENSE)
 
-[release]: https://github.com/detournement/conch/releases/tag/v1.0.9
+[release]: https://github.com/detournement/conch/releases/tag/v1.1.0
 
 ```bash
 curl -fsSL https://conch-site-gamma.vercel.app/install | sh
@@ -120,7 +120,7 @@ answer.
 | Ctrl+W | Step the model's context window (Ollama: sizes up to the model's maximum, then the server default) |
 | Ctrl+A | Add a model the catalog lacks: `provider/model-id` (`openrouter/vendor/model` keeps its slash) |
 | Ctrl+X | Remove a model you added; fan-out and side-task settings using it are cleared |
-| Ctrl+R | Ask local servers, the registry, and seats again |
+| Ctrl+R | Refresh local servers, the registry, seats and any enabled cloud catalogs |
 | Esc | Clear the filter, then quit |
 
 Added models are saved as `extra_models` in the config file and switching to one
@@ -128,6 +128,15 @@ still runs the live model check. Role changes are saved as `fanout_model`,
 `weak_model`, and `weak_provider`. `/model <id> --provider <name>` switches to an
 exact provider when the same id exists under several. Registry models can only
 be the chat model.
+
+Set `model_discovery=cloud` in your user config to include live API metadata
+in `/models`. Conch queries providers with their own standard key variables,
+not the current model's credentials. Opening the picker does not spend cloud
+inference tokens. Search `discovered` to see candidates. An advertised tool
+capability is **not** verification. Press Ctrl+A on a candidate to prefill its
+ID, Enter to save, then Enter to switch. With model checks on, added cloud
+models in this mode must return the requested native call and arguments.
+No cloud discovery runs in local-only sessions or the evaluation picker.
 
 Ctrl+P uses the same validation as Enter; a failed check leaves the primary
 model unchanged. During a running turn, either shortcut queues the switch for
@@ -143,14 +152,35 @@ takes them:
 | Claude seat (`claude-code`) | `low`, `medium`, `high`, `xhigh`, `max` (`--effort`) | fixed |
 | ChatGPT seat (`codex`) | `low`, `medium`, `high`, `xhigh` (`model_reasoning_effort`) | fixed |
 | Anthropic API | the levels each model documents (`output_config.effort`) | fixed |
-| OpenAI API | `low`, `medium`, `high` on reasoning models; GPT-6 and GPT-5.6 must run tool calls at `none` | fixed |
-| OpenRouter | `low`, `medium`, `high` (unset stays `low`) | fixed |
+| OpenAI API | Model-dependent. GPT-6 Responses includes `xhigh`, GPT-6.3 Astra also `max`; some Chat routes require `none` with tools | fixed |
+| OpenRouter | Route-specific; defaults to `low` where supported | fixed |
 | Ollama | thinking `off`/`on` (`low`/`medium`/`high` on gpt-oss), for models that think | `num_ctx` up to the model's maximum |
 | Bedrock, Cerebras, custom endpoints, llama-idx | none | set by the server |
 
 Choices are saved as `model_effort` and `model_context`; a value a model does not
 accept is never sent. For Ollama they win over `ollama_think` and
 `ollama_num_ctx`, which still apply to other models.
+
+### Compare Conch, Pi and OMP
+
+From a source checkout containing the v1.0.9 commit, build the pinned
+benchmark image and run the offline controls first:
+
+```sh
+image=$(docker build -q - < tools/benchmark.Dockerfile)
+python tools/benchmark.py --image "$image"
+```
+
+Add `--live --seconds 25` to **spend OpenRouter credits** using
+`OPENROUTER_API_KEY` with the recorded run's time limit.
+`--help` lists the permitted models, tasks, time and call budgets. Each
+agent starts from the same public source file in an isolated container with
+read, edit and write tools. A separate container grades the submitted file;
+no generated code runs on the host. The JSON rows distinguish offline
+readiness from verified results and report model, calls, elapsed time and
+cost when available. The [baseline](tools/benchmark-baseline.json) measures
+the **released** Conch in the image, not the uncommitted working tree.
+Two focused tasks are a reproducibility check, not a leaderboard.
 
 ### Model evaluations
 
@@ -533,6 +563,10 @@ turn, as uncommitted work, after confirmation; files the turn created stay.
 ### Navigate and verify code
 
 `code_intel` finds definitions, references, callers, callees and affected tests.
+It reuses a per-workspace index, refreshing changed files. Configured language
+servers stay alive between requests, synchronize changed documents and stop
+after two idle minutes or on session reset. Server capabilities determine
+whether hover, type definitions, implementations and code actions are available.
 Python works with the built-in AST. Install `conch-shell[intel]` for additional
 Tree-sitter indexing, including JavaScript and TypeScript. Structural matches
 and test suggestions are candidates, not proof. Supported edits report diagnostics.
@@ -541,9 +575,39 @@ For semantic rename, set `CONCH_LSP_PYTHON` to the absolute path of
 `pyright-langserver` or `basedpyright-langserver` (Ruff supports diagnostics),
 or `CONCH_LSP_TYPESCRIPT` to `typescript-language-server` installed alongside
 `typescript`. Use trusted workspaces only: servers run locally and must be
-installed outside the project. Preview first, read each affected file, then
-apply. Approval and stale-read checks are per file, so a refusal can leave a
-partial rename.
+installed outside the project. For `rename`, preview with `new_name`. For
+`code_actions` or `organize_imports`, list the choices, then preview one by
+`query` (number or title). Read every affected file and repeat with
+`apply=true`. Only text edits are accepted, never server commands. All files
+must pass approval and freshness checks before the first write.
+
+For **automatic affected tests**, enable `auto_verify=docker` in trusted
+user config and install a local image with your project's test dependencies.
+For example, for a standard-library Python project:
+
+```ini
+auto_verify=docker
+verify_image=python:3.12-slim
+verify_repairs=1
+```
+
+After a batch of file edits in an interactive session, Conch follows imports
+and test filenames. It runs Python `unittest` (or pytest when configured)
+and Node `--test` in separate offline containers. Use `verify_python=pytest`
+or `unittest` to override detection. The image must support the chosen tests;
+TypeScript needs a compatible Node version. The snapshot includes regular
+Python/JS/TS sources and selected project manifests, not local dependencies,
+dotfiles, symlinks or arbitrary fixtures. Limits: 40 changed files,
+32 test files, 4,000
+snapshot files, 32 MiB and 30 seconds per runner. There is no image pull or
+unsandboxed fallback. This requires `read_file`, `code_intel` and `local_shell`;
+E2B and Docker with mounts disabled do not participate.
+
+Failures go back to the model with the command and diagnostics; edits recheck
+earlier targets too. `verify_repairs` limits failure retries to 0–3 per turn.
+No matching tests, missing tooling, timeouts and incomplete selection are
+reported as **unverified**, not passes. This does not replace independent
+acceptance tests or change the host commands in `post_edit_check`.
 
 Conch overlaps up to four adjacent safe file reads and searches. Writes,
 approval prompts and configured tool hooks preserve serial order. Repeated
@@ -919,9 +983,9 @@ For a read-only launcher inventory, run the installer with `--check`.
 Existing shells retain aliases and command hashes: use the printed absolute
 launcher immediately, then open a new terminal for the repaired startup files.
 
-`conch-shell` is not published on PyPI at v1.0.9. GitHub releases include a
+`conch-shell` is not published on PyPI at v1.1.0. GitHub releases include a
 source distribution, wheel, and SHA-256 sidecars; the website installer follows
-`edge` by default. Set `CONCH_INSTALL_REF=v1.0.9` to install the release sdist.
+`edge` by default. Set `CONCH_INSTALL_REF=v1.1.0` to install the release sdist.
 
 ### Updating
 
@@ -1297,6 +1361,16 @@ Set a startup default with `exec_backend=local`, `docker`, or `e2b`.
 The backend applies to `local_shell` only. File tools and terminal handoffs
 still act on the host; a sandbox does not isolate them.
 
+For local interactive work, `local_shell` accepts `interpreter="python"` or
+`"javascript"` and source in `command`. Variables persist between cells in
+the same conversation. Each cell requires explicit confirmation, including
+in agent mode. These are **full host access**, not sandboxes. A configured
+sandbox, remote channel, background job or delegated agent cannot run them.
+Use `reset=true` with an empty `command` to clear state. Timeouts (default
+60 seconds, maximum 300), directory changes and conversation switches discard
+the affected state. JavaScript requires Node. Cells in one workspace serialize;
+independent workspaces can run concurrently.
+
 ### Automatic Git checkpoints
 
 Inside a Git repository, checkpoints are on by default. A turn that runs a
@@ -1415,8 +1489,14 @@ can change what you pay.
 
 <!-- markdownlint-enable MD013 -->
 
-Direct OpenAI uses Chat Completions, not Responses. To use GPT-6.3 Astra
-via OpenRouter, run `/model openai/gpt-6.3-astra --provider openrouter`.
+Direct OpenAI uses `openai_api=auto` by default. Existing chat models keep
+Chat Completions. Models such as GPT-6.3 Astra use the Responses API with
+`store=false`; encrypted reasoning stays in memory for tool continuations
+within the turn. Override with `openai_api=responses` or `openai_api=chat`.
+To try a direct model not in the verified catalog, add `openai/gpt-6.3-astra`
+with Ctrl+A in `/models`, then select it with an OpenAI API key.
+
+For GPT-6.3 Astra via OpenRouter, run `/model openai/gpt-6.3-astra --provider openrouter`.
 This uses your OpenRouter key and billing, not a Codex subscription.
 In the interactive editor, `/models`
 and bare `/model` open the [model picker](#model-picker) across every provider,
@@ -1436,7 +1516,9 @@ first-run wizard, and each `conch-edge` mission session — begins with a bounde
 probe of the configured model before the first real call. Seat providers check
 native login and generate a structured probe-tool response (consuming plan
 usage); their default deadline is 60 seconds. API providers use Conch's verified
-catalog and the models-list endpoint (a 1-token completion only when needed);
+catalog and the models-list endpoint (a 1-token completion only when needed).
+Direct Responses and added cloud models with discovery enabled use a bounded,
+billable native tool-call probe instead. The transport is part of the cache key.
 Ollama uses `/api/tags` plus advertised `tools`; custom endpoints use
 `/v1/models` plus a forced tool-call probe with a 512-token output budget so
 reasoning models can finish the native call. A pass shows `✓ verified`.
@@ -1551,7 +1633,7 @@ fan-out workers included, appear on the [conversations page](#conversations-page
 
 - **Shell and SSH:** approval-gated local commands, direct terminal handoff,
   and validated OpenSSH ControlMaster sessions.
-- **Files:** `read_file`, `edit_file` (exact text replacement), and
+- **Files:** `read_file`, `edit_file` and
   `write_file`. Reads run without a prompt and return numbered lines with
   credentials redacted; credential-looking paths (`.env`, `~/.ssh`, private
   keys, Conch's own env file) need confirmation even in agent mode. Edits and
@@ -1566,6 +1648,18 @@ fan-out workers included, appear on the [conversations page](#conversations-page
   directories. A filesystem MCP server's `list_allowed_directories` describes
   that server only; it is not a global Conch workspace restriction. OS access
   failures and Conch's guarded-path approvals still apply.
+- **Edit formats:** Exact `old_string`/`new_string` still works. For line
+  edits, `read_file(hashline=true)` returns `N:hash` anchors; use `anchor`
+  and optionally `end_anchor` to replace inclusive lines. Stale anchors
+  fail. Use `symbol` and optional `line` to replace a complete declaration
+  with syntax checking (Python, or JS/TS with the `intel` extra).
+  `edit_file(edits=[...])` groups non-overlapping changes against the same
+  starting contents. Alternatively, pass `patch` alone with a unified diff
+  or `*** Begin Patch` text. Updates and additions are supported; additions
+  require `write_file`. Batches and patches use cwd-relative paths without
+  symlinks, moves or deletes. A declined file cancels the batch. A write
+  failure rolls back prior writes unless a file changed externally; inspect
+  any reported rollback conflict. This is not crash-atomic across files.
 - **Read before edit:** `edit_file`, and `write_file` replacing an existing
   file, refuse a file the session has not read with `read_file` (partial reads
   count) or one that changed on disk since it was last read or written by the
@@ -2235,6 +2329,10 @@ network sandbox for tools you explicitly enable or approve.
 | Key | Default | Purpose |
 | --- | --- | --- |
 | `exec_backend` | `local` | `local`, `docker`, or `e2b` |
+| `auto_verify` | `off` | `docker` enables [automatic affected tests](#navigate-and-verify-code) |
+| `verify_image`, `verify_python`, `verify_repairs` | Docker session image or `python:3.12-slim`, `auto`, `1` | Local verification image, Python runner and repair limit |
+| `model_discovery` | `off` | `cloud` adds [cloud metadata to the picker](#model-picker) |
+| `openai_api` | `auto` | Direct OpenAI transport: `auto`, `chat`, `responses` |
 | `sandbox_docker_image` | `python:3.12-slim` | Docker sandbox image |
 | `sandbox_docker_mount` | `rw` | Current-directory mount: `rw`, `ro`, or `none` |
 | `e2b_api_key_env` | `E2B_API_KEY` | Name of the E2B key environment variable |

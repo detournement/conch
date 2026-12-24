@@ -285,6 +285,7 @@ def make_builtin_clients(
         try:
             backend = build_exec_backend(backend_kind, config)
         except SandboxError as exc:
+            local_shell.set_interpreter_sandbox(True)
             print(f"  \033[33m\u26a0 exec_backend disabled: {exc}\033[0m")
             backend = None
         if backend is not None:

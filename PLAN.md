@@ -1,5 +1,83 @@
 # Conch improvement plan
 
+## Roadmap: from 1.0.9 to 2.0
+
+**Goal:** give Conch a real task, distribute it across approved local and
+hosted models, verify the result, present evidence and reuse what worked.
+An explicit model choice, privacy boundary, tool permission or spending limit
+is never a hint. A model listing is not proof of native tool support.
+
+### 1.1 — Coding reliability
+
+The six workstreams are implemented in **v1.1.0**. The [recorded baseline](tools/benchmark-baseline.json)
+covers v1.0.9, Pi 1.11.0 and Oh My Pi 19.8.14, not v1.1.0. Conch passed
+both tasks; neither other harness passed either. Two single-file tasks on
+one model do not establish a general advantage.
+
+| Workstream | Deliverable | Acceptance evidence |
+| --- | --- | --- |
+| 1. Benchmark | Run Conch, Pi and Oh My Pi on pinned repository tasks with the same model, prompt, tool authority and limits. | Separate clean workspaces, independent held-out checks, measured elapsed time and cost where available, explicit errors and skips. |
+| 2. Editing | Preserve exact replacement; add hashline anchors, unified patches, syntax-aware structural edits and multi-file rollback. | Reject stale or ambiguous edits, preview every affected file, preserve modes and line endings, leave no partial changes on denial or failure. |
+| 3. Code intelligence | Reuse language servers and indexes for navigation, diagnostics, rename, code actions and imports. | Unsaved/stale versions never overwrite new edits. Validate edits, refuse server commands, close processes on session exit. |
+| 4. Execution | Persistent Python and JavaScript, cached project information, parallel independent operations and bounded results. | Keep state within a session, preserve ordering at write barriers, invalidate on change, cancel or reset cleanly. No sandbox escape. |
+| 5. Providers | Native OpenAI Responses alongside Chat Completions; automatic capability discovery and verified tool support. | Raw, streamed, multi-turn tool calls work. Discovered ≠ verified. Protect credentials and local-only sessions; no silent billing changes. |
+| 6. Verification | Select affected tests after edits, run them in isolation and use failures for bounded repair attempts. | Report exact commands, outcomes and limits. Distinguish failed, skipped and unverified work. Never claim success on missing checks. |
+
+### Next decision: measure 1.1 before changing routing
+
+1. Repeat the two baseline tasks with the v1.1.0 release archive, the same
+   model, tools and budgets, keeping the original run intact. Report denied
+   calls, timeouts, unchanged files and invalid submissions separately.
+2. Expand to 50 pinned tasks across multiple repositories. Include multi-file
+   edits, semantic refactors, failing-test repair and permission boundaries.
+   Separate equal-tool comparisons from runs that allow harness-specific
+   capabilities. Grade in independent workspaces against held-out checks.
+3. Compare both Conch versions, Pi and Oh My Pi across multiple models, three
+   repetitions per task. Preflight a small sample, estimate the total spend
+   and set a hard budget before paid runs. Report verified completions,
+   cost per success including failed attempts, median and p95 latency, and
+   failures by task type. Treat a model retirement as a new baseline.
+4. Use the failures to prioritize fixes. Verify direct provider routes with
+   valid credentials before promoting models. Keep routing opt-in until
+   measured gains hold without permission violations or false passes.
+
+### Subsequent milestones
+
+- **1.2 — Model intelligence.** Multiple named endpoints and native providers,
+  automatic metadata refresh, health and cooldowns. Assign supervisor, coding,
+  exploration, review, documentation and compaction roles. Offer private,
+  economy, balanced, performance and custom routing based on verified outcomes.
+- **1.3 — Agent teams.** Persistent specialists, typed results, direct
+  messaging, live steering, pause/reassign/resume and independent review.
+  Let dependent jobs consume explicit patch snapshots, recover after restart,
+  and verify proposed conflict resolutions before integration.
+- **1.4 — Memory and context.** Branchable session tree and semantic search;
+  separate session, project, personal and operational memory. Retrieve only
+  relevant context. Keep provenance, detect conflicts, expire stale facts and
+  allow correction, export, deletion and local embeddings.
+- **1.5 — Developer platform.** Stable Python SDK, JSON-RPC and ACP editor
+  connections. Package tools, commands, agents, providers, themes, context
+  strategies and workflows with explicit permissions and trust boundaries.
+- **1.6 — Autonomous execution.** Unify durable missions, checkpoints, fleet
+  scheduling, remote approval and outage recovery. Isolate file access,
+  commands and worker checks together. Turn repeat successes into reviewed,
+  reusable workflows with explicit completion conditions.
+- **2.0 — Unified experience.** Make the default path from task to verified
+  result simple. Keep advanced controls discoverable and make model choice,
+  cost, verification and rollback visible at every handoff.
+
+### Measurement plan
+
+Initial **targets, not observed results**: ≥98% first-attempt edit success,
+≥85% independently verified task completion, ≥95% recovery from failed edits,
+zero unauthorized operations and false verification claims, ≥40% lower cost
+per successful task with hybrid routing, and ≥2× speedup on independent tasks.
+Keep failed attempts in the denominator. Compare single-agent and multi-agent
+runs, report human interventions, regressions and missing data, and publish
+the benchmark revision, models, budgets and results alongside each release.
+
+## Historical plan
+
 Phased plan from the July 2026 architectural review, focused on making conch a
 first-class agent against a local Ollama server, then building up agent
 capability and extensibility.

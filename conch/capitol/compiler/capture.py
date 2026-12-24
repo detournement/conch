@@ -116,9 +116,10 @@ def _conversation_trace(messages: List[dict]) -> List[str]:
                 except ValueError:
                     arguments = {}
                 if name == "local_shell":
-                    trace.append(
-                        "ran: " + _clip(arguments.get("command"))
-                    )
+                    if "interpreter" in arguments:
+                        trace.append("tool local_shell: stateful interpreter cell (source omitted)")
+                    else:
+                        trace.append("ran: " + _clip(arguments.get("command")))
                 elif name:
                     trace.append(
                         f"tool {name}: "

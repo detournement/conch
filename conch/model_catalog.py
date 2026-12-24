@@ -27,7 +27,7 @@ _MODEL_ID = re.compile(r"^[A-Za-z0-9][\w.:/@+\[\]-]*$")
 class ModelEntry:
     provider: str
     model: str
-    source: str = "catalog"  # catalog | added | server | registry
+    source: str = "catalog"  # catalog | added | server | registry | discovered
     context: Optional[int] = None
     price: Optional[Tuple[float, float]] = None  # USD per 1M tokens, in/out
     billing: str = "unknown"  # api | seat | local | unknown
@@ -286,6 +286,13 @@ def live_sources(config: dict, *, metadata_only: bool = False) -> list:
     sources: list = []
     if not metadata_only and not local_only_enabled(config, config.get("provider", "")):
         sources += [_seat_source(provider) for provider in SEAT_PROVIDERS]
+        if config.get("model_discovery") == "cloud":
+            from .capabilities import cloud_source
+            from .modelcheck import CLOUD_PROVIDERS
+            from .providers import _has_key
+
+            sources += [partial(cloud_source, provider) for provider in CLOUD_PROVIDERS
+                        if _has_key(provider)]
     sources.append(_ollama_source)
     if get_custom_base_url(config):
         sources.append(partial(_custom_source, metadata_only=metadata_only))

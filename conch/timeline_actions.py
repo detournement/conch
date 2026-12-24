@@ -119,13 +119,13 @@ def transcript_commands(messages):
                     args = json.loads(args)
                 except (ValueError, RecursionError):
                     continue
-            if isinstance(args, dict) and isinstance(args.get("command"), str):
+            if isinstance(args, dict) and "interpreter" not in args and isinstance(args.get("command"), str):
                 yield args["command"]
         if isinstance(content, list):
             for block in reversed(content):
                 if (isinstance(block, dict) and block.get("type") == "tool_use"
                         and block.get("name") == "local_shell" and isinstance(block.get("input"), dict)
-                        and isinstance(block["input"].get("command"), str)):
+                        and "interpreter" not in block["input"] and isinstance(block["input"].get("command"), str)):
                     yield block["input"]["command"]
 
 

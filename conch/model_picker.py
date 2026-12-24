@@ -176,8 +176,7 @@ class ModelPicker:
             if status.available is None or provider in ("ollama", "custom", REGISTRY):
                 self.statuses[provider] = ProviderStatus(None, "asking again…")
         self.start_live()
-        self.notice = ("Refreshing model metadata…" if self.selection_only else
-                       "Refreshing local servers, the registry, and seats…")
+        self.notice = "Refreshing model metadata…"
 
     def _words(self) -> List[str]:
         return [word for word in self.query.text.casefold().split() if word]
@@ -270,6 +269,9 @@ class ModelPicker:
     # --- actions ---------------------------------------------------------------
 
     def _usable(self, entry: ModelEntry) -> bool:
+        if entry.source == "discovered":
+            self.notice = "Unverified candidate. Ctrl+A to add, then switch to check native tool support."
+            return False
         status = self.statuses.get(entry.provider)
         if status is not None and status.available is False and not self.is_current(entry):
             self.notice = f"{entry.provider}: {status.note}"
@@ -412,7 +414,7 @@ class ModelPicker:
         entry = self.selected()
         provider = (entry.provider if entry and entry.provider not in
                     ("ollama", "custom", REGISTRY) else "openai")
-        self.add_input.text = f"{provider}/"
+        self.add_input.text = entry.label if entry and entry.source == "discovered" else f"{provider}/"
         self.add_input.buffer.cursor_position = len(self.add_input.text)
         self.mode = "add"
         if self.app is not None:
@@ -437,6 +439,7 @@ class ModelPicker:
         else:
             from .model_catalog import make_entry
 
+            self.entries = [item for item in self.entries if item.key != (provider, model)]
             self.entries.append(make_entry(provider, model, self.config, "added"))
             self.notice = (f"Added {provider}/{model}. Enter switches to it "
                            "(it is verified on the switch).")
@@ -484,7 +487,7 @@ class ModelPicker:
         if self._words():
             second.append(f"matching “{self.query.text.strip()}”")
         if self.loading:
-            second.append("asking local servers, the registry, and seats…")
+            second.append("checking configured model sources…")
         return [[("class:bar", _fit(first, width))],
                 [("class:muted", _fit(" " + " · ".join(second), width))]]
 
@@ -554,6 +557,10 @@ class ModelPicker:
         if entry is None:
             return [[], []]
         parts = [entry.label]
+        if entry.provider == "openai":
+            from .providers import uses_responses
+
+            parts.append("Responses" if uses_responses(entry.model, self.config) else "Chat Completions")
         if entry.context:
             parts.append(f"{entry.context:,}-token context")
         if entry.price is not None:
@@ -585,6 +592,10 @@ class ModelPicker:
         if "T" in badges:
             roles.append("side tasks")
         second = []
+        if entry.source == "discovered":
+            second.append("Unverified · Ctrl+A to add")
+        elif entry.note:
+            second.append(entry.note)
         if roles:
             second.append("Role: " + ", ".join(roles))
         if status is not None and status.note:

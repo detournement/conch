@@ -59,6 +59,16 @@ class TimelineCase(unittest.TestCase):
         self.assertIn("#5", self.history.describe("again"))
         self.assertIn("assertion failed", self.history.latest(errors=True))
 
+    def test_stateful_cells_never_become_shell_commands(self):
+        args = {"interpreter": "python", "command": "print('not a shell command')"}
+        self.history.record("local_shell", args, "result", False)
+        messages = [
+            {"role": "assistant", "tool_calls": [{"function": {"name": "local_shell", "arguments": args}}]},
+            {"role": "assistant", "content": [{"type": "tool_use", "name": "local_shell", "input": args}]},
+        ]
+        self.assertIn("python cell", self.history.describe())
+        self.assertIn("No such command", self.history.copy("command", messages, self.tools))
+
     def test_quiet_ui_sees_shell_status_without_guessing_from_file_contents(self):
         record = self.history.record
         self.assertFalse(record("read_file", {"path": "docs.txt"}, "Error: notes\n(exit code 1)", False))

@@ -7,6 +7,38 @@ and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Releases before 0.6.0 predate this changelog.
 
+## [Unreleased]
+
+## [1.0.8] - 2026-12-24
+
+### Added
+
+- Focus, Code and Swarm terminal layouts, quiet mode, customizable shortcuts,
+  fuzzy command search, live plans, worker status and searchable tool history.
+- Review changes by file or hunk with `/diff`, request revisions and integrate
+  verified proposals. `/rewind` previews code and conversation recovery.
+- `@` source completion and token estimates, `/context` attachment controls,
+  individual shell result selection, editor links and clipboard actions.
+- Private draft recovery, a recent repository picker, checkout-specific
+  presets, local handoff summaries and task- or repository-scoped approvals.
+- Background fan-out jobs, dependencies, guidance and per-worker controls in
+  `/agents`, with persistent redacted activity previews.
+- Isolated coding jobs, verified patches and explicit conflict-checked
+  integration. Fleet coding tasks require checked artifacts.
+- Semantic code navigation, rename previews, diagnostics and affected tests.
+- Parallel safe reads, incremental context accounting, paged result snapshots,
+  adaptive worker routing and opt-in warm workers. Parked fleet parents now
+  release execution capacity for their children.
+- `!command` runs immediately, even during a turn with the queue off. Inspect
+  the result before pressing Enter to share it with the model, or discard it
+  with Ctrl+C.
+
+### Changed
+
+- Shell `allow_prefixes` now matches eligible simple command families only.
+  Previously allowed complex commands may prompt again.
+- `/undo` preserves the Git index when restoring working files.
+
 ## [1.0.7] - 2026-12-10
 
 ### Fixed
@@ -904,6 +936,7 @@ Releases before 0.6.0 predate this changelog.
   values in place of private deployment identifiers, and the live-test org
   id is now supplied by the environment rather than a hardcoded default.
 
+[1.0.8]: https://github.com/detournement/conch/releases/tag/v1.0.8
 [1.0.7]: https://github.com/detournement/conch/releases/tag/v1.0.7
 [1.0.6]: https://github.com/detournement/conch/releases/tag/v1.0.6
 [1.0.5]: https://github.com/detournement/conch/releases/tag/v1.0.5

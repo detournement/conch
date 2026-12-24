@@ -27,9 +27,11 @@ tool result the model sees.
 
 from __future__ import annotations
 
+import contextvars
 import dataclasses
 import difflib
 import hashlib
+import io
 import os
 import re
 import shlex
@@ -43,6 +45,7 @@ import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
+from .approvals import in_scope, preview
 from .tooling import LocalShellPolicy, PermissionState, default_permissions
 
 READ_DEFAULT_LIMIT = 2000
@@ -313,6 +316,8 @@ def _conch_secret_files() -> List[str]:
     files = [
         get_env_file_path(), get_env_manifest_path(), config_path,
         str(Path(config_path).parent / "mcp.json"),
+        os.path.join(os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local/state"),
+                     "conch", "continuity"),
     ]
     resolved = []
     for item in files:
@@ -331,7 +336,7 @@ def sensitive_path_reason(path: str, _context=None) -> Optional[str]:
     home_forms, conch_files = _context or _sensitive_context()
     for form in _path_forms(path):
         name = os.path.basename(form).lower()
-        if form in conch_files:
+        if any(_within(form, item) for item in conch_files):
             return "conch credential/config file"
         if name.startswith(".env"):
             return "environment (.env) file"
@@ -359,10 +364,7 @@ def system_path_reason(path: str) -> Optional[str]:
 
 
 def _visible(text: str, limit: int = 0) -> str:
-    """*text* safe to print on the operator's terminal: control characters
-    (escape sequences, carriage returns) become visible escapes so a file
-    or a model-supplied string cannot hide or rewrite what the approval
-    prompt shows."""
+    """Terminal-safe display for tool diagnostics and descriptions."""
     clean = "".join(
         ch if ch == "\t" or (ch.isprintable() and ch != "\x7f")
         else (f"\\x{ord(ch):02x}" if ord(ch) < 0x100 else f"\\u{ord(ch):04x}")
@@ -420,12 +422,22 @@ def _uses_crlf(text: str) -> bool:
 
 
 def _diff(old: str, new: str, fromfile: str, tofile: str) -> Tuple[List[str], int, int]:
-    lines = list(difflib.unified_diff(
-        old.splitlines(), new.splitlines(), fromfile=fromfile, tofile=tofile,
-        n=3, lineterm="",
-    ))
-    added = sum(1 for line in lines if line.startswith("+") and not line.startswith("+++"))
-    removed = sum(1 for line in lines if line.startswith("-") and not line.startswith("---"))
+    # Split only on LF; preserving terminators makes CRs, Unicode line
+    # separators and end-of-file newline changes visible in the preview.
+    lines = []
+    added = removed = 0
+    for i, line in enumerate(difflib.unified_diff(
+            list(io.StringIO(old)), list(io.StringIO(new)),
+            fromfile=fromfile, tofile=tofile, n=3, lineterm="")):
+        if i < 2 or line.startswith("@@"):
+            lines.append(line)
+            continue
+        added += line.startswith("+")
+        removed += line.startswith("-")
+        if line.endswith("\n"):
+            lines.append(line[:-1])
+        else:
+            lines.extend((line, r"\ No newline at end of file"))
     return lines, added, removed
 
 
@@ -477,10 +489,15 @@ def accept_edits_block_reason(path: str, cwd: str) -> Optional[str]:
             if not _within(form, item):
                 continue
             parts = os.path.relpath(form, item).split(os.sep)
-            hit = ACCEPT_EDITS_GUARDED_PARTS.intersection(parts)
+            hit = ACCEPT_EDITS_GUARDED_PARTS.intersection(part.casefold() for part in parts)
             if hit:
                 return f"a guarded path ({sorted(hit)[0]}/)"
     return None
+
+
+# A path can become sensitive between admission and execution (e.g. a
+# retargeted symlink). Never open a confirmation prompt on a pool thread.
+_PARALLEL_READ = contextvars.ContextVar("conch_parallel_read", default=False)
 
 
 class FileToolsClient:
@@ -501,9 +518,8 @@ class FileToolsClient:
         self._cwd: Optional[str] = None
         self._result_budget = self.DEFAULT_RESULT_BUDGET
         self._before_run = None
-        # 'a' at the apply prompt: auto-apply ordinary file changes for
-        # the rest of the session (guarded paths still ask).
-        self._auto_apply = False
+        # (repository root, directory) pairs; shared only by foreground forks.
+        self._directories: set[Tuple[str, str]] = set()
         # Read-before-edit record: realpath -> (mtime_ns, size, sha256)
         # of the content this session last read or wrote.
         self._seen: Dict[str, Tuple[int, int, str]] = {}
@@ -526,6 +542,8 @@ class FileToolsClient:
             pass
 
     def bind_permissions(self, permissions: Optional[PermissionState]):
+        if permissions is not self._permissions:
+            self._directories = set()
         self._permissions = permissions
 
     def permissions(self) -> PermissionState:
@@ -573,7 +591,7 @@ class FileToolsClient:
         clone._cwd = self._cwd
         clone._result_budget = self._result_budget
         clone._before_run = self._before_run
-        clone._auto_apply = self._auto_apply
+        clone._directories = self._directories
         return clone
 
     # -- read-before-edit ----------------------------------------------------
@@ -663,6 +681,28 @@ class FileToolsClient:
                 return rel
         return abs_path
 
+    def can_parallel_read(self, name: str, arguments: dict) -> bool:
+        """Only these builtins are prompt-free and share no unlocked writes."""
+        if name in ("grep", "glob"):
+            # Searches never ask; grep withholds credential-bearing matches.
+            return True
+        if name != "read_file":
+            return False
+        raw = str(arguments.get("path") or "").strip()
+        try:
+            return bool(raw) and not sensitive_path_reason(self._resolve(raw))
+        except (OSError, ValueError):
+            # Let normal dispatch report invalid paths.
+            return False
+
+    def parallel_read(self, name: str, arguments: dict) -> dict:
+        """Run an admitted file read without allowing a late prompt."""
+        token = _PARALLEL_READ.set(True)
+        try:
+            return self.call_tool(name, arguments)
+        finally:
+            _PARALLEL_READ.reset(token)
+
     def call_tool(self, name: str, arguments: dict) -> dict:
         arguments = arguments or {}
         raw = str(arguments.get("path") or "").strip()
@@ -720,11 +760,14 @@ class FileToolsClient:
         if limit < 1:
             limit = READ_DEFAULT_LIMIT
 
+        target = os.path.realpath(path)
         reason = sensitive_path_reason(path)
         if reason:
-            refusal = self._confirm_sensitive_read(shown, reason)
+            refusal = self._confirm_sensitive_read(shown, target, reason)
             if refusal:
                 return self._text(refusal)
+            if os.path.realpath(path) != target:
+                return self._text("Refused: the read target changed during approval.", error=True)
 
         not_text = (
             f"Error: {shown} is not UTF-8 text (binary or another encoding); "
@@ -734,8 +777,7 @@ class FileToolsClient:
         more = False
         line_no = 0
         last = offset + limit - 1
-        target = os.path.realpath(path)
-        with open(path, "rb") as handle:
+        with open(target, "rb") as handle:
             if b"\x00" in handle.read(_BINARY_SNIFF_BYTES):
                 # Seen (as binary): write_file may then replace it.
                 self._remember(target)
@@ -798,10 +840,10 @@ class FileToolsClient:
             text = truncate_middle(text, self._result_budget)
         return text
 
-    def _confirm_sensitive_read(self, shown: str, reason: str) -> Optional[str]:
+    def _confirm_sensitive_read(self, shown: str, target: str, reason: str) -> Optional[str]:
         """None when the operator allows reading a credential-bearing file;
         otherwise the refusal/decline text. Asks in every mode."""
-        if not self.policy.interactive:
+        if not self.policy.interactive or _PARALLEL_READ.get():
             return (
                 f"Refused: {shown} is a {reason}; reading it requires "
                 "interactive confirmation."
@@ -811,7 +853,7 @@ class FileToolsClient:
         clear_active_spinners()
         print(
             f"\n  \033[1;31m\u26a0 Read sensitive file\033[0m "
-            f"\033[1m{_visible(shown)}\033[0m \033[2m({reason}; confirmation "
+            f"\033[1m{preview(target)}\033[0m \033[2m({reason}; confirmation "
             "required even in agent mode)\033[0m",
             flush=True,
         )
@@ -892,20 +934,24 @@ class FileToolsClient:
             working.replace(old_n, new_n) if replace_all
             else working.replace(old_n, new_n, 1)
         )
-        lines, added, removed = _diff(working, updated, *_diff_names(shown))
-        refusal = self._approve_change("Edit", shown, path, lines)
+        if crlf:
+            updated = updated.replace("\n", "\r\n")
+        lines, added, removed = _diff(text, updated, *_diff_names(shown))
+        refusal = self._approve_change("Edit", shown, path, lines, target=target)
         if refusal:
             return self._text(refusal)
+        if os.path.realpath(path) != target:
+            return self._text("Refused: edit target changed during approval.", error=True)
         with open(target, "rb") as handle:
             if handle.read() != original:
                 return self._text(
                     f"Error: {shown} changed while the edit awaited approval; "
                     "nothing was written. Read it again and retry.", error=True,
                 )
-        if crlf:
-            updated = updated.replace("\n", "\r\n")
         mode = _stat.S_IMODE(os.stat(target).st_mode)
         self._fire_before_run(f"edit {shown}")
+        if os.path.realpath(target) != target:
+            return self._text("Refused: edit target changed before execution.", error=True)
         written = updated.encode("utf-8")
         _atomic_write(target, written, mode)
         self._remember(target, written)
@@ -925,7 +971,7 @@ class FileToolsClient:
         exists = os.path.lexists(path)
         if exists and not os.path.isfile(path):
             return self._text(f"Error: {shown} is not a regular file.", error=True)
-        target = os.path.realpath(path) if exists else path
+        target = os.path.realpath(path)
         original = None
         mode = None
         if exists:
@@ -947,9 +993,11 @@ class FileToolsClient:
         else:
             lines, added, removed = _diff("", content, "/dev/null", _diff_names(shown)[1])
             header = "Create"
-        refusal = self._approve_change(header, shown, path, lines)
+        refusal = self._approve_change(header, shown, path, lines, target=target)
         if refusal:
             return self._text(refusal)
+        if os.path.realpath(path) != target:
+            return self._text("Refused: write target changed during approval.", error=True)
         if exists:
             with open(target, "rb") as handle:
                 if handle.read() != original:
@@ -963,6 +1011,8 @@ class FileToolsClient:
                 "nothing was written.", error=True,
             )
         self._fire_before_run(f"write {shown}")
+        if os.path.realpath(target) != target:
+            return self._text("Refused: write target changed before execution.", error=True)
         parent = os.path.dirname(target)
         if parent:
             os.makedirs(parent, exist_ok=True)
@@ -1125,10 +1175,18 @@ class FileToolsClient:
             body += "\n[file listing was cut short; results may be partial]"
         return self._text(self._cap(body))
 
-    def _print_diff(self, lines: List[str]) -> None:
-        shown = lines[:DIFF_MAX_LINES]
-        for line in shown:
-            text = _visible(line, DIFF_MAX_LINE_CHARS)
+    @staticmethod
+    def _print_diff(lines: List[str], *, full: bool = False) -> bool:
+        """Return whether the operator needs the full preview for omitted text."""
+        clipped = False
+        for index, line in enumerate(lines):
+            if not full and index == DIFF_MAX_LINES:
+                print(f"    \033[2m… {len(lines) - index} more lines\033[0m")
+                return True
+            text = preview(line)
+            if not full and len(text) > DIFF_MAX_LINE_CHARS:
+                text = text[:DIFF_MAX_LINE_CHARS] + "…"
+                clipped = True
             if line.startswith(("+++", "---")):
                 color = "\033[1m"
             elif line.startswith("@@"):
@@ -1140,39 +1198,33 @@ class FileToolsClient:
             else:
                 color = "\033[2m"
             print(f"    {color}{text}\033[0m")
-        if len(lines) > DIFF_MAX_LINES:
-            print(f"    \033[2m\u2026 {len(lines) - DIFF_MAX_LINES} more lines\033[0m")
+        return clipped
 
-    def _approve_change(self, verb: str, shown: str, path: str,
-                        diff_lines: List[str]) -> Optional[str]:
-        """Show the change and decide whether it may be written.
-
-        Returns None to apply, or the decline/refusal text for the model.
-        prompt_all and safe_auto ask (a write is a mutation, never "safe");
-        agent/yolo mode or the session 'a' choice apply without asking but
-        still show the diff. accept_edits applies without asking inside the
-        repository (git root, else the working directory) and asks outside
-        it, for a symlink that resolves outside it, and under ``.git/``.
-        Credential files and system locations ask in every mode and are
-        refused when nobody can be asked."""
+    def _approve_change(self, verb: str, shown: str, path: str, diff_lines: List[str],
+                        *, target: Optional[str] = None) -> Optional[str]:
+        """Only single-file operations supply a resolved target. A worker or
+        review patch can affect multiple files: never authorize that batch
+        with a grant derived from its first path."""
         from .render import clear_active_spinners
 
         clear_active_spinners()
         print(
-            f"\n  \033[1;33m\u270e {verb}\033[0m \033[1m{_visible(shown)}\033[0m",
+            f"\n  \033[1;33m\u270e {verb}\033[0m \033[1m{preview(target or shown)}\033[0m",
             flush=True,
         )
-        self._print_diff(diff_lines)
+        sensitive = sensitive_path_reason(path)
+        guard = sensitive or system_path_reason(path)
+        if sensitive:
+            print("  \033[2m(contents withheld: sensitive path)\033[0m")
+            clipped = False
+        else:
+            clipped = self._print_diff(diff_lines)
 
-        guard = sensitive_path_reason(path) or system_path_reason(path)
-        mode = self.permissions().get_permission_mode()
-        auto_execute = self.policy.allow_auto_execute or mode == "yolo"
-        if guard is None and (auto_execute or self._auto_apply):
-            note = (
-                "agent mode \u2014 auto-applying" if auto_execute
-                else "file edits auto-approved this session"
-            )
-            print(f"  \033[2m({note})\033[0m")
+        permissions = self.permissions()
+        mode = permissions.get_permission_mode()
+        task_files = permissions._task_files
+        if guard is None and (self.policy.allow_auto_execute or mode == "yolo"):
+            print("  \033[2m(agent mode — auto-applying)\033[0m")
             return None
         outside = None
         if guard is None and mode == "accept_edits":
@@ -1202,22 +1254,45 @@ class FileToolsClient:
                 "confirmation required (even in agent mode)\033[0m"
             )
         elif outside:
-            print(f"  \033[33m(accept edits — {outside}; asking)\033[0m")
+            print(f"  \033[33m(accept edits — {preview(outside)}; asking)\033[0m")
 
+        root = edit_root(self.cwd) if target and not guard and not outside else ""
+        scoped = bool(root and in_scope(path, self.cwd, root))
+        directory = os.path.dirname(target) if target else ""
+        choices = "y/n"
+        if scoped:
+            if (root, target) in task_files:
+                print("  \033[2m(file approved for this task)\033[0m")
+                return None
+            if any(repo == root and _within(target, folder) for repo, folder in self._directories):
+                print("  \033[2m(directory approved this session)\033[0m")
+                return None
+            choices += "/t/d/a"
+            print("  t  This file for this task")
+            print(f"  d  Edits under {preview(directory)} this session")
+            print(f"  a  Ordinary edits under {preview(root)} this session")
+        if clipped:
+            choices += "/p"
+            print("  p  Preview full diff (some text omitted above)")
         _input = self.policy.input_fn or input
         while True:
             try:
                 sys.stdout.flush()
-                answer = _input("  \033[1;33mApply? [y/n/a/A/?]\033[0m ").strip()
+                answer = _input(f"  \033[1;33mApply? [{choices}/A/?]\033[0m ").strip()
             except (EOFError, KeyboardInterrupt) as exc:
                 return self._no_answer_decline(exc, shown, "change")
+            if answer == "p" and not sensitive:
+                self._print_diff(diff_lines, full=True)
+                continue
             if answer == "?":
-                print(
-                    "    \033[1my\033[0m / \033[1mEnter\033[0m  Apply this change\n"
-                    "    \033[1mn\033[0m          Decline (with optional feedback to the LLM)\n"
-                    "    \033[1ma\033[0m          Apply, and auto-apply file edits for the rest of the session\n"
-                    "    \033[1mA\033[0m          Turn on agent mode (auto-execute everything), then apply"
-                )
+                print("    y / Enter  Apply once\n    n  Decline with optional feedback\n"
+                      "    A  Apply and enable agent mode (guarded files still ask)")
+                if scoped:
+                    print("    t  This file until the next task\n"
+                          "    d  This directory and descendants this session\n"
+                          "    a  This repository this session; private paths still ask")
+                if not sensitive:
+                    print("    p  Print the full diff, with credentials redacted")
                 continue
             break
 
@@ -1228,12 +1303,17 @@ class FileToolsClient:
             self.policy = dataclasses.replace(self.policy, allow_auto_execute=True)
             print("  \033[1;32mAgent mode: ON\033[0m \u2014 commands and file edits will auto-execute")
             return None
+        if scoped and answer.lower() in ("t", "task"):
+            task_files.add((root, target))
+            return None
+        if scoped and answer.lower() in ("d", "directory"):
+            self._directories.add((root, directory))
+            return None
         if answer.lower() in ("a", "always"):
-            if guard:
-                print("  \033[2m(applied once \u2014 guarded paths always ask)\033[0m")
+            if scoped:
+                self._directories.add((root, root))
             else:
-                self._auto_apply = True
-                print("  \033[2m(will auto-apply file edits this session)\033[0m")
+                print("  \033[2m(applied once — path not eligible for grants)\033[0m")
             return None
         try:
             feedback = _input("  \033[2mReason (optional):\033[0m ").strip()
@@ -1241,7 +1321,7 @@ class FileToolsClient:
             feedback = ""
         msg = f"User declined to apply the change to {shown}."
         if feedback:
-            msg += f" Feedback: {feedback}"
+            msg += f" Feedback: {preview(feedback)}"
         return msg
 
     @staticmethod

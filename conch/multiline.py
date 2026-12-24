@@ -116,6 +116,13 @@ def is_slash_command(text: str) -> bool:
     return text.lstrip().startswith("/")
 
 
+def shell_command(text: str) -> Optional[str]:
+    """Only an explicit, single-line composer submission can run a shell."""
+    if "\n" in text or "\r" in text or not text.lstrip().startswith("!"):
+        return None
+    return text.lstrip()[1:].strip()
+
+
 def is_ssh_command(text: str) -> bool:
     """Recognize explicit SSH invocations, never multiline chat or paste."""
     if "\n" in text or "\r" in text:
@@ -394,6 +401,9 @@ def read_user_message(
     while len(lines) > 1 and not lines[-1].strip():
         lines.pop()
     message = "\n".join(lines)
+    # Trimming a paste down to one line must never turn data into executable input.
+    if pasted and shell_command(message) is not None:
+        message += "\n"
 
     if use_history:
         # On cancel the draft still becomes one recallable entry, so Ctrl+C

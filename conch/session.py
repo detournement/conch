@@ -235,11 +235,22 @@ class AgentSession:
             except Exception:
                 pass
         fanout = self.builtin_clients.get("fan_out")
-        if hasattr(fanout, "stop"):
+        if fanout is not None and (self._owns_clients or getattr(fanout, "_session", None) is self):
             try:
-                fanout.stop()
+                if hasattr(fanout, "close"):
+                    fanout.close()
+                else:
+                    fanout.stop()
             except Exception:
                 pass
+        if self._owns_clients:
+            for name in ("code_intel", "read_result"):
+                client = self.builtin_clients.get(name)
+                if client is not None:
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
         ssh = self.builtin_clients.get("ssh_remote")
         if hasattr(ssh, "close"):
             try:

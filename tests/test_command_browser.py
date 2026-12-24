@@ -145,10 +145,11 @@ class CommandBrowserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.submitted(), [])
 
     async def test_ctrl_p_accepts_command_instead_of_submitting_saved_draft(self):
-        self.draft("unfinished thought")
+        self.draft("unfinished thought", cursor=5)
         self.press(Keys.ControlP, Keys.Down, Keys.ControlM)
         self.assertEqual(self.submitted(), ["/model"])
-        self.assertEqual(self.ui._editor.text, "")
+        self.assertEqual(self.ui._editor.text, "unfinished thought")
+        self.assertEqual(self.ui._editor.buffer.cursor_position, 5)
         self.draft("/hel")
         self.press(Keys.Escape)
         self.assertEqual(self.ui._editor.text, "/hel")

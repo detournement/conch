@@ -35,16 +35,16 @@ import subprocess
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from . import subagent_activity
-from .ebrake import AgentsCancelled, PauseController, checkpoint
+from .ebrake import AgentsCancelled, PauseController
+from .worker_jobs import Job, JobBoard, mailbox_reader
+from .worker_routing import Outcomes
 
 # Mirrors conch.tooling (imported lazily there; fanout stays import-light).
 EXPLORE_MODE = "explore"
-SUBAGENT_MODES = ("general", EXPLORE_MODE)
+SUBAGENT_MODES = ("general", EXPLORE_MODE, "coding")
 EXPLORE_TOOLS = ("read_file", "grep", "glob", "local_shell", "web_fetch")
 
 EFFORTS = ("light", "standard", "heavy")
@@ -57,7 +57,7 @@ DEFAULT_TIMEOUT = 600
 # no recursion, and nothing that writes the user's durable state from several
 # processes at once.
 WORKER_EXTRA_EXCLUDED_TOOLS = frozenset({
-    "fan_out", "save_memory", "skill_manage", "conch_introspect",
+    "fan_out", "save_memory", "skill_manage", "conch_introspect", "code_intel",
     # Workers cannot start background processes (see run_envelope).
     "process_output", "process_kill", "process_list",
 })
@@ -77,22 +77,25 @@ FAN_OUT_TOOL = {
     "function": {
         "name": "fan_out",
         "description": (
-            "Run 2 to 8 independent subtasks in parallel, each in a fresh worker "
-            "with clean context, and get one summary back per task. Use it when "
-            "work splits cleanly: searching several areas, reading several files, "
-            "comparing options. Give every task all the context it needs; workers "
-            "share nothing with you or each other. Workers cannot ask the user: "
-            "they run read-only shell commands and refuse the rest unless this "
-            "session auto-executes. mode='explore' (per task or for all) makes "
-            "a read-only explore worker that never asks and returns a findings "
-            "report: use it for broad codebase searches so file dumps stay out "
-            "of your context. Set effort so a suitable model is chosen: "
-            "light for lookups, extraction and summaries; standard for typical "
-            "multi-step work; heavy for hard debugging or design."
+            "Run 1–8 self-contained tasks. Default run waits; spawn returns job IDs "
+            "immediately. Spawn allows explore (default) or coding. Use explore for "
+            "read-only searches, coding with exclusive "
+            "repo-relative files for isolated Git changes. Inspect checks and diff, "
+            "then integrate verified job IDs explicitly. depends_on accepts prior job IDs. "
+            "Use id for status, inspect, diff, cancel, send, retry or resume; ids for "
+            "wait (first=true for any completion) or integrate. Send guidance with message."
         ),
         "parameters": {
             "type": "object",
             "properties": {
+                "action": {"type": "string", "enum": [
+                    "run", "spawn", "list", "status", "inspect", "wait", "diff",
+                    "send", "cancel", "retry", "resume", "integrate"]},
+                "id": {"type": "string"},
+                "ids": {"type": "array", "items": {"type": "string"}},
+                "message": {"type": "string"},
+                "first": {"type": "boolean"},
+                "timeout": {"type": "number", "description": "Max seconds to wait"},
                 "tasks": {
                     "type": "array",
                     "description": "The independent subtasks to run in parallel",
@@ -102,6 +105,10 @@ FAN_OUT_TOOL = {
                             "task": {
                                 "type": "string",
                                 "description": "Complete, self-contained task description",
+                            },
+                            "name": {
+                                "type": "string",
+                                "description": "Short worker label, e.g. parser or auth tests",
                             },
                             "context": {
                                 "type": "string",
@@ -117,6 +124,8 @@ FAN_OUT_TOOL = {
                                 "enum": list(SUBAGENT_MODES),
                                 "description": "explore = read-only worker",
                             },
+                            "depends_on": {"type": "array", "items": {"type": "string"}},
+                            "files": {"type": "array", "items": {"type": "string"}},
                         },
                         "required": ["task"],
                     },
@@ -127,7 +136,6 @@ FAN_OUT_TOOL = {
                     "description": "Default mode for tasks that do not set one",
                 },
             },
-            "required": ["tasks"],
         },
     },
 }
@@ -423,6 +431,11 @@ class FanOutClient:
         self._cancelled = threading.Event()
         # One local model server cannot serve several loads at once.
         self._local_gate = threading.Lock()
+        self._board = JobBoard(self._run_job, MAX_TASKS)
+        self._current = threading.local()
+        self._warm = None
+        self._outcomes = Outcomes()
+        self._integration = threading.Lock()
 
     def bind_session(self, session, usage: Optional[dict] = None) -> None:
         """Bind the parent session; *usage* receives the workers' token use
@@ -444,7 +457,7 @@ class FanOutClient:
             return [], f"Error: at most {MAX_TASKS} tasks per fan-out"
         default_mode = str(arguments.get("mode") or "general").strip().lower()
         if default_mode not in SUBAGENT_MODES:
-            return [], f"Error: unknown mode '{default_mode}' (use general or explore)"
+            return [], f"Error: unknown mode '{default_mode}' (use general, explore or coding)"
         parsed = []
         for item in tasks:
             if not isinstance(item, dict) or not str(item.get("task") or "").strip():
@@ -453,8 +466,23 @@ class FanOutClient:
             effort = str(item.get("effort") or "").strip().lower()
             mode = str(item.get("mode") or default_mode).strip().lower()
             if mode not in SUBAGENT_MODES:
-                return [], f"Error: unknown mode '{mode}' (use general or explore)"
+                return [], f"Error: unknown mode '{mode}' (use general, explore or coding)"
+            deps = item.get("depends_on", [])
+            if not isinstance(deps, list) or not all(isinstance(d, str) for d in deps):
+                return [], "Error: depends_on must contain job IDs"
+            files = item.get("files", [])
+            if mode == "coding":
+                from .coding import normalize_files
+                if not isinstance(files, list) or not files or not all(isinstance(f, str) for f in files):
+                    return [], "Error: coding tasks require repo-relative files"
+                files = normalize_files(self._session.cwd, files)
+            elif files:
+                return [], "Error: files requires coding mode"
+            from .subagent_activity import _preview
+            label = item.get("name") or (files[0].rsplit("/", 1)[-1] if files else task)
             parsed.append({
+                "name": _preview(label, 24),
+                "files": files, "depends_on": list(dict.fromkeys(deps)),
                 "task": task,
                 "context": str(item.get("context") or "").strip(),
                 "effort": effort if effort in EFFORTS else classify_effort(task),
@@ -523,8 +551,10 @@ class FanOutClient:
         existing = env.get("PYTHONPATH", "")
         env["PYTHONPATH"] = package_root + (os.pathsep + existing if existing else "")
         env["CONCH_NO_WIZARD"] = "1"
+        env["CONCH_FANOUT_CHILD"] = "1"
         return subprocess.Popen(
             [sys.executable, "-c",
+             "import sys; sys.path.pop(0) if sys.path[0] == '' else None; "
              "from conch.fanout import worker_main; raise SystemExit(worker_main())"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             cwd=envelope.get("cwd") or None, env=env, text=True,
@@ -542,13 +572,32 @@ class FanOutClient:
         """Run one worker process to completion; never raises."""
         from .secretguard import redact_credentials
 
+        from .config import get_bool
         controller = self._session._pause_controller if self._session is not None else None
+        cancel = getattr(self._current, "cancel", self._cancelled)
+        clock = controller.active_time if controller is not None else time.monotonic
+
+        def stopped():
+            return cancel.is_set() or (controller is not None and controller.closed)
+
         try:
             if controller is not None:
-                controller.wait((self._cancelled, self._session._closed_event))
+                controller.wait((cancel, self._session._closed_event))
                 envelope = dict(envelope, pause_path=controller.export_path())
-            if self._cancelled.is_set():
+            if stopped():
                 return {"ok": False, "error": "cancelled"}
+            if get_bool(envelope.get("config", {}), "fanout_warm_workers", False):
+                from .warm_workers import WarmPool, supported
+                if supported() and type(self)._spawn is FanOutClient._spawn:
+                    try:
+                        with self._lock:
+                            if self._warm is None:
+                                self._warm = WarmPool(min(MAX_TASKS, worker_limit(envelope["config"])))
+                        return self._warm.run(envelope, timeout=timeout, cancel=stopped, clock=clock)
+                    except OSError:
+                        # The pool signals OSError only before dispatch; never replay work.
+                        if stopped():
+                            return {"ok": False, "error": "cancelled"}
             process = self._spawn(envelope)
         except AgentsCancelled:
             return {"ok": False, "error": "cancelled"}
@@ -556,14 +605,11 @@ class FanOutClient:
             return {"ok": False, "error": f"could not start a worker ({type(exc).__name__})"}
         with self._lock:
             self._processes.add(process)
-        clock = controller.active_time if controller is not None else time.monotonic
         started = clock()
         payload = json.dumps(envelope)
         try:
             while True:
-                if (self._cancelled.is_set()
-                        or (controller is not None and controller.closed)
-                        or (self._session is not None and self._session._closed_event.is_set())):
+                if stopped():
                     self._kill(process)
                     process.communicate()
                     return {"ok": False, "error": "cancelled"}
@@ -584,7 +630,7 @@ class FanOutClient:
             self._kill(process)
             with self._lock:
                 self._processes.discard(process)
-        if self._cancelled.is_set():
+        if stopped():
             return {"ok": False, "error": "cancelled"}
         try:
             result = json.loads(stdout)
@@ -612,23 +658,158 @@ class FanOutClient:
         """Stop the running fan-out: workers still running are killed and
         tasks not yet started never start. Safe from any thread."""
         self._cancelled.set()
+        self._board.cancel()
         with self._lock:
             running = list(self._processes)
         for process in running:
             self._kill(process)
 
-    def call_tool(self, name: str, arguments: dict) -> dict:  # noqa: ARG002
-        from .providers import record_session_usage
-        from .render import _get_active_ui
+    def close(self):
+        self.stop()
+        self._board.close()
+        if self._warm is not None:
+            self._warm.close()
+
+    def jobs(self):
+        return self._board.snapshot()
+
+    def review_jobs(self):
+        return self._board.review_jobs()
+
+    def integrate_review(self, jobs, selections, before_write):
+        """Resolve by identity again: reset can reuse a previous job's ID."""
+        from .coding_jobs import apply_jobs
+        with self._integration:
+            if any(self._board.get(job.id) is not job for job in jobs):
+                raise ValueError("Job changed while reviewing; reopen /diff.")
+            return apply_jobs(self._session, jobs, self._cancelled,
+                              selections=selections, before_write=before_write)
+
+    def drain_usage(self):
+        """Move worker charges to the UI thread, independent of turn boundaries."""
+        with self._lock:
+            usage = self._usage
+            self._usage = {}
+            return usage or {}
+
+    def reset(self):
+        """A conversation switch must not expose another conversation's results."""
+        self.stop()
+        self._board.close()
+        self._board = JobBoard(self._run_job, MAX_TASKS)
+        self._cancelled = threading.Event()
+
+    def control(self, action, job_id, message=""):
+        try:
+            return self._control(action, {"id": job_id, "message": message})
+        except (ValueError, OSError) as exc:
+            return f"Error: {exc}"
+
+    def _control(self, action, arguments):
+        if action in ("list", "status") and not arguments.get("id"):
+            return json.dumps(self.jobs(), ensure_ascii=False)
+        ids = arguments.get("ids") or [arguments.get("id")]
+        if not isinstance(ids, list) or not all(isinstance(i, str) and i for i in ids):
+            raise ValueError("supply a job id or ids")
+        jobs = [self._board.get(i) for i in dict.fromkeys(ids)]
+        if action == "integrate":
+            from .coding_jobs import apply_jobs
+            with self._integration:
+                return apply_jobs(self._session, jobs, self._cancelled)
+        if action == "wait":
+            timeout = arguments.get("timeout")
+            if timeout is not None and (not isinstance(timeout, (int, float)) or timeout < 0):
+                raise ValueError("timeout must be non-negative")
+            ready = self._board.wait(jobs, self._cancelled, timeout, arguments.get("first"))
+            rows = [j.inspect() if j in ready else json.dumps(j.describe()) for j in jobs]
+            return rows[0] if len(rows) == 1 else "[" + ",\n".join(rows) + "]"
+        if len(jobs) != 1:
+            raise ValueError("this action requires one job id")
+        job = jobs[0]
+        message = str(arguments.get("message") or "")
+        if action == "status":
+            return json.dumps(job.describe())
+        if action == "inspect":
+            return job.inspect()
+        if action == "diff":
+            return job.result.get("patch") or "No patch available."
+        if action == "send":
+            self._board.send(job, message)
+            return f"Queued guidance for {job.id} at its next safe boundary."
+        if action == "cancel":
+            self._board.cancel(job)
+            return f"{job.id}: {job.status}" if job.done.is_set() else f"Cancelling {job.id}"
+        if action in ("retry", "resume"):
+            if not job.done.is_set():
+                raise ValueError("job is still running; use send")
+            return self._restart(job, action, message)
+        raise ValueError(f"unknown action: {action}")
+
+    def _restart(self, job, action, message):
+        # Panel actions must not discover models, open an approval prompt or
+        # block the UI on Git. Reuse only an unchanged plan, never old authority.
+        session = self._session
+        task = dict(job.spec)
+        envelope = dict(job.envelope)
+        if (task["session_config"] != session.config or session.cwd != envelope["cwd"]
+                or task["permission"] != session.permissions.get_permission_mode()
+                or not set(envelope["tools"]) <= set(self._worker_tools()[0])):
+            raise ValueError("session settings changed; submit a new fan-out")
+        if task["mode"] == "coding":
+            from .coding_jobs import validate_authority
+            validate_authority(session)
+            if job.integrated:
+                raise ValueError("already integrated; start a new task against current HEAD")
+        if task["mode"] == "general" and task["permission"] == "prompt_all":
+            raise ValueError("this action requires a new approved fan-out")
+        if action == "resume":
+            task["context"] += "\nPrevious result:\n" + job.inspect()[:16000]
+            task["context"] += "\nPrior guidance:\n" + "\n".join(job.messages)[-16000:]
+            task["initial_patch"] = job.result.get("patch", "")
+        if message:
+            task["context"] += "\n" + message
+        envelope["context"] = task["context"]
+        shell = session.builtin_clients.get("local_shell")
+        envelope["allow_prefixes"] = sorted(getattr(shell, "_allowed_prefixes", ()) or ())
+        fresh = Job(task, envelope)
+        self._cancelled.clear()
+        self._board.submit([fresh], worker_limit(session.config))
+        return f"{fresh.id}: {fresh.status}"
+
+    def call_tool(self, name: str, arguments: dict) -> dict:
+        arguments = arguments or {}
+        action = arguments.get("action", "run")
+        try:
+            if action in ("run", "spawn"):
+                return self._text(self._submit(arguments, action == "spawn"))
+            return self._text(self._control(action, arguments))
+        except (ValueError, OSError) as exc:
+            return self._text(f"Error: {exc}")
+        except KeyboardInterrupt:
+            self.stop()
+            raise
+
+    def _submit(self, arguments, asynchronous):
+        from .config import get_bool
         from .runtime import tool_result_char_budget, truncate_middle
 
         session = self._session
         if session is None or session.chat_state is None:
-            return self._text("Error: fan_out not initialized")
-        tasks, error = self._parse(arguments or {})
+            return "Error: fan_out not initialized"
+        if asynchronous and not arguments.get("mode"):
+            arguments = dict(arguments, mode=EXPLORE_MODE)
+        tasks, error = self._parse(arguments)
         if error:
-            return self._text(error)
-        config = session.config
+            return error
+        config = dict(session.config)
+        coding = any(t["mode"] == "coding" for t in tasks)
+        if (coding or asynchronous) and any(t["mode"] == "general" for t in tasks):
+            raise ValueError("use explore or coding for background or isolated jobs")
+        if coding:
+            from .coding import base_commit
+            from .coding_jobs import validate_authority
+            validate_authority(session)
+            base = base_commit(session.cwd)
         inventory: List[ModelChoice] = []
 
         def models() -> List[ModelChoice]:
@@ -639,13 +820,16 @@ class FanOutClient:
         warnings: List[str] = []
         for task in tasks:
             task["choice"], warning = resolve_model(config, task["effort"], models)
+            if task["choice"].reason.startswith("auto") and get_bool(config, "fanout_adaptive", True):
+                task["choice"] = self._outcomes.choose(
+                    models(), task["choice"], config, task["mode"], task["effort"])
             if warning and warning not in warnings:
                 warnings.append(warning)
         # One row per task on screen: the task text gives way, not the model.
         columns = shutil.get_terminal_size(fallback=(80, 24)).columns
         plan = []
         for index, task in enumerate(tasks, start=1):
-            kind = " explore" if task["mode"] == EXPLORE_MODE else ""
+            kind = " " + task["mode"] if task["mode"] != "general" else ""
             head = f"{index}.{kind} {task['choice'].label} ({task['choice'].reason}) \u2014 "
             room = max(16, columns - len(head) - 6)
             text = " ".join(task["task"].split())
@@ -662,7 +846,7 @@ class FanOutClient:
             print(f"    {line}")
         mode = self._permission_mode(explore_only=explore_only)
         if mode is None:
-            return self._text("User declined the fan-out.")
+            return "User declined the fan-out."
         if tool_note:
             warnings.append(tool_note)
 
@@ -693,71 +877,32 @@ class FanOutClient:
             "allow_prefixes": sorted(getattr(shell, "_allowed_prefixes", ()) or ()),
         } for task in tasks]
         own = session_choice(config)
-
-        ui = _get_active_ui()
+        jobs = []
+        for task, envelope in zip(tasks, envelopes):
+            if task["mode"] == "coding":
+                task["base"] = base
+                envelope["files"] = task["files"]
+                envelope["tools"] = sorted(set(tools) & {
+                    "read_file", "grep", "glob", "edit_file", "write_file", "read_result"})
+            task.update(timeout=timeout, serialize=serialize_local, own=own,
+                        permission=session.permissions.get_permission_mode(),
+                        session_config=config, fallback_config=routed(own))
+            jobs.append(Job(task, envelope))
         self._cancelled.clear()
         started = time.monotonic()
-        # Each task is announced above; the live rows show which still run.
-        activities = [
-            ui.start_activity(f"fan-out {line[:60]}") if ui is not None else None
-            for line in plan
-        ]
-
-        def run(index: int) -> dict:
-            choice = tasks[index]["choice"]
-            token = subagent_activity.start("fan-out", tasks[index]["task"], choice.label)
-            status, summary = "failed", "no result"
-            try:
-                result = self._execute(
-                    envelopes[index], timeout,
-                    serialize_local and choice.billing == "local")
-                error = str(result.get("error") or "")
-                if (not result.get("ok") and choice.reason.startswith("auto")
-                        and choice.label != own.label and not self._cancelled.is_set()
-                        and not error.startswith("timed out")):
-                    # Auto chose from what looked usable (a key that is set, a
-                    # server that listed the model). When that turns out wrong
-                    # the task still deserves an answer from the session model.
-                    envelopes[index] = dict(envelopes[index], config=routed(own))
-                    result = self._execute(
-                        envelopes[index], timeout,
-                        serialize_local and own.billing == "local")
-                    result["fallback"] = (
-                        f"{choice.label} failed ({error or 'no result'});"
-                        f" ran on {own.label} instead")
-                if result.get("ok"):
-                    status = "done"
-                    summary = result.get("fallback") or str(result.get("summary") or "")
-                else:
-                    summary = str(result.get("error") or "no result")
-                return result
-            except BaseException as exc:
-                summary = f"{type(exc).__name__}: {exc}"
-                raise
-            finally:
-                if status != "done" and self._cancelled.is_set():
-                    status = "cancelled"
-                subagent_activity.finish(token, status, summary)
-                if activities[index] is not None:
-                    ui.end_activity(activities[index])
-
-        with ThreadPoolExecutor(max_workers=min(limit, len(tasks))) as pool:
-            futures = [pool.submit(run, index) for index in range(len(tasks))]
-            try:
-                results = []
-                for future in futures:
-                    while True:
-                        try:
-                            results.append(future.result(timeout=PauseController.POLL_SECONDS))
-                            break
-                        except FutureTimeout:
-                            # Park the calling turn too, releasing its global
-                            # execution lock while child processes are paused.
-                            checkpoint(cancelled=(self._cancelled,))
-            except BaseException:
-                # Ctrl+C stops the whole fan-out, not just the wait for it.
-                self.stop()
-                raise
+        self._board.submit(jobs, limit)
+        if asynchronous:
+            return "\n".join([*warnings, *(f"{job.id}: {job.status} — {job.spec['task'][:120]}"
+                                             for job in jobs)])
+        try:
+            self._board.wait(jobs, self._cancelled)
+        except BaseException:
+            self.stop()
+            raise
+        for job in jobs:
+            if job.failure:
+                raise job.failure
+        results = [job.result for job in jobs]
         elapsed = time.monotonic() - started
 
         budget = max(1500, tool_result_char_budget(session.provider, config) // len(tasks))
@@ -773,11 +918,8 @@ class FanOutClient:
             tokens_out = int(result.get("output_tokens") or 0)
             provider = str(result.get("provider") or choice.provider)
             model = str(result.get("model") or choice.model)
-            if self._usage is not None and (tokens_in or tokens_out):
-                record_session_usage(
-                    self._usage, provider, model, tokens_in, tokens_out,
-                    envelopes[index - 1]["config"], count_turn=False)
-            status = "done" if result.get("ok") else "failed"
+            job = jobs[index - 1]
+            status = job.status
             print(
                 f"  \033[2m  {index}. {status} \u00b7 {provider}/{model} \u00b7"
                 f" {result.get('seconds', 0.0):.1f}s \u00b7 {tokens_in:,} in /"
@@ -793,8 +935,63 @@ class FanOutClient:
                 if result.get("ok")
                 else f"FAILED: {result.get('error') or 'no result'}"
             )
-            sections.append(f"{head}\n{used}\n{body}")
-        return self._text("\n\n".join(sections))
+            if task["mode"] == "coding":
+                body = truncate_middle(job.inspect(), budget)
+            sections.append(f"{head} ({job.id}: {status})\n{used}\n{body}")
+        return "\n\n".join(sections)
+
+    def _run_job(self, job):
+        from .render import _get_active_ui
+        ui = _get_active_ui()
+        activity = ui.start_activity(f"fan-out {job.id}: {job.spec['task'][:60]}") if ui else None
+        self._current.cancel = job.cancel
+        try:
+            choice = job.spec["choice"]
+            own = job.spec["own"]
+            result = self._attempt(job, choice, job.envelope)
+            error = str(result.get("error") or "")
+            if (not result.get("ok") and choice.reason.startswith("auto")
+                    and choice.label != own.label and not job.cancel.is_set()
+                    and not result.get("status") and not error.startswith("timed out")):
+                result = self._attempt(job, own, dict(job.envelope, config=job.spec["fallback_config"]))
+                result["fallback"] = f"{choice.label} failed ({error}); ran on {own.label} instead"
+            return result
+        finally:
+            del self._current.cancel
+            if activity is not None:
+                ui.end_activity(activity)
+
+    def _attempt(self, job, choice, envelope):
+        from .config import get_bool
+        from .providers import record_session_usage
+        task = job.spec
+        config = envelope["config"]
+        serial = task["serialize"] and choice.billing == "local"
+        job.activity = f"running {choice.label}"
+        if task["mode"] == "coding":
+            from .coding_jobs import run_coding
+            result = run_coding(job, envelope, self._execute, serial, self._session._pause_controller)
+        else:
+            result = self._execute(envelope, task["timeout"], serial)
+        usage = {}
+        if result.get("input_tokens") or result.get("output_tokens"):
+            record_session_usage(
+                usage, result.get("provider") or choice.provider, result.get("model") or choice.model,
+                int(result.get("input_tokens") or 0), int(result.get("output_tokens") or 0),
+                config, count_turn=False, cache_read_tokens=int(result.get("cache_read_tokens") or 0),
+                cache_write_tokens=int(result.get("cache_write_tokens") or 0))
+            with self._lock:
+                if self._usage is not None:
+                    from .providers import add_usage
+                    add_usage(self._usage, usage)
+        result["cost"] = usage.get("cost", 0.0)
+        if (not job.cancel.is_set() and get_bool(config, "fanout_adaptive", True)
+                and fanout_setting(task["session_config"]).lower() == "auto"):
+            self._outcomes.record(
+                choice, config, task["mode"], task["effort"],
+                result.get("status") or ("finished" if result.get("ok") else "failed"),
+                result.get("seconds", 0.0), result["cost"])
+        return result
 
 
 # ---------------------------------------------------------------------------
@@ -839,6 +1036,7 @@ def run_envelope(envelope: dict) -> dict:
         shell = clients.get("local_shell")
         if shell is not None:
             shell.allow_prefixes(envelope.get("allow_prefixes") or [])
+            shell.worker_process_group = os.environ.get("CONCH_FANOUT_CHILD") == "1"
             # A worker's process ends with its one bounded turn, and the
             # parent could never watch or stop what it left running.
             shell.set_background_allowed(
@@ -862,13 +1060,20 @@ def run_envelope(envelope: dict) -> dict:
                 definition for definition in definitions
                 if definition.get("function", {}).get("name") in clients
             ]
+        if envelope.get("mode") == "coding":
+            from .coding_jobs import restrict_edits
+            restrict_edits(clients, envelope["files"], session.cwd)
+            prompt += ("\nWork in this private Git checkout. Edit only these repo-relative paths: "
+                       + ", ".join(envelope["files"]) + ". The supervisor runs verification.")
         task = str(envelope.get("task") or "")
         context = str(envelope.get("context") or "")
         messages = [
             {"role": "system", "content": prompt},
             {"role": "user", "content": task if not context else f"{task}\n\nContext:\n{context}"},
         ]
-        reply, usage = session.run_turn(messages, tools=tools or None, tool_map=tool_map)
+        steer = mailbox_reader(envelope["mailbox"]) if envelope.get("mailbox") else None
+        reply, usage = session.run_turn(messages, tools=tools or None, tool_map=tool_map,
+                                        steering_fn=steer)
     except AgentsCancelled:
         return {"ok": False, "error": "cancelled"}
     except Exception as exc:  # noqa: BLE001 - one bounded task per process
@@ -880,9 +1085,12 @@ def run_envelope(envelope: dict) -> dict:
         "model": str(usage.get("model") or session.model),
         "input_tokens": int(usage.get("input_tokens") or 0),
         "output_tokens": int(usage.get("output_tokens") or 0),
+        "cache_read_tokens": int(usage.get("cache_read_input_tokens") or 0),
+        "cache_write_tokens": int(usage.get("cache_creation_input_tokens") or 0),
+        "received": steer.seen if steer else 0,
     }
     summary = str(reply or "").strip()
-    if not summary:
+    if not summary or usage.get("undispatchable") or usage.get("error"):
         return dict(outcome, ok=False,
                     error=str(usage.get("error") or "the worker produced no reply"))
     return dict(outcome, ok=True, summary=summary)

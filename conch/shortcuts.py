@@ -3,39 +3,114 @@ not a new binding: macOS Option-as-Meta and Alt both send an Escape prefix.
 """
 from __future__ import annotations
 
+import re
 import sys
+
+
+_DEFAULTS = {
+    "palette": "Ctrl+P", "pending": "Ctrl+Q", "followup": "Alt+Q",
+    "newline": "Alt+Enter", "details": "Alt+R", "update": "Alt+U",
+    "attachments": "Alt+O", "agents": "Alt+A", "diff": "Alt+D",
+    "plan": "Alt+P", "context": "Alt+C", "activity": "Alt+T",
+    "layout": "Alt+L", "quiet": "Alt+K",
+}
+
+
+def keybindings(config: dict) -> tuple[dict, str]:
+    """Validate the whole map, allowing swaps but never shadowing Ctrl+C/D,
+    Tab, Enter, Backspace, or another action.
+    """
+    values = config.get("keybindings", {})
+    mapping = _DEFAULTS.copy()
+    try:
+        if isinstance(values, str):
+            items = [entry.partition(":")[::2] for entry in values.split(",") if entry.strip()]
+        elif isinstance(values, dict):
+            items = values.items()
+        else:
+            raise ValueError("expected action:key pairs")
+        changed = set()
+        for name, value in items:
+            name = str(name).lower().strip()
+            if name not in mapping:
+                raise ValueError("unknown action")
+            if name in changed:
+                raise ValueError(f"duplicate action {name}")
+            changed.add(name)
+            chord = str(value).lower().strip()
+            if re.fullmatch(r"(alt|option)\+([a-z0-9]|enter)", chord):
+                key = "Alt+" + chord.split("+")[1].capitalize()
+            elif re.fullmatch(r"ctrl\+[a-z]", chord) and chord[-1] not in "cdhijm":
+                key = "Ctrl+" + chord[-1].upper()
+            elif re.fullmatch(r"f([1-9]|1[0-2])", chord):
+                key = chord.upper()
+            else:
+                raise ValueError(f"invalid or reserved key for {name}")
+            mapping[name] = key
+        taken = {}
+        for action, key in mapping.items():
+            if key in taken:
+                raise ValueError(f"{taken[key]} and {action} both use {key}")
+            taken[key] = action
+    except ValueError as exc:
+        return _DEFAULTS.copy(), f"Invalid keybindings: {exc} · using defaults"
+    return mapping, ""
+
+
+def key_sequence(chord: str) -> tuple:
+    if chord.startswith("Alt+"):
+        return ("escape", chord[4:].lower())
+    return (chord.lower().replace("ctrl+", "c-"),)
+
+
+def key_label(chord: str) -> str:
+    return meta_key(chord[4:]) if chord.startswith("Alt+") else chord
 
 
 def meta_key(key: str) -> str:
     return ("Option+" if sys.platform == "darwin" else "Alt+") + key
 
 
-def shortcut_text(query: str = "") -> str:
+def shortcut_text(query: str = "", config: dict = None) -> str:
     """Group Conch's bindings by where they work; search keys, actions or sections."""
+    mapping, warning = keybindings(config or {})
+    keys = {name: key_label(chord) for name, chord in mapping.items()}
     groups = {
         "Chat": [
             ("Enter", "Send; during a turn, steer at the next safe boundary"),
-            (meta_key("Q"), "Queue a follow-up instead of steering"),
-            (meta_key("R"), "Hide or show reasoning and progress"),
-            (meta_key("U"), "When an update is available: save, update and restart (idle, no draft or pending input)"),
-            (meta_key("Enter"), "Insert a newline"),
-            ("Ctrl+Q", "Open pending messages"),
-            ("/ or Ctrl+P", "Browse commands"),
+            ("!command", "Run now; Enter again sends the output, Ctrl+C discards it"),
+            (keys["attachments"], "Inspect ! attachments; Up/Down selects, PgUp/PgDn scroll, Delete removes or cancels"),
+            (keys["followup"], "Queue a follow-up instead of steering"),
+            (keys["details"], "Hide or show reasoning and progress"),
+            (keys["update"], "When an update is available: save, update and restart (idle, no draft or pending input)"),
+            (keys["newline"], "Insert a newline"),
+            (keys["pending"], "Open pending messages"),
+            ("/ or " + keys["palette"], "Browse commands and actions without losing your draft"),
+            ("@ then Tab", "Insert a source; Up/Down selects, Esc closes, Enter sends"),
             ("Ctrl+C", "Stop work; when idle, cancel input (twice to exit)"),
             ("Ctrl+D", "Exit with an empty draft; otherwise delete at the cursor"),
         ],
+        "Workspace": [
+            (keys["agents"], "/agents · workers, dependencies and results"),
+            (keys["diff"], "/diff · review changes"),
+            (keys["plan"], "/plan · inspect the task list"),
+            (keys["context"], "/context · inspect sources and token cost"),
+            (keys["activity"], "/activity · review recent actions"),
+            (keys["layout"], "/layout · cycle Focus, Code, Swarm and Auto"),
+            (keys["quiet"], "/quiet · toggle routine progress"),
+        ],
         "Command browser": [
-            ("Type", "Filter commands"),
+            ("Type", "Fuzzy search command names, descriptions and actions"),
             ("Up / Down", "Select a command; PgUp / PgDn move a page"),
             ("Enter / Tab", "Run the command / fill it without running"),
-            ("Esc", "Dismiss; restore the draft when opened with Ctrl+P"),
+            ("Esc", "Dismiss; restore the draft when opened with " + keys["palette"]),
         ],
         "Pending messages": [
             ("Up / Down", "Select pending guidance or a follow-up"),
             ("Enter", "Edit the selection; Enter again saves it"),
-            (meta_key("Enter"), "Insert a newline while editing"),
+            (keys["newline"], "Insert a newline while editing"),
             ("Delete / Backspace", "Remove the selected message"),
-            ("Esc", "Cancel the edit or close the list; Ctrl+Q closes either"),
+            ("Esc", f"Cancel the edit or close the list; {keys['pending']} closes either"),
         ],
         "Model picker": [
             ("Type", "Filter models"),
@@ -62,12 +137,17 @@ def shortcut_text(query: str = "") -> str:
             ("d or Delete", "Request deletion; y confirms, any other key cancels"),
             ("q / Esc / Ctrl+C", "Leave the page (Esc clears an active filter first)"),
         ],
-        "Subagents": [
-            ("Up / Down", "Move through settings (also k / j or Ctrl+P / Ctrl+N)"),
-            ("Enter", "Edit a value or choose its model; Enter saves, Esc cancels"),
+        "Subagents (/agents)": [
+            ("Tab / Shift+Tab", "Switch between settings, jobs and recent activity"),
+            ("Up / Down", "Select a setting, job or run (also k / j or Ctrl+P / Ctrl+N)"),
+            ("Enter", "Edit a setting, inspect a job or read a saved summary"),
             ("Delete / Backspace", "Reset a setting to its default"),
             ("a / x", "Auto-select the fan-out model / stop running fan-out"),
-            ("Esc / q / Ctrl+C", "Close the panel"),
+            ("d / m", "View a job's diff / message the selected job"),
+            ("c / r / u", "Cancel / retry / resume the selected job"),
+            ("Enter / Esc", "Save or send / cancel an edit or message"),
+            ("PgUp / PgDn", "Page through jobs, activity, results or a diff"),
+            ("Esc / q / Ctrl+C", "Back or close the panel; Ctrl+C closes directly"),
         ],
         "Menus and prompts": [
             ("Type, Up / Down", "Filter and navigate choices"),
@@ -90,6 +170,8 @@ def shortcut_text(query: str = "") -> str:
                  if all(word in f"{heading} {key} {action}".casefold() for word in words)]
         if lines:
             sections.append("\n".join([heading, *lines]))
+    if not query and warning:
+        sections.insert(0, warning)
     return "\n\n".join(sections) or "No matching shortcuts."
 
 
@@ -110,8 +192,8 @@ async def browse_shortcuts(config: dict) -> None:
     from .themes import colors_disabled, current_scheme, style_for
 
     query = TextArea(multiline=False, prompt="Filter: ")
-    body = TextArea(text=shortcut_text(), read_only=True, scrollbar=True, focusable=False)
-    query.buffer.on_text_changed += lambda _: setattr(body, "text", shortcut_text(query.text))
+    body = TextArea(text=shortcut_text(config=config), read_only=True, scrollbar=True, focusable=False)
+    query.buffer.on_text_changed += lambda _: setattr(body, "text", shortcut_text(query.text, config))
     keys = KeyBindings()
 
     @keys.add("up")

@@ -74,11 +74,17 @@ def run_ui_mode(mode):
             ui._change(setattr, ui._output, "write", record_output_mode)
         try:
             ui.set_queue_enabled(True)
-            if mode == "queue-off":
+            if mode in ("queue-off", "shell-off"):
                 ui.set_queue_enabled(False)
-            ui.set_busy(True)
+            ui.set_busy(mode != "shell-idle")
             emit("READY")
-            time.sleep(1.0)  # The harness submits queued text and/or a draft.
+            if mode == "panel-escape":
+                from conch.continuity import _menu
+
+                ui.read_message()
+                ui.run_panel(lambda: _menu({}, "PICKER-OPEN", ["Cancel"], lambda _: "", ["Esc exit"]))
+            elif not mode.startswith("shell-"):
+                time.sleep(1.0)  # The harness submits queued text and/or a draft.
 
             def wait_for_ui(predicate):
                 deadline = time.monotonic() + 10
@@ -129,6 +135,16 @@ def run_ui_mode(mode):
                 wait_for_ui(lambda: ui._modal == "queue")
                 emit("LIST-OPEN")
                 wait_for_ui(lambda: ui._modal is None)
+            elif mode in ("shell-busy", "shell-off"):
+                # Hold the turn open until a command completes, then reach
+                # a safe boundary *before* the operator presses Enter again.
+                wait_for_ui(lambda: ui._shell_runs and all(ui._shell_runs.values()))
+                results["BEFORE="] = ui.take_steering()
+                results["PENDING="] = ui._change(lambda: len(ui._messages))
+                emit("BOUNDARY")
+                if mode == "shell-busy":
+                    wait_for_ui(lambda: bool(ui._messages))
+                    results["STEERING="] = ui.take_steering()
             elif mode == "steering":
                 # guide, next-turn, /help, exit, and the pasted block.
                 wait_for_ui(lambda: len(ui._messages) == 5)
@@ -203,7 +219,7 @@ def run_ui_mode(mode):
                 emit("RESUMED-INPUT" if "handoff" in mode else "DRAINING")
                 while True:
                     try:
-                        message = ui.read_message()
+                        message = ui.read_message().payload
                     except EOFError:
                         break
                     if message == "quit":
@@ -254,7 +270,8 @@ def main():
         block = multiline.read_paste_block()
         emit("PASTE=", repr(block))
 
-    elif mode in ("typeahead", "handoff", "nested-handoff", "approval", "steering",
+    elif mode in ("shell-idle", "shell-busy", "shell-off", "panel-escape",
+                  "typeahead", "handoff", "nested-handoff", "approval", "steering",
                   "queue-off", "queue-edit", "queue-selection", "queue-delete",
                   "queue-read", "queue-close", "approval-edit", "details", "publication"):
         run_ui_mode(mode)

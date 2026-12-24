@@ -86,7 +86,9 @@ _PLACEHOLDER_VALUE_RE = re.compile(
 
 #: Candidate for the entropy rule: long, unbroken, digit-bearing token.
 _LONG_TOKEN_RE = re.compile(
-    r"(?=[A-Za-z0-9_\-+/=]*\d)[A-Za-z0-9_\-+/=]{20,}"
+    # Only the start of a run can match first. Retrying the digit lookahead
+    # at every suffix makes large, digit-free tool output quadratic.
+    r"(?<![A-Za-z0-9_\-+/=])(?=[A-Za-z0-9_\-+/=]*\d)[A-Za-z0-9_\-+/=]{20,}"
 )
 _AUTH_WORD_NEAR_RE = re.compile(r"(?i)\b" + _AUTH_WORD + r"\b|\bauth\b")
 _VERCEL_NEAR_RE = re.compile(r"(?i)\bvercel\b")

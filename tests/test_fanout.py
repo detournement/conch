@@ -485,6 +485,24 @@ class RealWorkerTests(unittest.TestCase):
         del parent.client._run_worker  # the real process boundary
         return parent
 
+    def test_warm_background_cancel_does_not_kill_other_job_or_charge_wait_twice(self):
+        parent = self.parent(fanout_concurrency="2", fanout_warm_workers="true")
+        _Endpoint.delay = .7
+
+        def action(**args):
+            return parent.client.call_tool("fan_out", args)["content"][0]["text"]
+
+        self.assertIn("j2:", action(action="spawn", tasks=[{"task": "one"}, {"task": "two"}]))
+        deadline = time.monotonic() + 5
+        while len(_Endpoint.arrivals) < 2 and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertEqual(len(_Endpoint.arrivals), 2)
+        action(action="cancel", id="j1")
+        self.assertEqual(json.loads(action(action="wait", id="j1"))["status"], "cancelled")
+        self.assertEqual(json.loads(action(action="wait", id="j2"))["summary"], "done: two")
+        action(action="wait", id="j2")
+        self.assertEqual(parent.usage["input_tokens"], 50)
+
     def test_tasks_run_in_separate_processes_at_the_same_time(self):
         _Endpoint.delay = 1.5
         parent = self.parent(fanout_concurrency="3")

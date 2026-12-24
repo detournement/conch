@@ -2,15 +2,17 @@
 
 When the working directory is inside a git repository, build a compact
 structural overview — ranked file list plus top-level symbols — within a
-~1k-token budget (the aider repo-map pattern, cheap tree+regex version).
+~1k-token budget (the aider repo-map pattern).
 Injected into the system prompt at session start.
 """
 
 from __future__ import annotations
 
+import ast
 import os
 import re
 import subprocess
+from functools import lru_cache
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -41,10 +43,8 @@ _SKIP_NAME_RE = re.compile(
     r"(^\.)|(\.lock$)|(-lock\.(json|yaml)$)|(\.min\.(js|css)$)"
 )
 
-# Top-level symbol patterns per extension (cheap regex version; tree-sitter
-# is the plan's "later").
+# Patterns for languages without an installed grammar.
 _SYMBOL_PATTERNS: Dict[str, List[re.Pattern]] = {
-    ".py": [re.compile(r"^(?:class|def)\s+([A-Za-z_]\w*)", re.MULTILINE)],
     ".go": [re.compile(r"^func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)", re.MULTILINE),
             re.compile(r"^type\s+([A-Za-z_]\w*)", re.MULTILINE)],
     ".rs": [re.compile(r"^(?:pub\s+)?(?:fn|struct|enum|trait)\s+([A-Za-z_]\w*)", re.MULTILINE)],
@@ -58,6 +58,72 @@ _JS_PATTERNS = [
 ]
 for _ext in (".js", ".jsx", ".ts", ".tsx"):
     _SYMBOL_PATTERNS[_ext] = _JS_PATTERNS
+
+
+@lru_cache(maxsize=6)
+def _grammar(ext: str):
+    """Cache immutable languages, not mutable parsers shared between agents."""
+    try:
+        from tree_sitter import Language
+
+        if ext in (".py", ".pyi"):
+            import tree_sitter_python as py
+            return Language(py.language())
+        if ext in (".js", ".jsx"):
+            import tree_sitter_javascript as js
+            return Language(js.language())
+        if ext in (".ts", ".tsx"):
+            import tree_sitter_typescript as ts
+            return Language(ts.language_tsx() if ext == ".tsx" else ts.language_typescript())
+    except (ImportError, ValueError, TypeError, AttributeError):
+        # Missing optional dependencies or incompatible grammar ABI.
+        return None
+
+
+def syntax_tree(ext: str, data: bytes):
+    """Parse with a locally installed grammar. Never download grammars."""
+    language = _grammar(ext)
+    if language is not None:
+        from tree_sitter import Parser
+        return Parser(language).parse(data).root_node
+
+
+_DECLARATIONS = frozenset({
+    "function_definition", "class_definition", "function_declaration",
+    "generator_function_declaration", "class_declaration", "variable_declarator",
+    "interface_declaration", "type_alias_declaration", "enum_declaration",
+    "abstract_class_declaration", "method_definition",
+})
+
+
+def _top_level(node):
+    for child in node.named_children:
+        if child.type in _DECLARATIONS:
+            name = child.child_by_field_name("name")
+            if name and name.type in ("identifier", "type_identifier"):
+                yield name.text.decode("utf-8", errors="replace")
+        elif child.type in ("export_statement", "decorated_definition",
+                            "lexical_declaration", "variable_declaration"):
+            yield from _top_level(child)
+
+
+def _symbol_names(ext: str, data: bytes):
+    tree = syntax_tree(ext, data)
+    if tree is not None:
+        yield from _top_level(tree)
+    elif ext in (".py", ".pyi"):
+        try:
+            module = ast.parse(data.decode("utf-8-sig"))
+        except (SyntaxError, ValueError, RecursionError):
+            return
+        for node in module.body:
+            if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                yield node.name
+    else:
+        text = data.decode("utf-8", errors="replace")
+        for pattern in _SYMBOL_PATTERNS[ext]:
+            for match in pattern.finditer(text):
+                yield match.group(1)
 
 
 def find_git_root(start_dir: str = "") -> Optional[Path]:
@@ -111,27 +177,25 @@ def _rank(path: str) -> int:
 
 
 def _symbols(root: Path, rel_path: str, limit: int = 12) -> List[str]:
-    patterns = _SYMBOL_PATTERNS.get(os.path.splitext(rel_path)[1].lower())
-    if not patterns:
+    ext = os.path.splitext(rel_path)[1].lower()
+    if ext not in (".py", ".pyi") and ext not in _SYMBOL_PATTERNS:
         return []
+    from .filetools import sensitive_path_reason
+
     full = root / rel_path
     try:
-        if full.stat().st_size > MAX_FILE_BYTES:
+        if (not full.is_file() or full.resolve() != root.resolve() / rel_path
+                or sensitive_path_reason(str(full)) or full.stat().st_size > MAX_FILE_BYTES):
             return []
-        text = full.read_text(errors="replace")
-    except OSError:
+        data = full.read_bytes()
+    except (OSError, RuntimeError):
         return []
     found: List[str] = []
-    seen = set()
-    for pattern in patterns:
-        for match in pattern.finditer(text):
-            symbol = match.group(1)
-            if symbol.startswith("_") or symbol in seen:
-                continue
-            seen.add(symbol)
+    for symbol in _symbol_names(ext, data):
+        if not symbol.startswith("_") and symbol not in found:
             found.append(symbol)
             if len(found) >= limit:
-                return found
+                break
     return found
 
 
@@ -186,7 +250,9 @@ def build_map_for_root(root: Path, budget_chars: int = REPO_MAP_BUDGET_CHARS) ->
     remaining = len([p for _, p in ranked if p not in listed])
     if remaining:
         lines.append(f"  ... and {remaining} more files")
-    return "\n".join(lines)
+    from .filetools import _redact
+
+    return _redact("\n".join(lines))[0]
 
 
 # Session cache: the map is built once per (cwd) and reused for prompt

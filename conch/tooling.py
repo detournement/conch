@@ -10,7 +10,7 @@ import stat as _stat
 import subprocess
 import time
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -26,6 +26,9 @@ PINNED_TOOL_NAMES = {
     "manage_tools",
     "todo_list",
     "delegate_task",
+    "fan_out",
+    "code_intel",
+    "read_result",
     "skill_manage",
     "conch_introspect",
     # Changing its own settings when asked must work on local models too,
@@ -91,13 +94,20 @@ def normalize_permission_mode(mode: str) -> str:
 class PermissionState:
     """Agent/permission mode owned by one session."""
 
-    __slots__ = ("_agent_mode", "_permission_mode")
+    __slots__ = ("_agent_mode", "_permission_mode", "_task_commands", "_task_files")
 
     def __init__(self, agent_mode: bool = False,
                  permission_mode: str = "prompt_all"):
         self._agent_mode = bool(agent_mode)
         self._permission_mode = "prompt_all"
         self.set_permission_mode(permission_mode)
+        self.begin_task()
+
+    def begin_task(self) -> None:
+        """Start a new foreground request. Synchronous delegates share these
+        sets; replacing them also retires any outstanding prompt's grants."""
+        self._task_commands: Set[Tuple[str, str, str]] = set()
+        self._task_files: Set[Tuple[str, str]] = set()
 
     def set_agent_mode(self, enabled: bool):
         self._agent_mode = bool(enabled)
@@ -177,7 +187,7 @@ REMOTE_SAFE_COMMAND_PREFIXES = (
     "grep",
 )
 
-_SHELL_CHAIN_RE = re.compile(r"[;&|`><]|\$\(")
+_SHELL_CHAIN_RE = re.compile(r"[;&|`><$\r\n]")
 
 # One shell "segment": no newline, pipe, `;` or `&` — so an option is only
 # tied to the command it actually belongs to (`find … -delete`, not
@@ -316,7 +326,8 @@ def is_safe_command(cmd: str) -> bool:
         ):
             return False
         if executable == "git" and any(
-            token in ("--ext-diff", "--textconv") for token in lowered
+            token in ("--ext-diff", "--textconv") or token.startswith("--output")
+            for token in lowered
         ):
             return False
     return any(
@@ -480,15 +491,18 @@ def select_relevant_tools(tools: List[dict], query: str, limit: int,
     """
     if limit <= 0 or len(tools) <= limit:
         return tools
+    ranked, pinned = rank_tools(tools, query, pinned_names)
+    return ranked[:max(0, limit - len(pinned))] + pinned[:limit]
+
+
+def rank_tools(tools: List[dict], query: str, pinned_names=None):
+    """Score once per catalog/query, independent of the request's caps."""
     always = PINNED_TOOL_NAMES | set(pinned_names or ())
     pinned: List[dict] = []
     others: List[dict] = []
     for tool in tools:
         name = tool.get("function", {}).get("name", "")
         (pinned if name in always else others).append(tool)
-    slots = limit - len(pinned)
-    if slots <= 0:
-        return pinned[:limit]
     words = {w for w in re.split(r"[^a-z0-9]+", (query or "").lower()) if len(w) > 2}
     scored = []
     for idx, tool in enumerate(others):
@@ -497,7 +511,7 @@ def select_relevant_tools(tools: List[dict], query: str, limit: int,
         score = sum(1 for w in words if w in haystack)
         scored.append((-score, idx, tool))
     scored.sort(key=lambda item: (item[0], item[1]))
-    return [tool for _, _, tool in scored[:slots]] + pinned
+    return [tool for _, _, tool in scored], pinned
 
 
 def auto_disable_oversized_groups(all_tools: List[dict], tool_map: dict, prefs: dict) -> tuple[dict, List[tuple[str, int]]]:
@@ -1014,7 +1028,10 @@ class LocalShellClient:
 
     def __init__(self, permissions: Optional[PermissionState] = None):
         self.policy = LocalShellPolicy()
+        # Only operator configuration reaches the worker envelope. Never
+        # mix interactive grants into this set (or into SSH's allowlist).
         self._allowed_prefixes: set[str] = set()
+        self._repo_families: Set[Tuple[str, str]] = set()
         self._result_budget = self.DEFAULT_RESULT_BUDGET
         self._permissions = permissions
         self._cwd: Optional[str] = None
@@ -1023,6 +1040,8 @@ class LocalShellClient:
         # machine. Approval/permission logic above is deliberately
         # backend-blind — the sandbox changes where, never whether.
         self._exec_backend = None
+        self.worker_process_group = False
+        self._capture_budget = None
         # Called with the command right before an approved command runs
         # (app.py uses it for the pre-turn git checkpoint behind /undo).
         self._before_run = None
@@ -1153,6 +1172,8 @@ class LocalShellClient:
 
     def bind_permissions(self, permissions: Optional[PermissionState]):
         """Adopt a session's permission state (None = process default)."""
+        if permissions is not self._permissions:
+            self._repo_families.clear()
         self._permissions = permissions
 
     def permissions(self) -> PermissionState:
@@ -1170,34 +1191,45 @@ class LocalShellClient:
             self._result_budget = budget_chars
 
     def allow_prefixes(self, prefixes):
-        """Seed the always-allow list (config key allow_prefixes)."""
+        """Seed eligible command families from the operator's allow_prefixes."""
         for prefix in prefixes or []:
             prefix = str(prefix).strip()
             if prefix:
                 self._allowed_prefixes.add(prefix)
 
     def _prefix_allowed(self, cmd: str) -> bool:
-        prefix = command_prefix(cmd)
-        return bool(prefix) and prefix in self._allowed_prefixes
+        if not self._allowed_prefixes or command_prefix(cmd) not in self._allowed_prefixes:
+            return False
+        from .approvals import command_scope
+
+        scope = command_scope(cmd, self._cwd or os.getcwd())
+        return bool(scope and scope.family and scope.family in self._allowed_prefixes)
 
     def _text(self, msg: str) -> dict:
         return {"content": [{"type": "text", "text": msg}]}
 
-    def _run_process(self, command, timeout: int, *, shell: bool) -> dict:
+    def set_capture_budget(self, budget_chars: int):
+        """A larger retrievable model result must not enlarge direct ! output."""
+        self._capture_budget = budget_chars
+
+    def _run_process(self, command, timeout: int, *, shell: bool, cancel=None) -> dict:
         import os
         import pty
         import select
         import errno
         import re as _re
         from .render import _get_active_ui
-        stream_output = _get_active_ui() is None
+        # Operator commands publish their captured result through the composer,
+        # not through stderr on the worker thread.
+        stream_output = cancel is None and _get_active_ui() is None
         effective_timeout = timeout if timeout > 0 else 60
 
         # A PTY preserves useful terminal-formatted output, but stdin is
         # deliberately /dev/null and the child has no controlling terminal.
         # Credential prompts belong exclusively to interactive_terminal.
         master_fd, slave_fd = pty.openpty()
-        capture_budget = max(256, int(self._result_budget))
+        budget = self._result_budget if cancel is not None else (self._capture_budget or self._result_budget)
+        capture_budget = max(256, int(budget))
         head_cap = max(1, int(capture_budget * 0.67))
         tail_cap = max(1, int(capture_budget * 0.23))
         captured_head = ""
@@ -1224,7 +1256,7 @@ class LocalShellClient:
                 command, shell=shell, cwd=self._cwd,
                 stdin=subprocess.DEVNULL, stdout=slave_fd, stderr=slave_fd,
                 close_fds=True,
-                preexec_fn=os.setsid,
+                start_new_session=not self.worker_process_group,
             )
             os.close(slave_fd)
             slave_fd = -1
@@ -1232,12 +1264,20 @@ class LocalShellClient:
             try:
                 while True:
                     remaining = deadline - time.time()
-                    if remaining <= 0:
-                        proc.kill()
-                        capture(
-                            sanitizer.finish()
-                            + f"\nCommand timed out after {effective_timeout}s"
-                        )
+                    if remaining <= 0 or (cancel is not None and cancel.is_set()):
+                        import signal
+                        try:
+                            # A worker and all its commands belong to the same
+                            # disposable process group, reaped by its supervisor.
+                            if self.worker_process_group:
+                                proc.kill()
+                            else:
+                                os.killpg(proc.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        capture(sanitizer.finish() + (
+                            f"\nCommand timed out after {effective_timeout}s"
+                            if remaining <= 0 else "\nCommand cancelled"))
                         break
                     try:
                         rlist, _, _ = select.select([master_fd], [], [], min(remaining, 0.5))
@@ -1308,9 +1348,9 @@ class LocalShellClient:
             output = f"(no output, exit code {proc.returncode})"
         elif proc.returncode != 0:
             output += f"\n(exit code {proc.returncode})"
-        if len(output) > self._result_budget:
+        if len(output) > budget:
             from .runtime import truncate_middle
-            output = truncate_middle(output, self._result_budget)
+            output = truncate_middle(output, budget)
         return self._text(output)
 
     def set_exec_backend(self, backend) -> None:
@@ -1326,13 +1366,30 @@ class LocalShellClient:
     def exec_backend(self):
         return self._exec_backend
 
-    def _run_command(self, cmd: str, timeout: int, background: bool = False) -> dict:
+    def run_operator_command(self, cmd: str, cancel) -> str:
+        """Explicit interactive ! input only. Never exposed via call_tool."""
+        from .policy import evaluate_required_policy
+
+        decision = evaluate_required_policy("pre_tool_use", {
+            "tool": "local_shell", "arguments": {"command": cmd}, "operator_command": True,
+        })
+        if not decision.allowed:
+            return f"Denied by required policy: {decision.reason or decision.check}"
+        try:
+            result = self._run_command(cmd, 60, cancel=cancel)
+        except (OSError, ValueError) as exc:
+            return f"Command failed: {exc}"
+        return result["content"][0]["text"]
+
+    def _run_command(self, cmd: str, timeout: int, background: bool = False, *, cancel=None) -> dict:
         self._fire_before_run(cmd)
+        if cancel is not None and cancel.is_set():
+            return self._text("Command cancelled")
         if background:
             return self._start_background(cmd)
         backend = self._exec_backend
         if backend is None:
-            return self._run_process(cmd, timeout, shell=True)
+            return self._run_process(cmd, timeout, shell=True, cancel=cancel)
         from .execbackend import SandboxError
         try:
             argv = backend.wrap_argv(cmd)
@@ -1341,7 +1398,7 @@ class LocalShellClient:
         if argv is not None:
             # docker path: exec argv streams through the normal PTY
             # capture, so live output and budgets behave exactly as local.
-            return self._run_process(argv, timeout, shell=False)
+            return self._run_process(argv, timeout, shell=False, cancel=cancel)
         try:
             output, returncode = backend.run(cmd, timeout)
         except SandboxError as exc:
@@ -1382,32 +1439,42 @@ class LocalShellClient:
             where = "Run locally in the background:"
         else:
             where = "Run locally:"
-        print(f"\n  \033[1;33m\u26a0 {where}\033[0m \033[1m{cmd}\033[0m", flush=True)
+        from .approvals import command_scope, preview, sensitive_operand
 
-        destructive = is_destructive_command(cmd, cwd=self._cwd)
-        mode = self.permissions().get_permission_mode()
-        auto_execute = self.policy.allow_auto_execute or mode == "yolo"
+        cwd = self._cwd or os.getcwd()
+        displayed = preview(cmd)
+        print(f"\n  \033[1;33m\u26a0 {where}\033[0m \033[1m{displayed}\033[0m", flush=True)
 
-        # Decide whether this command may run without a prompt.
-        if destructive:
-            # Destructive commands always prompt, even in agent/yolo mode.
-            auto = False
-        elif auto_execute:
-            auto = True
-        elif self._prefix_allowed(cmd):
-            auto = True
-        elif mode in SAFE_AUTO_MODES and is_safe_command(cmd):
-            auto = True
-        else:
-            auto = False
-
-        if auto:
-            if auto_execute:
-                print("  \033[2m(agent mode \u2014 auto-executing)\033[0m")
+        destructive = is_destructive_command(cmd, cwd=cwd)
+        permissions = self.permissions()
+        mode = permissions.get_permission_mode()
+        task_commands = permissions._task_commands
+        scope = None
+        reason = ""
+        if not destructive:
+            if self.policy.allow_auto_execute or mode == "yolo":
+                reason = "agent mode \u2014 auto-executing"
+            elif mode in SAFE_AUTO_MODES and is_safe_command(cmd):
+                reason = "safe command \u2014 auto-approved"
             elif self._prefix_allowed(cmd):
-                print(f"  \033[2m(always-allowed: {command_prefix(cmd)})\033[0m")
-            else:
-                print("  \033[2m(safe command \u2014 auto-approved)\033[0m")
+                reason = f"always-allowed: {command_prefix(cmd)}"
+            elif (self.policy.interactive and not background and self._exec_backend is None
+                  and not self.worker_process_group and displayed == cmd):
+                scope = command_scope(cmd, cwd)
+                if scope and (scope.root, scope.cwd, cmd) in task_commands:
+                    reason = "exact command approved for this task"
+                elif scope and (scope.root, scope.family) in self._repo_families:
+                    reason = f"{scope.family} approved in this repository"
+
+        if reason and self._exec_backend is None and not scope:
+            sensitive = sensitive_operand(cmd, cwd)
+            if sensitive:
+                if not self.policy.interactive:
+                    return self._text(f"Refused: {sensitive} requires interactive confirmation.")
+                print(f"  \033[1;31m{sensitive} — confirmation required\033[0m")
+                reason = ""
+        if reason:
+            print(f"  \033[2m({reason})\033[0m")
             return self._run_command(cmd, timeout, background)
 
         if not self.policy.interactive:
@@ -1421,11 +1488,21 @@ class LocalShellClient:
             print("  \033[1;31m\u26a0 Destructive command \u2014 confirmation required"
                   " (even in agent mode)\033[0m")
 
+        choices = "y/n/e"
+        timing = "detached" if background else f"timeout {timeout if timeout > 0 else 60}s"
+        print(f"  \033[2m{preview(os.path.realpath(cwd))} · {timing}\033[0m")
+        if scope:
+            choices += "/t"
+            print("  t  Repeat this exact command here for this task")
+            if scope.family:
+                choices += "/r/a"
+                print(f"  r  Allow plain {scope.family} commands in {preview(scope.root)} "
+                      "this session (also a)")
         _input = self.policy.input_fn or input
         while True:
             try:
                 sys.stdout.flush()
-                answer = _input("  \033[1;33mExecute? [y/n/e/a/A/?]\033[0m ").strip()
+                answer = _input(f"  \033[1;33mExecute? [{choices}/A/?]\033[0m ").strip()
             except (EOFError, KeyboardInterrupt) as exc:
                 # No answer is not consent: a closed stdin or Ctrl-C at the
                 # approval prompt declines (fail closed), even though a bare
@@ -1437,8 +1514,11 @@ class LocalShellClient:
                     "    \033[1my\033[0m / \033[1mEnter\033[0m  Run this command\n"
                     "    \033[1mn\033[0m          Decline (with optional feedback to the LLM)\n"
                     "    \033[1me\033[0m          Edit the command before running\n"
-                    "    \033[1ma\033[0m          Always allow commands with this prefix (session)\n"
-                    "    \033[1mA\033[0m          Turn on agent mode (auto-execute everything)"
+                    + ("    t          This command and working directory until the next task\n"
+                       if scope else "")
+                    + ("    r / a      This command family here; only simple, approved forms\n"
+                       if scope and scope.family else "")
+                    + "    \033[1mA\033[0m          Turn on agent mode (destructive commands still ask)"
                 )
                 continue
             break
@@ -1447,20 +1527,22 @@ class LocalShellClient:
             return self._run_command(cmd, timeout, background)
 
         if answer == "A":
-            self.permissions().set_agent_mode(True)
-            self.policy = LocalShellPolicy(
-                interactive=self.policy.interactive,
-                allow_auto_execute=True,
-                input_fn=self.policy.input_fn,
-            )
-            print("  \033[1;32mAgent mode: ON\033[0m \u2014 all commands will auto-execute")
+            permissions.set_agent_mode(True)
+            self.policy = replace(self.policy, allow_auto_execute=True)
+            print("  \033[1;32mAgent mode: ON\033[0m — guarded commands still ask")
             return self._run_command(cmd, timeout, background)
 
-        if answer.lower() in ("a", "always"):
-            prefix = command_prefix(cmd)
-            if prefix and not destructive:
-                self._allowed_prefixes.add(prefix)
-                print(f"  \033[2m(will auto-approve '{prefix} ...' this session)\033[0m")
+        if scope and answer.lower() in ("t", "task"):
+            task_commands.add((scope.root, scope.cwd, cmd))
+            return self._run_command(cmd, timeout, background)
+
+        if answer.lower() in ("r", "repo", "a", "always"):
+            if scope and scope.family:
+                self._repo_families.add((scope.root, scope.family))
+            elif answer.lower() in ("a", "always"):
+                print("  \033[2m(no safe command family — approved once only)\033[0m")
+            else:
+                return self._text("No scoped approval is available; command not run.")
             return self._run_command(cmd, timeout, background)
 
         if answer.lower() in ("e", "edit"):
@@ -1470,8 +1552,34 @@ class LocalShellClient:
                 # Abandoning the edit must not fall back to running the
                 # original command unreviewed.
                 return self._text(self._no_answer_decline(exc))
-            cmd = edited or cmd
-            print(f"  \033[2m\u2192 {cmd}\033[0m")
+            if edited and edited != cmd:
+                from .policy import evaluate_required_policy
+
+                payload = {"tool": name, "arguments": {**arguments, "command": edited}}
+                decision = evaluate_required_policy("pre_tool_use", payload)
+                if not decision.allowed:
+                    return self._text(f"Denied by required policy: {decision.reason or decision.check}")
+                owner = self._owner_session() if self._owner_session else None
+                if owner is not None:
+                    allowed, output = run_hook("pre_tool_use", payload, owner.config)
+                    if not allowed:
+                        return self._text(f"Blocked by pre_tool_use hook: {preview(output)}")
+                    if output:
+                        try:
+                            rewritten = json.loads(output)
+                        except json.JSONDecodeError:
+                            rewritten = None
+                        if rewritten != payload["arguments"]:
+                            return self._text("Edited command not run: hook tried to rewrite it.")
+                cmd = edited
+                print(f"  \033[2m\u2192 {preview(cmd)}\033[0m")
+                if is_destructive_command(cmd, cwd=cwd):
+                    try:
+                        confirm = _input("  \033[1;31mDestructive edit. Execute? [y/N]\033[0m ")
+                    except (EOFError, KeyboardInterrupt) as exc:
+                        return self._text(self._no_answer_decline(exc))
+                    if confirm.strip().lower() not in ("y", "yes"):
+                        return self._text("User declined to execute the edited command.")
             return self._run_command(cmd, timeout, background)
 
         # n / anything else = decline; ask for optional feedback
@@ -1481,7 +1589,7 @@ class LocalShellClient:
             feedback = ""
         msg = "User declined to execute the command."
         if feedback:
-            msg += f" Feedback: {feedback}"
+            msg += f" Feedback: {preview(feedback)}"
         return self._text(msg)
 
     @staticmethod
@@ -2146,23 +2254,31 @@ TODO_LIST_TOOL = {
     "function": {
         "name": "todo_list",
         "description": (
-            "Track your plan for multi-step tasks. The current list is "
-            "re-shown to you every round, surviving history compaction. "
-            "Use add/complete as you work; keep items short."
+            "Share a short plan for multi-step tasks with the user. It is re-shown "
+            "every round. Mark steps running as you start, blocked if stuck, and "
+            "completed only when actually done. Edit, move or remove pending steps "
+            "by id. Assign links an existing worker; it does not start work. "
+            "Respect user edits: include revision when shown. Never include secrets."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["add", "complete", "remove", "clear", "list"],
+                    "enum": ["add", "edit", "move", "status", "complete", "assign",
+                             "remove", "clear", "list"],
                 },
-                "item": {"type": "string", "description": "Item text (for add)"},
+                "item": {"type": "string", "description": "Step text (add or edit)"},
                 "items": {
                     "type": "array", "items": {"type": "string"},
                     "description": "Several items to add at once",
                 },
-                "id": {"type": "integer", "description": "Item id (for complete/remove)"},
+                "id": {"type": "integer", "description": "Step id, not its list position"},
+                "position": {"type": "integer", "description": "New position for move (1-based)"},
+                "status": {"type": "string", "description": "New state for the status action",
+                           "enum": ["pending", "running", "blocked", "completed"]},
+                "owner": {"type": "string", "description": "Worker id for add/assign; empty to unlink"},
+                "revision": {"type": "string", "description": "Current plan revision when shown"},
             },
             "required": ["action"],
         },
@@ -2171,74 +2287,308 @@ TODO_LIST_TOOL = {
 
 
 class TodoListClient:
-    """Session-scoped plan scratchpad (never persisted, never compacted)."""
+    """Shared conversation plan. Unbound clients stay entirely in memory.
+
+    Step IDs survive reordering and are never recycled on removal or clear.
+    Worker IDs, unlike step IDs, are local to a live job board.
+    """
 
     name = "todo_list"
     MAX_ITEMS = 30
+    MAX_TEXT = 500
+    MARKS = {"pending": " ", "running": ">", "blocked": "!", "completed": "x"}
 
     def __init__(self):
-        self._items: List[Dict[str, Any]] = []
-        self._next_id = 1
+        import threading
 
-    def _text(self, msg: str) -> dict:
-        return {"content": [{"type": "text", "text": msg}]}
+        self._lock = threading.RLock()
+        self._jobs = None
+        self._generation = 0
+        self._next_id = 1
+        self.bind_conversation(None)
+
+    def bind_jobs(self, jobs):
+        with self._lock:
+            if self._jobs is not jobs:
+                self._live.clear()
+                self._jobs = jobs
+
+    @staticmethod
+    def _plan_path(conversation_id):
+        import hashlib
+        from .conversations import _state_dir
+
+        key = hashlib.sha256(str(conversation_id).encode()).hexdigest()
+        return _state_dir().parent / "plans" / (key + ".json")
+
+    @staticmethod
+    def delete_saved(conversation_id):
+        """Purge plan data alongside its deleted conversation."""
+        from .conversations import _index_lock
+
+        path = TodoListClient._plan_path(conversation_id)
+        if path.exists():
+            with _index_lock(path):
+                path.unlink(missing_ok=True)
+
+    @staticmethod
+    def _new_revision():
+        import secrets
+
+        return secrets.token_hex(4)
+
+    def bind_conversation(self, conversation_id):
+        """Switch plans, invalidating open editors and session-local job links."""
+        with self._lock:
+            self._generation += 1
+            self._items: List[dict] = []
+            self._live: Set[int] = set()
+            self._guidance: List[str] = []
+            self._revision = ""
+            self._path = None
+            self._saved = None
+            self.notice = ""
+            if not conversation_id:
+                return
+            self._path = self._plan_path(conversation_id)
+            try:
+                self._saved = self._path.read_text(encoding="utf-8")
+                data = json.loads(self._saved)
+                items = data["items"]
+                next_id = data["next_id"]
+                if (not isinstance(items, list) or len(items) > self.MAX_ITEMS
+                        or type(next_id) is not int or next_id < 1):
+                    raise ValueError
+                rows = []
+                seen = set()
+                for item in items:
+                    key, owner = item["id"], item["owner"]
+                    if (type(key) is not int or not 0 < key < next_id or key in seen
+                            or not isinstance(owner, str) or self.clean(owner) != owner
+                            or item["status"] not in self.MARKS):
+                        raise ValueError
+                    seen.add(key)
+                    rows.append(dict(id=key, text=self._step(item["text"]),
+                                     owner=owner, status=item["status"]))
+                # Resumed plans from separate processes can have overlapping
+                # IDs. Don't accept a stale tool call addressed to the old one.
+                if any(key < self._next_id for key in seen):
+                    self._revision = self._new_revision()
+                self._items = rows
+                self._next_id = max(next_id, self._next_id)
+            except FileNotFoundError:
+                pass
+            except (OSError, KeyError, TypeError, ValueError, RecursionError):
+                self.notice = "Cannot read saved plan; not overwriting it."
+
+    @staticmethod
+    def clean(value: str) -> str:
+        from .conversations import _scrub_text
+
+        text = " ".join(value.split())
+        return _scrub_text("".join(c for c in text if c.isprintable()))
+
+    def _step(self, value) -> str:
+        text = self.clean(value) if isinstance(value, str) else ""
+        if not text or len(text) > self.MAX_TEXT:
+            raise ValueError(f"Use 1–{self.MAX_TEXT} characters per step.")
+        return text
+
+    def _save(self, items, next_id):
+        if self._path is None:
+            return
+        from .conversations import _atomic_write_text, _ensure_private_dir, _index_lock
+
+        data = json.dumps(dict(items=items, next_id=next_id), ensure_ascii=False)
+        try:
+            _ensure_private_dir(self._path.parent)
+            with _index_lock(self._path):
+                try:
+                    current = self._path.read_text(encoding="utf-8")
+                except FileNotFoundError:
+                    current = None
+                if current != self._saved:
+                    raise ValueError("Plan changed in another session. Reopen the conversation.")
+                _atomic_write_text(self._path, data)
+                self._saved = data
+        except (OSError, UnicodeError) as exc:
+            raise ValueError("Could not save the plan; no changes made.") from exc
+
+    def snapshot(self) -> List[dict]:
+        with self._lock:
+            return [dict(row) for row in self._items]
+
+    def workspace_snapshot(self) -> List[dict]:
+        """Keep a prior board's j1 from resolving to the new board's j1."""
+        with self._lock:
+            rows = self.snapshot()
+            for row in rows:
+                if row["owner"] and row["id"] not in self._live:
+                    row["owner"] += " (previous session)"
+            return rows
+
+    def view(self, jobs=None):
+        """Return editor generation and rows with worker evidence, not inferred task progress."""
+        with self._lock:
+            rows = self.snapshot()
+            board = jobs if jobs is not None else self._jobs
+            workers = ({j["id"]: j for j in board.jobs()}
+                       if self._live and board is self._jobs and board is not None else {})
+            for row in rows:
+                if not row["owner"]:
+                    continue
+                linked = row["id"] in self._live
+                job = workers.get(row["owner"]) if linked else None
+                if job:
+                    row["worker"] = self.clean(f"{job.get('name') or ''} {job['status']}")
+                else:
+                    row["worker"] = "unavailable" if linked else "previous session"
+            return self._generation, rows
+
+    def take_guidance(self) -> List[str]:
+        """Drain user edits once at the next model boundary; never echo tool calls."""
+        with self._lock:
+            changes, self._guidance = self._guidance, []
+            return changes
 
     def render(self) -> str:
-        """Current state as the block injected each round ("" when empty)."""
-        if not self._items:
-            return ""
-        lines = ["[Current plan — todo_list]"]
-        for item in self._items:
-            mark = "x" if item["done"] else " "
-            lines.append(f"  [{mark}] #{item['id']} {item['text']}")
-        return "\n".join(lines)
+        with self._lock:
+            if not self._items:
+                return ""
+            lines = ["[Current plan — todo_list]"]
+            if self._revision:
+                lines.append(f"Include revision={self._revision} when changing existing steps.")
+            for row in self.view()[1]:
+                mark = self.MARKS[row["status"]]
+                owner = f" · @{row['owner']} ({row['worker']})" if row["owner"] else ""
+                lines.append(f"  [{mark}] #{row['id']} {row['text']} · {row['status']}{owner}")
+            return "\n".join(lines)
 
-    def _add(self, texts: List[str]) -> int:
-        added = 0
-        for text in texts:
-            text = str(text).strip()
-            if not text or len(self._items) >= self.MAX_ITEMS:
-                continue
-            self._items.append({"id": self._next_id, "text": text, "done": False})
-            self._next_id += 1
-            added += 1
-        return added
+    def _owner(self, value):
+        if value == "":
+            return ""
+        if (not isinstance(value, str) or not value or self.clean(value) != value
+                or self._jobs is None or not any(j["id"] == value for j in self._jobs.jobs())):
+            raise ValueError("Choose an existing worker id or leave it empty.")
+        return value
+
+    def _change(self, action, args, *, user=False, target=None):
+        """Under the lock, prepare one change; publish only after it is durable."""
+        if self.notice:
+            raise ValueError(self.notice)
+        if not user and action != "add" and args.get("revision", "") != self._revision:
+            raise ValueError("Plan changed. List it and use the current revision.")
+        items = list(self._items)
+        next_id = self._next_id
+        live = self._live.copy()
+        if action == "add":
+            texts = args.get("items", [])
+            if not isinstance(texts, list):
+                raise ValueError("Provide a list of steps.")
+            if "item" in args:
+                texts = [args["item"]] + texts
+            if not texts or len(items) + len(texts) > self.MAX_ITEMS:
+                raise ValueError(f"Add one or more steps, up to {self.MAX_ITEMS} total.")
+            owner = self._owner(args.get("owner", ""))
+            for text in texts:
+                row = dict(id=next_id, text=self._step(text), status="pending", owner=owner)
+                if owner:
+                    live.add(next_id)
+                items.append(row)
+                next_id += 1
+            message = f"added #{row['id']}: {row['text']}"
+        elif action == "clear":
+            items.clear()
+            live.clear()
+            message = "cleared the plan"
+        else:
+            key = target["id"] if user and target else args.get("id")
+            index = next((i for i, row in enumerate(items) if row["id"] == key), None)
+            if type(key) is not int or index is None:
+                raise ValueError("No such step. Check the current plan.")
+            row = items[index]
+            if user and (not target or any(target[k] != v for k, v in row.items())):
+                raise ValueError("Step changed. Cancel and check it before editing again.")
+            if action in ("edit", "move", "remove") and row["status"] != "pending":
+                raise ValueError("Only pending steps can be edited, moved or removed.")
+            if action == "edit":
+                items[index] = dict(row, text=self._step(args.get("item")))
+                message = f"changed #{key} to: {items[index]['text']}"
+            elif action == "move":
+                position = (index + 1 + args["delta"] if user and "delta" in args
+                            else args.get("position"))
+                if type(position) is not int or not 1 <= position <= len(items):
+                    raise ValueError("Choose a position within the plan.")
+                items.insert(position - 1, items.pop(index))
+                message = f"moved #{key} to position {position}"
+            elif action == "remove":
+                items.pop(index)
+                live.discard(key)
+                message = f"removed #{key}: {row['text']}"
+            elif action == "assign":
+                owner = self._owner(args.get("owner"))
+                items[index] = dict(row, owner=owner)
+                if owner:
+                    live.add(key)
+                else:
+                    live.discard(key)
+                message = f"assigned #{key} to @{owner}" if owner else f"unlinked worker from #{key}"
+            elif action in ("status", "complete"):
+                status = "completed" if action == "complete" else args.get("status")
+                if not isinstance(status, str) or status not in self.MARKS:
+                    raise ValueError("Choose pending, running, completed or blocked.")
+                items[index] = dict(row, status=status)
+                message = f"marked #{key} {status}"
+            else:
+                raise ValueError("Unknown plan action.")
+        if items == self._items and live == self._live:
+            return
+        self._save(items, next_id)
+        self._items, self._next_id, self._live = items, next_id, live
+        # An in-flight tool call cannot undo edits, even after steering has
+        # drained or the same step has been edited twice.
+        if not items:
+            self._revision = ""
+        elif user:
+            self._revision = self._new_revision()
+        if user:
+            self._guidance.append(f"User updated the plan: {message}.")
+            if action == "add":
+                return row["id"]
+
+    def user_change(self, generation, target, action, **fields):
+        with self._lock:
+            if generation != self._generation:
+                raise ValueError("Conversation changed; reopen the plan.")
+            return self._change(action, fields, user=True, target=target)
 
     def call_tool(self, name: str, arguments: dict) -> dict:
-        action = (arguments.get("action") or "list").lower()
-        if action == "add":
-            texts = arguments.get("items") or []
-            if arguments.get("item"):
-                texts = [arguments["item"]] + list(texts)
-            added = self._add(texts)
-            if not added:
-                return self._text("Error: nothing added (provide 'item' or 'items')")
-        elif action == "complete":
-            item = next((i for i in self._items if i["id"] == arguments.get("id")), None)
-            if not item:
-                return self._text(f"Error: no item #{arguments.get('id')}")
-            item["done"] = True
-        elif action == "remove":
-            before = len(self._items)
-            self._items = [i for i in self._items if i["id"] != arguments.get("id")]
-            if len(self._items) == before:
-                return self._text(f"Error: no item #{arguments.get('id')}")
-        elif action == "clear":
-            self._items = []
-        elif action != "list":
-            return self._text(f"Unknown action: {action}")
-        return self._text(self.render() or "(todo list empty)")
+        with self._lock:
+            action = str(arguments.get("action") or "list").lower()
+            try:
+                if action == "clear" and any(row["status"] in ("running", "blocked")
+                                             for row in self._items):
+                    raise ValueError("Cannot clear a plan with running or blocked steps.")
+                if action != "list":
+                    self._change(action, arguments)
+                result = self.notice or self.render() or "(todo list empty)"
+            except ValueError as exc:
+                result = f"Error: {exc}"
+            return {"content": [{"type": "text", "text": result}]}
 
     def clear(self):
-        self._items = []
+        """Reset this conversation, retaining only the ID high-water mark."""
+        with self._lock:
+            self._change("clear", {"revision": self._revision})
+            self._guidance.clear()
 
 
 # ---------------------------------------------------------------------------
 # Personal items (personal-items plan P1): the user's durable capture-and-
 # recall store — todo lists, recipes, paper ideas — living in the mission
 # kernel's `items` aggregate. Deliberately distinct from TodoListClient
-# above: todo_list is the AGENT's in-session plan scratchpad (never
-# persisted); personal_items is the USER's data, persisted and queried
+# above: todo_list is a shared per-conversation plan;
+# personal_items is the USER's data, persisted and queried
 # deterministically. Kernel imports stay inside call_tool so the classic
 # no-daemon shell never loads conch.kernel until the tool is actually used.
 # ---------------------------------------------------------------------------
@@ -3313,6 +3663,15 @@ class DelegateTaskClient:
                 if id(client) not in forks:
                     forks[id(client)] = client.fork()
                 sub_clients[key] = forks[id(client)]
+        # Never let navigation or artifact retrieval reach back into the
+        # parent's broader client set or read-before-edit state.
+        if "code_intel" in sub_clients:
+            if "read_file" in sub_clients and "edit_file" in sub_clients:
+                from .code_intel import CodeIntelClient
+                sub_clients["code_intel"] = CodeIntelClient(sub_clients["read_file"])
+            else:
+                del sub_clients["code_intel"]
+                sub_tools = [t for t in sub_tools if t["function"]["name"] != "code_intel"]
         system_prompt = self.SUBAGENT_PROMPT
         if explore:
             system_prompt += "\n\n" + EXPLORE_PROMPT
@@ -3369,6 +3728,9 @@ class DelegateTaskClient:
             return self._text(f"Error: subagent failed: {exc}")
         finally:
             child.close()
+            for key in ("code_intel", "read_result"):
+                if key in sub_clients:
+                    sub_clients[key].close()
         if not (reply or "").strip():
             return self._text("Subagent finished without a summary (likely a provider error).")
         reply = truncate_tool_result(reply, provider, config)
@@ -3485,6 +3847,14 @@ def inject_builtin_tools(all_tools: List[dict], tool_map: Dict[str, Any], client
         tool_def for tool_def in FILE_TOOL_DEFS
         if tool_def["function"]["name"] in clients
     )
+    if "code_intel" in clients:
+        from .code_intel import CODE_INTEL_TOOL
+
+        builtin.append(CODE_INTEL_TOOL)
+    if "read_result" in clients:
+        from .result_store import RESULT_TOOL
+
+        builtin.append(RESULT_TOOL)
     if "web_fetch" in clients:
         from .webfetch import WEB_FETCH_TOOL
 

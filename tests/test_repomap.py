@@ -69,6 +69,19 @@ class TestBuildRepoMap(RepoTreeTestCase):
         self.assertIn("renderDashboard", result)
         self.assertIn("ApiClient", result)
 
+    def test_structural_symbols_exclude_string_examples_and_symlinks(self):
+        (self.root / "src" / "tasks.py").write_text(
+            '"""An example:\nclass NotAClass: pass\n"""\n'
+            '@register\nasync def launch(): pass\n'
+        )
+        outside = self.root.parent / "outside.py"
+        outside.write_text("def outside_symbol(): pass\n")
+        (self.root / "link.py").symlink_to(outside)
+        result = build_repo_map(str(self.root))
+        self.assertIn("launch", result)
+        self.assertNotIn("NotAClass", result)
+        self.assertNotIn("outside_symbol", result)
+
     def test_private_symbols_skipped(self):
         result = build_repo_map(str(self.root))
         self.assertNotIn("_private_helper", result)

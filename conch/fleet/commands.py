@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional
 _FLEET_USAGE = (
     "\n  \033[1;36m/fleet — the distributed task plane:\033[0m\n"
     "    /fleet workers                 registry list + live status probe\n"
-    "    /fleet run <worker|auto> \"<prompt>\" [--skill s] [--tools a,b]\n"
+    "    /fleet run <worker|auto> \"<prompt>\" [--role coding] [--skill s] [--tools a,b]\n"
     "              [--actions read,...] [--model m] [--budget tokens]\n"
     "              [--data class] [--wall seconds]\n"
     "    /fleet task <id>               one dispatch: status + events\n"
@@ -108,6 +108,8 @@ def _print_fleet_dispatch(dispatch: Dict[str, Any], verbose: bool = False):
     )
     if verbose:
         result = dispatch.get("result") or {}
+        if result.get("verification"):
+            print(f"      verification: {result['verification']['status']}")
         if result.get("summary"):
             summary = str(result["summary"])
             if len(summary) > 900:
@@ -130,7 +132,7 @@ def _fleet_run(client, tokens: List[str], config: dict) -> None:
     if len(positional) < 2:
         print(
             "\n  \033[2mUsage: /fleet run <worker|auto> \"<prompt>\""
-            " [--skill s] [--tools a,b] [--actions ...] [--model m]"
+            " [--role coding] [--skill s] [--tools a,b] [--actions ...] [--model m]"
             " [--budget n] [--data class] [--wall seconds]\033[0m\n"
         )
         return
@@ -144,6 +146,7 @@ def _fleet_run(client, tokens: List[str], config: dict) -> None:
     dispatch = run_fleet_task(
         client, task=prompt, worker=worker,
         skill=flags.get("skill", ""),
+        role=flags.get("role", ""),
         tools=_csv(flags.get("tools", "")),
         actions=_csv(flags.get("actions", "")),
         model=flags.get("model", ""),

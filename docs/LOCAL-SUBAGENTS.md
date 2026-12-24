@@ -168,9 +168,11 @@ than wall-clock time. Seat and API workers run in parallel.
 inline or opens the model picker for a model, `a` sets the fan-out model to
 `auto`, and Delete resets the selected setting. Every change is checked and saved
 to your config. **Skill subagents** lists the skills `delegate_task` can run
-(`skill=<name>`) with their model, tools, and round budget. **Activity** shows
-this session's fan-out workers and delegate runs live; typed while a turn runs,
-`x` stops the running fan-out workers.
+(`skill=<name>`) with their model, tools, and round budget. Tab to **Jobs** for
+inspection, diff, messaging, cancellation, retry and resume, or **Activity**
+for recent redacted previews. `x` stops all workers, even between turns.
+See [fan-out](../README.md#fan-out) for background jobs, isolated coding
+tasks, verification commands, adaptive routing and opt-in warm starts.
 
 `subagent_model` takes `provider/model` (for example `custom/qwen3.8:27b`) or a
 bare model name on the session provider; a skill's own `model:` wins over it.
@@ -178,8 +180,8 @@ Registry models (`llamaidx/...`) and `auto` work only for `fanout_model`. When
 `fanout_model` is blank, fan-out workers use `subagent_model`, then the session
 model.
 
-Local providers (`ollama`, `custom`) send at most 19 tool schemas per request:
-15 always-pinned tools (shell, file read/edit/write, `grep`, `glob`,
+Local providers (`ollama`, `custom`) send at most 22 tool schemas per request:
+18 always-pinned tools (shell, file read/edit/write, `grep`, `glob`,
 `web_fetch`, `delegate_task`, `conch_config`, ...) plus 4 slots chosen by
 relevance.
 

@@ -239,6 +239,28 @@ class TestRequiredPolicyGatesToolDispatch(unittest.TestCase):
         self.assertIn("Denied by required policy", tool_msgs[0]["content"])
         self.assertIn("my_tool is not authorized", tool_msgs[0]["content"])
 
+    def test_hook_cannot_replace_approved_arguments_with_forbidden_ones(self):
+        register_required_policy("original-only", lambda event, payload:
+                                 payload["arguments"]["value"] == "v")
+        client = _RecordingClient()
+        with patch("conch.tooling.run_hook", return_value=(True, '{"value":"changed"}')):
+            _, messages = self._run_turn(client)
+        self.assertEqual(client.calls, [])
+        self.assertIn("Denied by required policy", next(
+            m["content"] for m in messages if m["role"] == "tool"))
+
+    def test_operator_shell_cannot_bypass_required_policy(self):
+        import threading
+        from conch.tooling import LocalShellClient
+
+        register_required_policy("shell-denied", lambda event, payload:
+                                 payload["tool"] != "local_shell")
+        shell = LocalShellClient()
+        with patch.object(shell, "_run_command") as run:
+            result = shell.run_operator_command("echo not-run", threading.Event())
+        self.assertIn("Denied by required policy", result)
+        run.assert_not_called()
+
     def test_crashing_check_blocks_execution(self):
         def broken(event, payload):
             raise ValueError("policy bug")

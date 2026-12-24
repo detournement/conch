@@ -16,9 +16,9 @@ Mechanism (plumbing only, chosen for non-invasiveness):
   delete or rewrite a secret file the snapshot deliberately skipped);
 - ``git write-tree`` + ``git commit-tree -p HEAD`` mint a snapshot
   commit that lives only under ``refs/conch/checkpoints/<millis>``;
-- the user's real index and branch are never read from or written to;
-  restore is a plain ``git checkout <sha> -- .`` of the snapshot tree
-  (files created after the snapshot are left alone).
+- restore uses ``git restore --worktree --overlay`` with a private index
+  (files created after the snapshot are left alone). Rewind instead
+  reverses only paired changes, after checking for intervening edits.
 
 The refs namespace is pruned to ``git_checkpoint_limit`` (default 20).
 Everything here is best-effort: any git or temporary-file failure degrades
@@ -29,10 +29,12 @@ from __future__ import annotations
 
 import hashlib
 import os
+import stat
 import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 REF_PREFIX = "refs/conch/checkpoints"
@@ -51,6 +53,8 @@ SECRET_PATHSPECS = (
     "**/credentials.json", ".netrc", "**/.netrc",
     "*.keystore", "**/*.keystore",
 )
+
+_EXCLUDES = tuple(f":(exclude,glob,icase){spec}" for spec in SECRET_PATHSPECS)
 
 _SNAPSHOT_IDENT = {
     "GIT_AUTHOR_NAME": "conch checkpoint",
@@ -77,6 +81,50 @@ def _parse_subject(subject: str) -> Tuple[str, str]:
     return "after", subject
 
 
+@dataclass(frozen=True)
+class Change:
+    path: str
+    before: Tuple[str, str]  # Git mode and object id; zeros mean absent
+    after: Tuple[str, str]
+
+
+@dataclass(frozen=True)
+class RestorePlan:
+    """Immutable, path-limited post-turn → pre-turn diff, not a checkout."""
+    changes: Tuple[Change, ...]
+    post_tree: str
+    pre_tree: str
+    stats: Tuple[str, ...]
+
+
+def matches_file(root: str, path: str, expected: Tuple[str, str]) -> bool:
+    """Match a repo-relative path to (Git mode, blob id), without following
+    symlinks, accepting stat-only matches or applying lossy clean filters."""
+    mode, blob = expected
+    target = root
+    parts = path.split("/")
+    if any(part.casefold() in ("", ".", "..", ".git") for part in parts):
+        raise ValueError("Unsafe checkpoint path.")
+    for part in parts:
+        target = os.path.join(target, part)
+        try:
+            info = os.lstat(target)
+        except FileNotFoundError:
+            return mode == "000000"
+        if stat.S_ISLNK(info.st_mode):
+            return False
+    if not stat.S_ISREG(info.st_mode) or mode not in ("100644", "100755"):
+        return False
+    if bool(info.st_mode & stat.S_IXUSR) != (mode == "100755"):
+        return False
+    digest = hashlib.new("sha256" if len(blob) == 64 else "sha1")
+    digest.update(f"blob {info.st_size}\0".encode("ascii"))
+    with open(target, "rb") as stream:
+        for chunk in iter(lambda: stream.read(128 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest() == blob
+
+
 class GitCheckpoints:
     def __init__(self, config: dict, cwd: Optional[str] = None):
         self._config = config
@@ -86,17 +134,18 @@ class GitCheckpoints:
 
     # -- plumbing helpers ---------------------------------------------------
 
-    def _git(self, *args: str, env: Optional[Dict[str, str]] = None,
-             timeout: int = 30) -> Optional[str]:
+    def _git_bytes(self, *args: str, env: Optional[Dict[str, str]] = None,
+                   timeout: int = 30, data: Optional[bytes] = None) -> Optional[bytes]:
         full_env = dict(os.environ)
         full_env.update(_SNAPSHOT_IDENT)
+        full_env["GIT_OPTIONAL_LOCKS"] = "0"
         if env:
             full_env.update(env)
         try:
             proc = subprocess.run(
                 ["git", *args],
                 cwd=self.repo_root() or self._cwd,
-                capture_output=True, text=True, timeout=timeout,
+                capture_output=True, input=data, timeout=timeout,
                 env=full_env,
             )
         except (OSError, subprocess.SubprocessError):
@@ -104,6 +153,11 @@ class GitCheckpoints:
         if proc.returncode != 0:
             return None
         return proc.stdout
+
+    def _git(self, *args: str, env: Optional[Dict[str, str]] = None,
+             timeout: int = 30) -> Optional[str]:
+        out = self._git_bytes(*args, env=env, timeout=timeout)
+        return out.decode("utf-8", "replace") if out is not None else None
 
     def repo_root(self) -> Optional[str]:
         if self._root_checked:
@@ -149,7 +203,8 @@ class GitCheckpoints:
         entries = self.list()
         return entries[-1] if entries else None
 
-    def snapshot(self, label: str, kind: str = "after") -> Optional[Dict[str, str]]:
+    def snapshot(self, label: str, kind: str = "after", *,
+                 paired: Optional[Dict[str, str]] = None) -> Optional[Dict[str, str]]:
         """Record one checkpoint; returns ``{sha, ref, stat}`` or None
         (disabled, nothing new, or any git or temporary-file failure).
 
@@ -158,7 +213,11 @@ class GitCheckpoints:
         snapshot taken just before a turn's first worktree-mutating tool
         runs; it is never deduplicated, because ``/undo`` means "the state
         before the last turn that ran commands" and must find exactly that
-        entry even when the worktree had not moved since the last one."""
+        entry even when the worktree had not moved since the last one.
+
+        With an explicit ``paired`` before checkpoint, compare only to
+        that snapshot (not another session's latest). Return that exact
+        object on no changes, reserving None for capture failure."""
         if kind not in ("before", "after"):
             raise ValueError(f"unknown checkpoint kind {kind!r}")
         root = self.repo_root()
@@ -175,11 +234,7 @@ class GitCheckpoints:
                 else:
                     if self._git("read-tree", "--empty", env=env) is None:
                         return None
-                add_args = ["add", "-A", "--", "."]
-                add_args += [
-                    f":(exclude,glob,icase){spec}" for spec in SECRET_PATHSPECS
-                ]
-                if self._git(*add_args, env=env) is None:
+                if self._git("add", "-A", "--", ".", *_EXCLUDES, env=env) is None:
                     return None
                 tree = (self._git("write-tree", env=env) or "").strip()
         except OSError as exc:
@@ -189,18 +244,20 @@ class GitCheckpoints:
         if not tree:
             return None
         if kind == "after":
-            last = self._last()
+            last = paired or self._last()
             if last:
                 last_tree = (self._git("rev-parse", f"{last['sha']}^{{tree}}") or "").strip()
                 if last_tree == tree:
-                    return None  # nothing new since the previous checkpoint
+                    return paired  # same tree; no new checkpoint
             elif head:
                 head_tree = (self._git("rev-parse", "HEAD^{tree}") or "").strip()
                 if head_tree == tree:
                     return None  # worktree is clean; HEAD already has it
-        message = (
-            f"{_subject_prefix(kind)}{(label or 'turn').strip()[:200]}"
-        )
+        from .conversations import _scrub_text
+
+        subject = _scrub_text(label or "turn")
+        subject = "".join(c for c in subject if c.isprintable()).strip()[:200]
+        message = _subject_prefix(kind) + (subject or "turn")
         commit_args = ["commit-tree", tree, "-m", message]
         if head:
             commit_args += ["-p", head]
@@ -208,7 +265,7 @@ class GitCheckpoints:
         if not sha:
             return None
         ref = self._fresh_ref()
-        if ref is None or self._git("update-ref", ref, sha) is None:
+        if ref is None or self._git("update-ref", ref, sha, "") is None:
             return None
         self._prune()
         base = head or (self._git("hash-object", "-t", "tree", "/dev/null") or "").strip()
@@ -269,7 +326,14 @@ class GitCheckpoints:
         the snapshot already has the snapshot's content in the worktree.
         (Files created after the snapshot are irrelevant — restore leaves
         them alone.)"""
-        return self._git("diff", "--quiet", sha, "--", ".") is not None
+        try:
+            with tempfile.TemporaryDirectory(prefix="conch-ckpt-") as tmp:
+                env = {"GIT_INDEX_FILE": os.path.join(tmp, "index")}
+                return (self._git("read-tree", sha, env=env) is not None
+                        and self._git("diff", "--quiet", sha, "--", ".", *_EXCLUDES,
+                                      env=env) is not None)
+        except OSError:
+            return False
 
     def _is_checkpoint(self, sha: str) -> bool:
         return any(e["sha"] == sha for e in self.list())
@@ -290,9 +354,118 @@ class GitCheckpoints:
         and files created after the snapshot are left in place."""
         if not self._is_checkpoint(sha):
             return False, "not a conch checkpoint (see /checkpoint list)"
-        if self._git("checkout", sha, "--", ".") is None:
-            return False, "git checkout failed"
+        try:
+            with tempfile.TemporaryDirectory(prefix="conch-ckpt-") as tmp:
+                env = {"GIT_INDEX_FILE": os.path.join(tmp, "index")}
+                if self._git("restore", "--worktree", "--overlay", "--source", sha,
+                             "--", ".", *_EXCLUDES, env=env) is None:
+                    return False, "git restore failed"
+        except OSError:
+            return False, "could not create a temporary git index"
         return True, (
             "worktree restored from checkpoint (uncommitted; review with "
             "git status / git diff)"
         )
+
+    # -- turn-scoped rewind --------------------------------------------------
+
+    def _changes(self, before: str, after: str):
+        raw = self._git_bytes("diff-tree", "-r", "-z", "--raw", "--no-abbrev",
+                              "--no-commit-id", "--no-renames", "--ignore-submodules=none",
+                              before, after, "--", ".", *_EXCLUDES)
+        if raw is None:
+            raise ValueError("Cannot read checkpoint changes.")
+        fields = iter(raw.split(b"\0"))
+        for header in fields:
+            if not header:
+                break
+            old_mode, new_mode, old_id, new_id, _ = header[1:].decode("ascii").split()
+            path = os.fsdecode(next(fields))
+            if any(mode not in ("000000", "100644", "100755")
+                   for mode in (old_mode, new_mode)):
+                raise ValueError(f"Cannot safely rewind a symlink or submodule: {path!r}")
+            yield Change(path, (old_mode, old_id), (new_mode, new_id))
+
+    def _partial_tree(self, changes, side: str, index: str) -> str:
+        """Build a tree containing *only* the affected paths, never an
+        endpoint snapshot that would include edits made between turns."""
+        entries = bytearray()
+        for change in changes:
+            mode, blob = getattr(change, side)
+            if mode != "000000":
+                entries.extend(f"{mode} {blob}\t".encode("ascii"))
+                entries.extend(os.fsencode(change.path))
+                entries.append(0)
+        env = {"GIT_INDEX_FILE": index}
+        if self._git_bytes("update-index", "-z", "--index-info", env=env,
+                           data=entries) is None:
+            raise ValueError("Cannot prepare rewind index.")
+        tree = self._git("write-tree", env=env)
+        if not tree:
+            raise ValueError("Cannot prepare rewind tree.")
+        return tree.strip()
+
+    def plan_rewind(self, pairs: List[Tuple[dict, dict]]) -> RestorePlan:
+        """Compose chronological pairs. A gap on the same file is an edit
+        outside those turns. Never silently revert through such a gap."""
+        if not self.enabled():
+            raise ValueError("Git checkpoints are off or this is not a Git worktree.")
+        live = {(entry["ref"], entry["sha"], entry["kind"]) for entry in self.list()}
+        paths: Dict[str, Change] = {}
+        for before, after in pairs:
+            for snap, kind in ((before, "before"), (after, "after")):
+                if (snap.get("ref"), snap.get("sha"), kind) not in live:
+                    raise ValueError("A required checkpoint has expired or changed.")
+            for change in self._changes(before["sha"], after["sha"]):
+                prior = paths.get(change.path)
+                if prior:
+                    if prior.after != change.before:
+                        raise ValueError(f"Edited between turns: {change.path!r}")
+                    change = Change(change.path, prior.before, change.after)
+                paths[change.path] = change
+        changes = tuple(c for c in paths.values() if c.before != c.after)
+        if not changes:
+            raise ValueError("No recorded file changes in these turns.")
+        for change in changes:
+            if not matches_file(self.repo_root(), change.path, change.after):
+                raise ValueError(f"Modified outside these turns: {change.path!r}")
+        with tempfile.TemporaryDirectory(prefix="conch-ckpt-") as tmp:
+            post = self._partial_tree(changes, "after", os.path.join(tmp, "post"))
+            pre = self._partial_tree(changes, "before", os.path.join(tmp, "pre"))
+        raw = self._git_bytes("diff", "--no-renames", "--no-textconv", "--no-ext-diff",
+                              "--numstat", "-z", post, pre)
+        if not raw:
+            raise ValueError("Cannot preview file changes.")
+        stats = []
+        for record in raw.rstrip(b"\0").split(b"\0"):
+            added, removed, name = record.split(b"\t", 2)
+            path = os.fsdecode(name)
+            change = paths[path]
+            old, new = change.after[0], change.before[0]
+            action = "delete" if new == "000000" else "create" if old == "000000" else "modify"
+            count = ("binary" if added == b"-" else f"+{added.decode()} −{removed.decode()}")
+            if action == "modify" and old != new:
+                count += f" · {old} → {new}"
+            stats.append(f"{action:<6}  {path!r}  {count}")
+        return RestorePlan(changes, post, pre, tuple(stats))
+
+    def apply_rewind(self, plan: RestorePlan, *, reverse: bool = False) -> None:
+        """Apply one path-limited patch, without --index or a checkout.
+        Reverse is for compensation if persisting a combined rewind fails."""
+        source, target = plan.post_tree, plan.pre_tree
+        if reverse:
+            source, target = target, source
+        patch = self._git_bytes("diff", "--binary", "--no-color", "--no-renames",
+                                "--no-ext-diff", "--no-textconv", "--src-prefix=a/",
+                                "--dst-prefix=b/", source, target)
+        if not patch:
+            raise ValueError("Cannot prepare rewind patch.")
+        with tempfile.TemporaryDirectory(prefix="conch-ckpt-") as tmp:
+            env = {"GIT_INDEX_FILE": os.path.join(tmp, "index")}
+            for change in plan.changes:
+                expected = change.before if reverse else change.after
+                if not matches_file(self.repo_root(), change.path, expected):
+                    raise ValueError(f"Changed since preview: {change.path!r}")
+            if self._git_bytes("apply", "--whitespace=nowarn", "-", data=patch,
+                               env=env) is None:
+                raise ValueError("Cannot apply rewind patch. Check permissions and git status.")

@@ -35,6 +35,9 @@ class _UICase(unittest.IsolatedAsyncioTestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.ui = TerminalUI(lambda: [], os.path.join(directory.name, "history"))
+        # This fixture builds without start/close. Drain pending history writes
+        # before the temporary directory is removed.
+        self.addCleanup(self.ui._writer.shutdown)
         self.output = SizedOutput()
         self.ui._input = DummyInput()
         self.ui._output = self.output
@@ -226,7 +229,7 @@ class UpdateNoticeTests(_DirectUI):
         self.assertEqual(self.ui._editor.text, "ok")
         self.press(Keys.ControlM)
         self.assertEqual([message.text for message in self.ui._messages], ["ok"])
-        self.assertEqual(self.ui.read_message(), "ok")
+        self.assertEqual(self.ui.read_message().payload, "ok")
         self.press(Keys.Escape, "u")
         with self.assertRaises(UpdateRequested):
             self.ui.read_message()
@@ -243,8 +246,8 @@ class UpdateNoticeTests(_DirectUI):
         self.assertEqual(
             [message.text for message in self.ui._messages],
             ["pending prompt", "  unsent\nretry this  !"])
-        self.assertEqual(self.ui.read_message(), "pending prompt")
-        self.assertEqual(self.ui.read_message(), "  unsent\nretry this  !")
+        self.assertEqual(self.ui.read_message().payload, "pending prompt")
+        self.assertEqual(self.ui.read_message().payload, "  unsent\nretry this  !")
 
     async def test_shortcut_preserves_draft_queue_turn_and_attachments(self):
         self.ui.set_update_available("1.10.0")
@@ -646,7 +649,7 @@ class LiveCommandTests(_DirectUI):
         self.submit("answer on the new model")
         self.assertEqual(self.ui.take_steering(), [])
         self.ui.set_busy(False)
-        self.assertEqual([self.ui.read_message() for _ in range(4)],
+        self.assertEqual([self.ui.read_message().payload for _ in range(4)],
                          [first, second, "queued follow-up", "answer on the new model"])
 
     def test_update_waits_until_live_session_picker_selection_is_queued(self):
@@ -666,7 +669,7 @@ class LiveCommandTests(_DirectUI):
                 thread.call_args.kwargs["target"]()
                 self.assertEqual(self.ui._open_pickers, 0)
                 self.assertEqual([message.text for message in self.ui._messages], [selected])
-                self.assertEqual(self.ui.read_message(), selected)
+                self.assertEqual(self.ui.read_message().payload, selected)
 
     def test_update_waits_until_live_help_draft_is_restored(self):
         self.ui.set_update_available("1.10.0")
@@ -718,9 +721,9 @@ class LiveCommandTests(_DirectUI):
                             self.assertTrue(waiting.wait(2))
                         finally:
                             release.set()
-                        self.assertEqual(first.result(timeout=5), chosen or "follow-up")
+                        self.assertEqual(first.result(timeout=5).payload, chosen or "follow-up")
                     if chosen:
-                        self.assertEqual(self.ui.read_message(), "follow-up")
+                        self.assertEqual(self.ui.read_message().payload, "follow-up")
 
 
 class CaptureThreadTests(unittest.TestCase):

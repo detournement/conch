@@ -40,7 +40,7 @@ import random
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from ..kernel.model import DispatchState, KernelError, WorkerState
 from ..kernel.store import MissionStore
@@ -120,6 +120,40 @@ class _GuardedTransport:
         return response
 
 
+class _Capacity:
+    """One placement snapshot, including loads on draining peers."""
+
+    def __init__(self, workers, loads, caps):
+        self.workers = {w["worker_id"]: w for w in workers}
+        self.loads = loads
+        self.group_loads: Dict[str, int] = {}
+        self.caps = {}
+        for worker in workers:
+            group = worker["resource_group"]
+            if group:
+                load = loads.get(worker["worker_id"], 0)
+                self.group_loads[group] = self.group_loads.get(group, 0) + load
+                # By default, peers share the largest member's capacity.
+                self.caps[group] = max(
+                    self.caps.get(group, 0), int(worker["max_concurrency"])
+                )
+        self.caps.update(caps)
+
+    def available(self, worker: Dict[str, Any]) -> bool:
+        group = worker["resource_group"]
+        load = self.loads.get(worker["worker_id"], 0)
+        return load < int(worker["max_concurrency"]) and (
+            not group or self.group_loads[group] < int(self.caps[group])
+        )
+
+    def take(self, worker: Dict[str, Any]) -> None:
+        worker_id = worker["worker_id"]
+        self.loads[worker_id] = self.loads.get(worker_id, 0) + 1
+        group = worker["resource_group"]
+        if group:
+            self.group_loads[group] += 1
+
+
 class TaskPlane:
     def __init__(self, store: MissionStore, registry: FleetRegistry,
                  transport_factory: TransportFactory, *,
@@ -145,6 +179,8 @@ class TaskPlane:
         #: for callers that never start rounds, until the cap elapses).
         self._round_failed: Dict[str, float] = {}
         self._backoff_lock = threading.Lock()
+        # The epoch owner serializes capacity selection through reservation.
+        self._admission_lock = threading.Lock()
         #: worker_id -> the last heartbeat sweep's ``worker.status`` result
         #: (reused for skill inventories instead of a second call).
         self.last_sweep_statuses: Dict[str, Dict[str, Any]] = {}
@@ -232,49 +268,27 @@ class TaskPlane:
 
     # -- scheduling -----------------------------------------------------------
 
-    def _group_cap(self, group: str, members: List[Dict[str, Any]]) -> int:
-        if group in self.resource_group_caps:
-            return int(self.resource_group_caps[group])
-        # Default: the box's declared capacity = the largest member's
-        # max_concurrency (workers pointing at one endpoint share it).
-        return max((int(m["max_concurrency"]) for m in members), default=1)
+    def _capacity(self) -> _Capacity:
+        return _Capacity(
+            self.registry.list(), self.store.worker_dispatch_loads(),
+            self.resource_group_caps,
+        )
 
-    def _group_in_flight(self, group: str) -> int:
-        total = 0
-        for worker in self.registry.list():
-            if worker.get("resource_group") == group:
-                total += self.store.count_worker_dispatches(
-                    worker["worker_id"]
-                )
-        return total
-
-    def _has_group_capacity(self, worker: Dict[str, Any]) -> bool:
-        group = worker.get("resource_group") or ""
-        if not group:
-            return True
-        members = [
-            w for w in self.registry.list()
-            if w.get("resource_group") == group
-        ]
-        return self._group_in_flight(group) < self._group_cap(group, members)
-
-    def _candidates(self, envelope: TaskEnvelope,
-                    required_trust: int) -> List[Dict[str, Any]]:
-        out = []
-        for worker in self.registry.list(state=WorkerState.ACTIVE):
-            if not self.worker_available(worker["worker_id"]):
-                continue
-            if not self.registry.eligible(
-                worker, envelope, required_trust=required_trust
-            ):
-                continue
-            load = self.store.count_worker_dispatches(worker["worker_id"])
-            if load >= int(worker["max_concurrency"]):
-                continue
-            if not self._has_group_capacity(worker):
-                continue
-            out.append((worker, load))
-        return out
+    def _offer_capacity(self) -> _Capacity:
+        capacity = self._capacity()
+        # Scheduling precedes polling, including on controller restart.
+        # Leave a slot for each ready parent, not for parents whose child
+        # still needs to run. Don't pin an endpoint for an offline peer.
+        for parent in self.store.list_dispatches(
+            state=DispatchState.WAITING_CHILD
+        ):
+            worker = capacity.workers.get(parent["worker_id"])
+            if (not parent["resume_reserved"] and worker
+                    and capacity.available(worker)
+                    and self.worker_available(worker["worker_id"])
+                    and self._resume_result(parent) is not None):
+                capacity.take(worker)
+        return capacity
 
     def _score(self, worker: Dict[str, Any], load: int,
                envelope: TaskEnvelope) -> tuple:
@@ -287,33 +301,66 @@ class TaskPlane:
 
     def pick_worker(self, envelope: TaskEnvelope,
                     required_trust: int) -> Optional[Dict[str, Any]]:
-        candidates = self._candidates(envelope, required_trust)
-        if not candidates:
-            return None
-        best = max(
-            candidates,
-            key=lambda pair: self._score(pair[0], pair[1], envelope),
+        return self._pick_worker(
+            envelope, required_trust, self._offer_capacity()
         )
-        return best[0]
+
+    def _pick_worker(self, envelope: TaskEnvelope, required_trust: int,
+                     capacity: _Capacity) -> Optional[Dict[str, Any]]:
+        candidates = (
+            worker for worker in capacity.workers.values()
+            if capacity.available(worker)
+            and self.worker_available(worker["worker_id"])
+            and self.registry.eligible(
+                worker, envelope, required_trust=required_trust
+            )
+        )
+        return max(
+            candidates, default=None,
+            key=lambda w: self._score(
+                w, capacity.loads.get(w["worker_id"], 0), envelope
+            ),
+        )
 
     def schedule_once(self, limit: int = 16) -> List[Dict[str, Any]]:
         self.begin_round()
         now = float(self.clock())
         results = []
-        queued = self.store.list_dispatches(state=DispatchState.QUEUED)
-        for dispatch in queued:
-            if len(results) >= limit:
+        queued = (
+            d for d in self.store.list_dispatches(state=DispatchState.QUEUED)
+            if float(d["not_before"]) <= now
+        )
+        while len(results) < limit:
+            with self._admission_lock:
+                offer = self._claim_offer(queued)
+            if offer is None:
                 break
-            if float(dispatch["not_before"]) > now:
-                continue
-            envelope = TaskEnvelope.from_dict(dispatch["envelope"])
-            worker = self.pick_worker(
-                envelope, self._trust_for(dispatch["task_id"])
+            results.append(self._offer_and_start(*offer))
+        return results
+
+    def _claim_offer(self, queued: Iterator[dict]) -> Optional[Tuple[dict, dict]]:
+        # Reuse one capacity snapshot until admission. Refresh after any
+        # network call, which runs outside the admission lock.
+        capacity = None
+        for dispatch in queued:
+            if capacity is None:
+                capacity = self._offer_capacity()
+            task_id = dispatch["task_id"]
+            worker = self._pick_worker(
+                TaskEnvelope.from_dict(dispatch["envelope"]),
+                self._trust_for(task_id), capacity,
             )
             if worker is None:
                 continue
-            results.append(self._offer_and_start(dispatch, worker))
-        return results
+            self.store.transition_dispatch(
+                task_id, DispatchState.OFFERING,
+                expected_version=dispatch["version"],
+                attempt=dispatch["attempt"] + 1, fence=dispatch["fence"] + 1,
+                worker_id=worker["worker_id"],
+                reason=f"offer to {worker['worker_id']}",
+            )
+            return dispatch, worker
+        return None
 
     def _offer_and_start(self, dispatch: Dict[str, Any],
                          worker: Dict[str, Any]) -> Dict[str, Any]:
@@ -322,13 +369,6 @@ class TaskPlane:
         fence = int(dispatch["fence"]) + 1
         worker_id = worker["worker_id"]
         envelope = dispatch["envelope"]
-        # Record the intent (QUEUED→OFFERING) BEFORE contacting the worker,
-        # so a crash mid-offer recovers as an offer we can safely repeat.
-        self.store.transition_dispatch(
-            task_id, DispatchState.OFFERING, attempt=attempt,
-            worker_id=worker_id, fence=fence,
-            reason=f"offer to {worker_id}",
-        )
         transport = self.transport(worker)
         try:
             offer = transport.call("task.offer", {
@@ -417,9 +457,10 @@ class TaskPlane:
     def poll_once(self) -> Dict[str, int]:
         stats = {"events": 0, "completed": 0, "failed": 0, "requeued": 0,
                  "delegated": 0, "resumed": 0, "skipped": 0}
-        for dispatch in self.store.list_dispatches(
-            states=DispatchState.IN_FLIGHT
-        ):
+        inflight = self.store.list_dispatches(states=DispatchState.IN_FLIGHT)
+        # Reap children and free completed slots before competing resumes.
+        inflight.sort(key=lambda d: d["state"] == DispatchState.WAITING_CHILD)
+        for dispatch in inflight:
             try:
                 self._poll_dispatch(dispatch, stats)
             except Exception as exc:  # a single bad worker can't stall others
@@ -444,8 +485,7 @@ class TaskPlane:
         transport = self.transport(worker)
         attempt = int(dispatch["attempt"])
         # Ingest events (idempotent) and advance the ack watermark.
-        existing = self.store.list_dispatch_events(task_id, attempt)
-        since = max((e["seq"] for e in existing), default=-1)
+        since = self.store.dispatch_event_watermark(task_id, attempt)
         try:
             events_resp = transport.call("task.events", {
                 "task_id": task_id, "attempt": attempt, "since_seq": since,
@@ -456,18 +496,17 @@ class TaskPlane:
         if events_resp.ok and events_resp.result.get("events"):
             batch = events_resp.result["events"]
             stats["events"] += self.store.record_dispatch_events(batch)
-            watermark = events_resp.result.get("watermark", since)
+            # The worker watermark covers its whole spool, not just this
+            # bounded batch. Never acknowledge or finalize past unread data.
+            watermark = int(batch[-1]["sequence"])
             try:
                 transport.call("task.events_ack", {
                     "task_id": task_id, "upto_seq": watermark,
                 })
             except Exception:
                 pass
-        if dispatch["state"] == DispatchState.RUNNING:
-            # Broker any delegation the worker parked on (may move the
-            # dispatch to WAITING_CHILD).
-            self._handle_delegations(dispatch, transport, stats)
-        dispatch = self.store.get_dispatch(task_id)
+            if watermark < int(events_resp.result.get("watermark", watermark)):
+                return
         if dispatch["state"] == DispatchState.WAITING_CHILD:
             # A parked parent drives its own resume from its children's
             # outcomes — deterministic, no cross-dispatch callback.
@@ -480,6 +519,9 @@ class TaskPlane:
         reported = (
             events_resp.result.get("state") if events_resp.ok else None
         )
+        if reported == DispatchState.WAITING_CHILD:
+            self._handle_delegations(dispatch, transport, stats)
+            return
         if reported and reported not in _WORKER_TERMINAL:
             # task.events already reported a live worker-side state: the
             # receipt (task.status) is only needed once it is terminal.
@@ -492,40 +534,42 @@ class TaskPlane:
         if not status.ok:
             return
         worker_state = status.result.get("state")
-        if worker_state in ("completed", "failed", "cancelled"):
-            self._finalize_from_receipt(
-                dispatch, status.result.get("receipt") or {}, stats
-            )
+        if worker_state == DispatchState.WAITING_CHILD:
+            self._handle_delegations(dispatch, transport, stats)
+        elif worker_state in _WORKER_TERMINAL:
+            current = self.store.get_dispatch(task_id)
+            if current["version"] == dispatch["version"]:
+                self._finalize_from_receipt(
+                    current, status.result.get("receipt") or {}, stats
+                )
 
     def _handle_delegations(self, dispatch: Dict[str, Any], transport,
                             stats: Dict[str, int]) -> None:
         task_id = dispatch["task_id"]
         attempt = int(dispatch["attempt"])
-        events = self.store.list_dispatch_events(task_id, attempt)
-        requested = [
-            e for e in events if e["kind"] == "delegation_requested"
-        ]
-        if not requested:
+        # The event can precede the worker reaper. Release the running
+        # slot only when the worker confirms it has actually parked.
+        if dispatch["state"] != DispatchState.RUNNING:
             return
-        current = self.store.get_dispatch(task_id)
-        mapping = dict((current.get("result") or {}).get("delegations", {}))
+        mapping = dict(dispatch["result"].get("delegations", {}))
         changed = False
-        for event in requested:
-            delegation_id = event["payload"].get("delegation_id", "")
+        for payload in self.store.dispatch_delegations(task_id, attempt):
+            delegation_id = payload.get("delegation_id", "")
             if not delegation_id or delegation_id in mapping:
                 continue
-            entry = self._broker_one(dispatch, event["payload"])
+            entry = self._broker_one(dispatch, payload)
             mapping[delegation_id] = entry
             changed = True
             if entry["status"] == "pending":
                 stats["delegated"] += 1
-        if changed and current["state"] == DispatchState.RUNNING:
-            result = dict(current.get("result") or {})
-            result["delegations"] = mapping
+        if changed:
             self.store.transition_dispatch(
-                task_id, DispatchState.WAITING_CHILD, result=result,
+                task_id, DispatchState.WAITING_CHILD,
+                expected_version=dispatch["version"],
+                result={**dispatch["result"], "delegations": mapping},
                 reason="parked on brokered delegation",
             )
+            self._try_resume(self.store.get_dispatch(task_id), transport, stats)
 
     def _broker_one(self, parent: Dict[str, Any],
                     payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -614,13 +658,9 @@ class TaskPlane:
         ):
             raise PlaneError("child token budget exceeds the parent's")
 
-    def _try_resume(self, parent: Dict[str, Any], transport,
-                    stats: Dict[str, int]) -> None:
-        """A WAITING_CHILD parent resumes as soon as its outstanding
-        delegation has an outcome (child terminal, or an immediate
-        rejection). The child's result returns as a tool-result group."""
-        result = dict(parent.get("result") or {})
-        mapping = dict(result.get("delegations") or {})
+    def _resume_result(self, parent: Dict[str, Any]
+                       ) -> Optional[Tuple[str, str]]:
+        mapping = parent["result"].get("delegations", {})
         for delegation_id, entry in mapping.items():
             if not isinstance(entry, dict) or entry.get("resumed"):
                 continue
@@ -643,33 +683,47 @@ class TaskPlane:
                     result_text = "delegated subtask was cancelled"
                 else:
                     continue  # child still in flight — keep waiting
-            if result_text is None:
-                continue
-            try:
-                resume = transport.call("task.resume", {
-                    "task_id": parent["task_id"],
-                    "attempt": int(parent["attempt"]),
-                    "fence": int(parent["fence"]),
-                    "tool_call_id": delegation_id,
-                    "result_text": result_text,
-                })
-            except Exception as exc:
-                self._log(f"resume of {parent['task_id']} failed: {exc}")
-                return
-            if not resume.ok:
-                self._log(
-                    f"worker refused resume of {parent['task_id']}:"
-                    f" {resume.error}"
-                )
-                return
-            entry["resumed"] = True
-            result["delegations"] = mapping
-            self.store.transition_dispatch(
-                parent["task_id"], DispatchState.RUNNING, result=result,
-                reason="resumed with child result",
-            )
-            stats["resumed"] += 1
-            return  # one resume per pass; re-poll continues the parent
+            if result_text is not None:
+                return delegation_id, result_text
+        return None
+
+    def _try_resume(self, parent: Dict[str, Any], transport,
+                    stats: Dict[str, int]) -> None:
+        ready = self._resume_result(parent)
+        if ready is None:
+            return
+        delegation_id, result_text = ready
+        task_id = parent["task_id"]
+        version = parent["version"]
+        if not parent["resume_reserved"]:
+            with self._admission_lock:
+                capacity = self._capacity()
+                worker = capacity.workers.get(parent["worker_id"])
+                if worker is None or not capacity.available(worker):
+                    return
+                self.store.set_resume_reservation(task_id, version, True)
+        try:
+            resume = transport.call("task.resume", {
+                "task_id": task_id, "attempt": parent["attempt"],
+                "fence": parent["fence"], "tool_call_id": delegation_id,
+                "result_text": result_text,
+            })
+        except Exception as exc:
+            # Ambiguous outcome: retain the slot even across restart and
+            # redeliver the same idempotent RPC without claiming it twice.
+            self._log(f"resume of {task_id} failed: {exc}")
+            return
+        if not resume.ok:
+            self.store.set_resume_reservation(task_id, version, False)
+            self._log(f"worker refused resume of {task_id}: {resume.error}")
+            return
+        result = parent["result"]
+        result["delegations"][delegation_id]["resumed"] = True
+        self.store.transition_dispatch(
+            task_id, DispatchState.RUNNING, result=result,
+            expected_version=version, reason="resumed with child result",
+        )
+        stats["resumed"] += 1
 
     def _depth(self, task_id: str) -> int:
         depth = 0
@@ -702,6 +756,22 @@ class TaskPlane:
             return
         outcome = receipt.get("outcome")
         if outcome == "success":
+            envelope = dispatch["envelope"]
+            if envelope.get("role") == "coding" and not envelope.get("parent_task_id"):
+                # An older worker may know the wire shape but not the role.
+                # A prose-only success must not satisfy a coding dispatch.
+                payload = receipt.get("payload") or {}
+                proof = payload.get("verification") or {}
+                checks = proof.get("checks") if isinstance(proof, dict) else None
+                if (not isinstance(checks, list) or not checks
+                        or proof.get("status") != "verified"
+                        or not all(isinstance(c, dict) and c.get("command") and c.get("exit_code") == 0
+                                   for c in checks) or not payload.get("artifacts")):
+                    self._handle_failure(dispatch, {
+                        "failure_class": FailureClass.POLICY,
+                        "error": "Worker returned no passing coding checks or deliverable",
+                    }, stats)
+                    return
             self.store.transition_dispatch(
                 task_id, DispatchState.SUCCEEDED,
                 result=receipt.get("payload") or {},
@@ -784,7 +854,7 @@ class TaskPlane:
             return
         self.store.transition_dispatch(
             task_id, DispatchState.FAILED, failure_class=failure_class,
-            error=error, reason="terminal failure",
+            error=error, reason="terminal failure", result=receipt.get("payload") or {},
         )
         stats["failed"] += 1
 

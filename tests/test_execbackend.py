@@ -102,6 +102,17 @@ class BackendRoutingTests(_QuietStdout, unittest.TestCase):
         )
         self.assertIn("wrapped-argv-path", _text_of(result))
 
+    def test_operator_command_uses_configured_backend_without_model_approval(self):
+        import threading
+
+        backend = _FakeBackend(output=("sandbox result", 4))
+        client = LocalShellClient()
+        client.set_exec_backend(backend)
+        output = client.run_operator_command("printf local", threading.Event())
+        self.assertIn("sandbox result", output)
+        self.assertIn("exit code 4", output)
+        self.assertEqual(backend.ran[0][0], "printf local")
+
     def test_text_backend_output_and_exit_code(self):
         backend = _FakeBackend(output=("remote says hi", 3))
         client = _auto_shell(backend)

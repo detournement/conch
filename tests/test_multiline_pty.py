@@ -293,11 +293,75 @@ class PasteCommandTests(PtyTestCase):
 
 
 class TerminalUIQueueTests(PtyTestCase):
+    def test_immediate_escape_reaches_the_panel_and_preserves_the_draft(self):
+        s = self.session("panel-escape")
+        s.send("show picker\rkeep me")
+        self.assertTrue(s.wait_for("PICKER-OPEN"), s.transcript())
+        s.send(b"\x1b")
+        self.assertTrue(s.wait_for("DRAINING", timeout=3), s.transcript())
+        s.send("\rquit\r")
+        self.assertTrue(s.wait_for("DONE"), s.transcript())
+        self.assertEqual(s.parsed("QUEUED="), [["keep me"]])
+
     def finish_queue(self, session):
         self.assertTrue(session.wait_for("DRAINING"), session.transcript())
         session.send(b"quit\r")
         self.assertTrue(session.wait_for("DONE"), session.transcript())
         return session.parsed("QUEUED=")[0]
+
+    def test_shell_output_waits_for_empty_enter_and_is_sent_once(self):
+        session = self.session("shell-idle")
+        session.send(b"! printf 'answer=%d' 42\r")
+        self.assertTrue(session.wait_for("answer=42"), session.transcript())
+        session.send(b"\rnext\r")
+        result, next_message = self.finish_queue(session)
+        self.assertIn("printf", result)
+        self.assertIn("answer=42", result)
+        self.assertEqual(next_message, "next")
+        self.assertNotIn("answer=42", repr(session.parsed("HIST=")))
+
+    def test_shell_accumulates_without_consuming_earlier_chat(self):
+        session = self.session("shell-idle")
+        session.send(b"earlier\r!printf 'one-%s' value\r!printf 'two-%s' value\r")
+        for marker in ("one-value", "two-value"):
+            self.assertTrue(session.wait_for(marker), session.transcript())
+        session.send(b"compare\r")
+        first, combined = self.finish_queue(session)
+        self.assertEqual(first, "earlier")
+        self.assertIn("compare", combined)
+        self.assertLess(combined.index("one-value"), combined.index("two-value"))
+
+    def test_shell_bypasses_steering_until_following_prompt(self):
+        session = self.session("shell-busy")
+        session.send(b"!printf 'bad-%s' result >&2; exit 7\r")
+        self.assertTrue(session.wait_for("bad-result"), session.transcript())
+        self.assertTrue(session.wait_for("BOUNDARY"), session.transcript())
+        session.send(b"explain this\r")
+        self.assertEqual(self.finish_queue(session), [])
+        self.assertEqual(session.parsed("BEFORE="), [[]])
+        self.assertEqual(session.parsed("PENDING="), [0])
+        guidance, = session.parsed("STEERING=")[0]
+        self.assertIn("explain this", guidance)
+        self.assertIn("bad-result", guidance)
+        self.assertIn("exit code 7", guidance)
+
+    def test_shell_runs_with_queue_off_and_survives_turn_end(self):
+        session = self.session("shell-off")
+        session.send(b"! printf 'off-%s' result\r")
+        self.assertTrue(session.wait_for("off-result"), session.transcript())
+        self.assertTrue(session.wait_for("DRAINING"), session.transcript())
+        session.send(b"\r")
+        result, = self.finish_queue(session)
+        self.assertIn("off-result", result)
+        self.assertEqual(session.parsed("BEFORE="), [[]])
+        self.assertEqual(session.parsed("PENDING="), [0])
+
+    def test_discard_shell_and_multiline_bang_is_literal(self):
+        session = self.session("shell-idle")
+        session.send(b"!printf 'never-%s' send\r")
+        self.assertTrue(session.wait_for("never-send"), session.transcript())
+        session.send(b"\x03\x1b[200~!echo literal\nsecond line\x1b[201~\r")
+        self.assertEqual(self.finish_queue(session), ["!echo literal\nsecond line"])
 
     def test_paste_during_stream_queues_one_block(self):
         session = self.session("typeahead")

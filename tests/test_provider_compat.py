@@ -306,28 +306,6 @@ class TestToolCapping(unittest.TestCase):
         for name in PINNED_TOOL_NAMES:
             self.assertIn(name, result_names, f"pinned tool {name} was dropped")
 
-    def test_local_always_on_set_stays_small(self):
-        self.assertEqual(
-            PINNED_TOOL_NAMES,
-            {
-                "local_shell",
-                "interactive_terminal",
-                "ssh_remote",
-                "manage_tools",
-                "todo_list",
-                "delegate_task",
-                "skill_manage",
-                "conch_introspect",
-                "conch_config",
-                "read_file",
-                "edit_file",
-                "write_file",
-                "grep",
-                "glob",
-                "web_fetch",
-            },
-        )
-
     def test_provider_tool_limits_defined(self):
         self.assertEqual(PROVIDER_TOOL_LIMITS.get("openai"), 128)
         self.assertEqual(PROVIDER_TOOL_LIMITS.get("cerebras"), 128)

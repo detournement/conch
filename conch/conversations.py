@@ -692,6 +692,32 @@ def _index_lock(path: Path) -> Iterator[None]:
         os.close(fd)  # closing releases the lock
 
 
+def delete_workspace_state(conv_id: str, *, keep_empty_plan=False):
+    """Remove companion files too, whether deleted from the shell or browser."""
+    from .rewind import Rewind
+    from .terminal_drafts import delete_drafts
+    from .terminal_ui import get_active_ui
+    from .tooling import TodoListClient
+
+    ui = get_active_ui()
+    try:
+        if ui is not None:
+            ui.delete_drafts(conv_id)
+        else:
+            delete_drafts(str(_state_dir().parent / "chat_history"), conv_id)
+    except OSError as exc:
+        print(f"Could not remove saved drafts: {exc}", file=sys.stderr)
+    # An open plan keeps an empty revision so its next edit can still
+    # detect a concurrent writer. Only deletion removes that revision.
+    if not keep_empty_plan:
+        try:
+            TodoListClient.delete_saved(conv_id)
+        except OSError as exc:
+            print(f"Could not remove saved plan: {exc}", file=sys.stderr)
+    if not Rewind.delete_saved(conv_id):
+        print("Could not remove saved rewind associations.", file=sys.stderr)
+
+
 class ConversationManager:
     def __init__(self):
         self._index = self._load_index()
@@ -851,6 +877,7 @@ class ConversationManager:
         if not path.exists():
             return False
         path.unlink()
+        delete_workspace_state(conv_id)
         self._remove_index_entry(conv_id)
         if self._search_index.available():
             try:

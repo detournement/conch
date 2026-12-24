@@ -365,6 +365,19 @@ def build_coding_guidance(tool_names=None) -> str:
     text = CODING_GUIDANCE.format(search=search)
     if names & {"delegate_task", "fan_out"}:
         text += _CODING_EXPLORE
+    if "code_intel" in names:
+        text += "\n- Use code_intel for symbol navigation, rename previews and affected tests."
+    if "todo_list" in names:
+        text += (
+            "\n- For substantial multi-step work, maintain a short live plan with todo_list. "
+            "Respect user edits, update blocked/running steps and mark only finished steps complete."
+        )
+    if "fan_out" in names:
+        text += (
+            "\n- For independent implementation slices, spawn named coding jobs with disjoint files. "
+            "Inspect evidence and diffs; only integrate verified patches. "
+            "Worker summaries alone are not proof. Recheck the combined result."
+        )
     return text
 
 

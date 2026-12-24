@@ -107,19 +107,24 @@ def _print_tool_preview(
     if ui is not None:
         return ui, ui.tool_started(name, _safe_tool_summary(arguments))
     clear_active_spinners()
-    summary = _summarize_args(arguments)
-    if verbose and summary:
+    summary = _safe_tool_summary(arguments) if verbose else ""
+    if summary:
+        summary = "".join(c for c in summary if c.isprintable())
         print(f"  \033[2m\u26a1 {name}\033[0m \033[2m{summary}\033[0m", file=sys.stderr)
     else:
         print(f"  \033[2m\u26a1 {name}\033[0m", file=sys.stderr)
 
 
 def _print_tool_result(
-    text: str, *, verbose: bool = True, error: bool = False, activity=None
+    text: str, *, verbose: bool = True, error: bool = False, activity=None,
+    name: str = "", arguments=None,
 ) -> None:
     """Settle a surface tool row, or retain the legacy result summary."""
     if activity is not None:
         ui, token = activity
+        workspace = getattr(ui, "workspace", None)
+        if workspace is not None and name:
+            error = workspace.history.record(name, arguments, text, error)
         ui.tool_finished(token, text, error=error, verbose=verbose)
         return
     if error:
@@ -289,20 +294,83 @@ def get_context_limit(provider: str, config: Optional[dict] = None) -> int:
     return max(1, int(window * 0.9))
 
 
+def _json_chars(value) -> int:
+    return len(json.dumps(value, ensure_ascii=False, default=str))
+
+
+def _wire_key(value):
+    """Snapshot mutable JSON containers, sharing the immutable text leaves."""
+    if isinstance(value, str) or value is None:
+        return value
+    if isinstance(value, dict):
+        return (dict, tuple((k, _wire_key(v)) for k, v in value.items()))
+    if isinstance(value, (list, tuple)):
+        return (list, tuple(map(_wire_key, value)))
+    # 1, True and 1.0 compare equal but have different wire sizes.
+    return type(value), str(value)
+
+
+class _TurnCosts:
+    """Cache wire lengths, never calibrated token counts, for one chat_turn."""
+
+    def __init__(self):
+        self._previous = {}
+        self._current = {}
+        self._ranking_key = None
+        self._ranking = None
+        self.schema_chars = 0
+
+    def next_round(self):
+        # Retain only the last round's history, normalized request and tools.
+        # Compaction and refresh must also free discarded text in a long loop.
+        self._previous, self._current = self._current, {}
+
+    def json_chars(self, item, key=None) -> int:
+        if key is None:
+            key = _wire_key(item)
+        size = self._current.get(key)
+        if size is None:
+            size = self._previous.get(key)
+            if size is None:
+                size = _json_chars(item)
+            self._current[key] = size
+        return size
+
+    def rank(self, tools, query, pins, keys):
+        from .tooling import rank_tools
+
+        # Return the actual current definitions, even after a refresh that
+        # installed equivalent new objects. In-place edits change keys too.
+        signature = query, pins, keys, tuple(map(id, tools))
+        if signature != self._ranking_key:
+            self._ranking = rank_tools(tools, query, pins)
+            self._ranking_key = signature
+        return self._ranking
+
+    def measure(self, messages):
+        messages, images = without_payloads(messages)
+        chars = self.schema_chars + sum(map(self.json_chars, messages))
+        return chars, images
+
+    def estimate(self, messages, key):
+        chars, images = self.measure(messages)
+        return int(chars / get_chars_per_token(key) + images * IMAGE_TOKENS)
+
+    def calibration_chars(self, messages):
+        chars, images = self.measure(messages)
+        return chars + int(images * IMAGE_TOKENS * CHARS_PER_TOKEN)
+
+
+def _prompt_size(messages, tools):
+    # Include role/ID framing and tool-call arguments, not just content.
+    messages, images = without_payloads(messages)
+    chars = sum(map(_json_chars, messages))
+    return chars + (_json_chars(tools) if tools else 0), images
+
+
 def char_count(messages: List[dict], tools: Optional[List[dict]] = None) -> int:
-    # Count the complete wire representation. Tool-call names/arguments and
-    # role/ID framing consume context too; counting only message.content
-    # substantially underestimates long agent loops. An image counts as
-    # IMAGE_TOKENS worth of chars, never its base64 length, so calibration
-    # against the provider's real input tokens stays meaningful.
-    messages, image_count = without_payloads(messages)
-    total = sum(
-        len(json.dumps(message, ensure_ascii=False, default=str))
-        for message in messages
-    )
-    if tools:
-        total += len(json.dumps(tools, ensure_ascii=False, default=str))
-    return total + int(image_count * IMAGE_TOKENS * CHARS_PER_TOKEN)
+    chars, images = _prompt_size(messages, tools)
+    return chars + int(images * IMAGE_TOKENS * CHARS_PER_TOKEN)
 
 
 def _token_cost(
@@ -314,11 +382,8 @@ def _token_cost(
     """Unrounded estimate_tokens: costs of disjoint message lists add up
     exactly, so a budget can be tracked group by group."""
     # Images are a fixed per-image cost; only text goes through the ratio.
-    messages, image_count = without_payloads(messages)
-    return (
-        char_count(messages, tools) / get_chars_per_token(key)
-        + image_count * IMAGE_TOKENS
-    )
+    chars, images = _prompt_size(messages, tools)
+    return chars / get_chars_per_token(key) + images * IMAGE_TOKENS
 
 
 def estimate_tokens(
@@ -741,6 +806,8 @@ def compress_context(
     tools: Optional[List[dict]],
     provider: str,
     config: Optional[dict] = None,
+    *,
+    _over_budget: Optional[_TurnCosts] = None,
 ) -> List[dict]:
     """Fit an over-budget request by giving up the oldest material first.
 
@@ -753,7 +820,7 @@ def compress_context(
     """
     limit = get_context_limit(provider, config)
     key = calibration_key(provider, config)
-    if estimate_tokens(messages, tools, key=key) <= limit:
+    if _over_budget is None and estimate_tokens(messages, tools, key=key) <= limit:
         return messages
     has_system = bool(messages) and messages[0].get("role") == "system"
     system = [messages[0]] if has_system else []
@@ -789,8 +856,18 @@ def compress_context(
         + [("drop", group) for group in asks[:-1]]
     )
     groups = [history[begin:end] for begin, end in spans]
-    costs = [_token_cost(members, key=key) for members in groups]
-    total = _token_cost(system, tools, key=key) + sum(costs)
+    ratio = get_chars_per_token(key)
+
+    def message_cost(members):
+        plain, images = without_payloads(members)
+        size = _over_budget.json_chars if _over_budget else _json_chars
+        return sum(map(size, plain)) / ratio + images * IMAGE_TOKENS
+
+    costs = [message_cost(members) for members in groups]
+    schema_chars = _over_budget.schema_chars if _over_budget else (
+        _json_chars(tools) if tools else 0
+    )
+    total = message_cost(system) + schema_chars / ratio + sum(costs)
     in_turn = set(rounds)
     removed = set()
 
@@ -815,7 +892,7 @@ def compress_context(
             summarize_message(history[index], keep_images=index >= latest)
             for index in range(begin, end)
         ]
-        cost = _token_cost(capped, key=key)
+        cost = message_cost(capped)
         total += cost - costs[group]
         groups[group], costs[group] = capped, cost
     body = [
@@ -1783,6 +1860,8 @@ def select_request_tools(
     pinned_names=None,
     query: Optional[str] = None,
     config: Optional[dict] = None,
+    *,
+    _costs: Optional[_TurnCosts] = None,
 ) -> Optional[List[dict]]:
     """Select the exact tools offered to the model for this request.
 
@@ -1796,32 +1875,41 @@ def select_request_tools(
     (*config* sizes it): the pinned tools plus the most relevant others
     that fit. A large catalog must not crowd the conversation itself out.
     """
-    from .tooling import PINNED_TOOL_NAMES, select_relevant_tools
+    from .tooling import PINNED_TOOL_NAMES
 
-    send_tools = list(tools or [])
+    costs = _costs or _TurnCosts()
+    costs.schema_chars = 0
+    if not tools:
+        return None
+    limit = provider_tool_limits.get(provider) or len(tools)
+    ratio = get_chars_per_token(calibration_key(provider, config))
+    budget = get_context_limit(provider, config) * TOOL_SCHEMA_BUDGET_FRACTION
+    keys = tuple(map(_wire_key, tools))
+    # Default JSON list framing: two brackets and n-1 ", " separators,
+    # i.e. exactly two extra characters per schema for non-empty lists.
+    sizes = {id(t): costs.json_chars(t, k) + 2 for t, k in zip(tools, keys)}
+    total = sum(sizes[id(t)] for t in tools)
+    if len(tools) <= limit and int(total / ratio) <= budget:
+        costs.schema_chars = total
+        return list(tools)
+
+    pins = frozenset(PINNED_TOOL_NAMES).union(pinned_names or ())
     if query is None:
         query = _latest_user_text(messages)
-    tool_limit = provider_tool_limits.get(provider)
-    if tool_limit and len(send_tools) > tool_limit:
-        send_tools = select_relevant_tools(
-            send_tools, query, tool_limit, pinned_names,
-        )
-    key = calibration_key(provider, config)
-    budget = get_context_limit(provider, config) * TOOL_SCHEMA_BUDGET_FRACTION
-    if estimate_tokens([], send_tools, key=key) > budget:
-        always = PINNED_TOOL_NAMES | set(pinned_names or ())
-        # The most tools that fit; pinned ones (and at least one) always go.
-        low = max(1, sum(_tool_name(tool) in always for tool in send_tools))
-        high = len(send_tools) - 1
-        while low < high:
-            mid = (low + high + 1) // 2
-            picked = select_relevant_tools(send_tools, query, mid, pinned_names)
-            if estimate_tokens([], picked, key=key) <= budget:
-                low = mid
-            else:
-                high = mid - 1
-        send_tools = select_relevant_tools(send_tools, query, low, pinned_names)
-    return send_tools or None
+    ranked, pinned = costs.rank(tools, query, pins, keys)
+    pinned = pinned[:limit]
+    used = sum(sizes[id(t)] for t in pinned)
+    count = 0
+    for tool in ranked:
+        if count + len(pinned) >= limit:
+            break
+        candidate = used + sizes[id(tool)]
+        if (count or pinned) and int(candidate / ratio) > budget:
+            break
+        used = candidate
+        count += 1
+    costs.schema_chars = used
+    return ranked[:count] + pinned
 
 
 def _tool_name(tool: dict) -> str:
@@ -2113,21 +2201,38 @@ def _add_cache_usage(total_usage: dict, usage: dict) -> None:
 
 def _after_tool_use(name: str, arguments: dict, result_text: str,
                     config: Optional[dict], changed_path: Optional[str] = None,
-                    cwd: Optional[str] = None) -> str:
+                    cwd: Optional[str] = None, *,
+                    changed_paths: Optional[List[str]] = None,
+                    after_edit=None) -> str:
     """The tool result the model sees, after the edit -> diagnostics loop.
 
-    A successful edit/write (*changed_path*) runs the configured
-    ``post_edit_check`` and appends its exit status and capped output.
+    A successful edit runs the configured ``post_edit_check`` for each
+    changed file and appends each exit status and capped output.
     Then the ``post_tool_use`` hook runs (with that result) and its
     output, capped, is appended too, labelled, so a hook can feed the
     model diagnostics. Both are user-configured; neither asks."""
     from .filetools import cap_check_output, run_post_edit_check
+    from .policy import evaluate_required_policy
     from .tooling import run_hook
 
-    if changed_path:
-        check = run_post_edit_check(config, changed_path, cwd)
+    for path in changed_paths or ((changed_path,) if changed_path else ()):
+        checkpoint()
+        check = run_post_edit_check(config, path, cwd)
         if check:
             result_text += "\n\n" + check
+        if after_edit is not None:
+            # An automatic diagnostic is still a tool access. A hook may
+            # veto it, but cannot redirect this check to an unrelated file.
+            payload = {"tool": "code_intel",
+                       "arguments": {"action": "diagnostics", "path": str(path)}}
+            if not evaluate_required_policy("pre_tool_use", payload).allowed:
+                continue
+            allowed, rewrite = run_hook("pre_tool_use", payload, config)
+            if allowed and not rewrite:
+                checkpoint()
+                findings = after_edit(path)
+                if findings:
+                    result_text += "\n\n" + cap_check_output(findings)
     ok, hook_out = run_hook(
         "post_tool_use",
         {"tool": name, "arguments": arguments, "result": result_text},
@@ -2238,6 +2343,7 @@ def chat_turn(
     # Tool relevance follows the whole turn: the request that started it plus
     # any guidance. Terse guidance alone ("shorter") must not swap the toolset.
     relevance = [_latest_user_text(messages)]
+    costs = _TurnCosts()
 
     def take_steering() -> List[dict]:
         # Blank guidance carries no instruction and providers reject it.
@@ -2287,30 +2393,35 @@ def chat_turn(
         if chat_state and getattr(chat_state, "needs_tool_refresh", False):
             tools = chat_state.tools
             chat_state.needs_tool_refresh = False
-        send_tools = tools if evaluation is not None else select_request_tools(
-            tools, provider, messages, PROVIDER_TOOL_LIMITS,
-            getattr(chat_state, "pinned_tools", None),
-            query="\n".join(relevance),
-            config=config,
-        )
-        # Model-generated compaction first (plan 1.4); char-capping
-        # compress_context stays as the cheap backstop below.
-        if raw_fn is not None and evaluation is None:
-            try:
-                if auto_compact(
-                    messages, send_tools, provider, config, raw_fn
-                ):
+        send_tools = tools
+        if evaluation is None:
+            costs.next_round()
+            send_tools = select_request_tools(
+                tools, provider, messages, PROVIDER_TOOL_LIMITS,
+                getattr(chat_state, "pinned_tools", None),
+                query="\n".join(relevance), config=config, _costs=costs,
+            )
+            # Both compaction gates inspect the same history. Re-measure
+            # only if the summarizer actually replaced it.
+            limit = get_context_limit(provider, config)
+            key = calibration_key(provider, config)
+            estimate = costs.estimate(messages, key)
+            if raw_fn is not None and estimate >= limit * AUTO_COMPACT_THRESHOLD:
+                try:
+                    compacted = auto_compact(
+                        messages, send_tools, provider, config, raw_fn, force=True
+                    )
+                except Exception:
+                    compacted = False
+                if compacted:
                     print("  \033[2m(older history auto-compacted)\033[0m", file=sys.stderr)
-            except Exception:
-                pass
-        compressed = messages if evaluation is not None else compress_context(
-            messages, send_tools, provider, config
-        )
-        if compressed is not messages:
-            messages.clear()
-            messages.extend(compressed)
-            if provider == "anthropic":
-                sanitize_anthropic_messages(messages)
+                    estimate = costs.estimate(messages, key)
+            if estimate > limit:
+                messages[:] = compress_context(
+                    messages, send_tools, provider, config, _over_budget=costs
+                )
+                if provider == "anthropic":
+                    sanitize_anthropic_messages(messages)
         send_messages = normalize_messages_for_provider(messages, provider)
 
         # Keep model-facing self-knowledge accurate after fallback and after a
@@ -2382,7 +2493,7 @@ def chat_turn(
         # token count (Ollama reports prompt_eval_count on every response).
         if evaluation is None and usage.get("input_tokens"):
             record_token_calibration(
-                char_count(send_messages, send_tools),
+                costs.calibration_chars(send_messages),
                 usage["input_tokens"],
                 calibration_key(provider, config),
             )
@@ -2532,7 +2643,7 @@ def chat_turn(
                         tools, fb_provider, messages, PROVIDER_TOOL_LIMITS,
                         getattr(chat_state, "pinned_tools", None),
                         query="\n".join(relevance),
-                        config=fb_config,
+                        config=fb_config, _costs=costs,
                     )
                     fb_tool_names = {
                         _tool_name(tool)
@@ -2606,7 +2717,7 @@ def chat_turn(
                         )
                         if usage.get("input_tokens"):
                             record_token_calibration(
-                                char_count(send_messages, send_tools),
+                                costs.calibration_chars(send_messages),
                                 usage["input_tokens"],
                                 calibration_key(provider, config),
                             )
@@ -2747,9 +2858,23 @@ def chat_turn(
                 * TOOL_RESULT_BUDGET_FRACTION
             ),
         )
-        for client in (builtin_clients or {}).values():
+        store = ((builtin_clients or {}).get("read_result")
+                 if evaluation is None and "read_result" in allowed_tool_names else None)
+        capture = round_result_budget
+        if store is not None:
+            from .result_store import CAPTURE_CHARS
+            capture = max(capture, CAPTURE_CHARS)
+        for key, client in (builtin_clients or {}).items():
             if hasattr(client, "set_result_budget"):
-                client.set_result_budget(round_result_budget)
+                if client is store:
+                    client.set_result_budget(max(1, round_result_budget // len(tool_calls)))
+                elif key in ("read_file", "edit_file", "write_file", "grep", "glob"):
+                    client.set_result_budget(capture)
+                elif key == "local_shell" and hasattr(client, "set_capture_budget"):
+                    client.set_result_budget(round_result_budget)
+                    client.set_capture_budget(capture)
+                else:
+                    client.set_result_budget(round_result_budget)
         remaining_result_budget = round_result_budget
         remaining_result_count = len(tool_calls)
         results = []
@@ -2760,7 +2885,11 @@ def chat_turn(
                 1,
                 remaining_result_budget // max(1, remaining_result_count),
             )
-            bounded = truncate_middle(str(result_text), share)
+            tool_name = tool_call.get("function", {}).get("name", "")
+            if store is not None and tool_name != "read_result":
+                bounded = store.bound(tool_name, str(result_text), share)
+            else:
+                bounded = truncate_middle(str(result_text), share)
             results.append(
                 {"id": tool_call["id"], "content": bounded}
             )
@@ -2801,117 +2930,34 @@ def chat_turn(
                 append_results_openai(messages, response, results)
             continue
 
-        from .tooling import run_hook
+        from concurrent.futures import ThreadPoolExecutor
+        from contextvars import copy_context
 
-        for tool_call in tool_calls:
-            checkpoint()
-            if evaluation is not None:
-                evaluation.check_deadline()
-            guidance.extend(take_steering())
-            if guidance:
-                add_result(
-                    tool_call,
-                    "Not executed: superseded by new user guidance. "
-                    "Reconsider the next action using the guidance below.",
-                )
-                continue
-            fn = tool_call.get("function", {})
-            name = str(fn.get("name") or "")
-            if name not in allowed_tool_names:
-                result_text = (
-                    f"Rejected tool call: {name or '(missing name)'} was not "
-                    "offered to the model for this request."
-                )
-                print(
-                    f"  \033[33m⚠ blocked unoffered tool "
-                    f"{name or '(missing name)'}\033[0m",
-                    file=sys.stderr,
-                )
-                add_result(tool_call, result_text)
-                continue
-            arguments, argument_error = parse_and_validate_tool_arguments(
-                tool_call, tool_definitions[name]
-            )
-            if argument_error:
-                result_text = f"Rejected tool arguments for {name}: {argument_error}"
-                print(
-                    f"  \033[33m⚠ invalid arguments for {name}: "
-                    f"{argument_error}\033[0m",
-                    file=sys.stderr,
-                )
-                add_result(tool_call, result_text)
-                continue
-            activity = _print_tool_preview(name, arguments, verbose=_verbose_tools)
+        from .filetools import FileToolsClient
+        from .policy import REQUIRED_POLICY, evaluate_required_policy
+        from .tooling import get_hook_command, run_hook
+
+        def execute(tool_call, name, arguments, activity, future=None):
+            """Only the file I/O may run off-thread; settle everything in order."""
             result_text = "Tool execution interrupted."
             is_error = True
             try:
-                # Required policy fails closed; the optional user hook retains
-                # its existing fail-open behavior.
-                from .policy import evaluate_required_policy
-
-                decision = evaluate_required_policy(
-                    "pre_tool_use", {"tool": name, "arguments": arguments}
-                )
-                if not decision.allowed:
-                    result_text = (
-                        "Denied by required policy: "
-                        f"{decision.reason or decision.check or 'no reason given'}"
-                    )
-                    if activity is None:
-                        print(
-                            f"  \033[33m⚠ {name} denied by required policy\033[0m",
-                            file=sys.stderr,
-                        )
-                    add_result(tool_call, result_text)
-                    continue
-                allowed, hook_out = (True, "") if evaluation is not None else run_hook(
-                    "pre_tool_use", {"tool": name, "arguments": arguments}, config
-                )
-                if not allowed:
-                    reason = hook_out or "blocked by pre_tool_use hook"
-                    result_text = f"Blocked by pre_tool_use hook: {reason}"
-                    if activity is None:
-                        print(f"  \033[33m⚠ {name} blocked by hook\033[0m", file=sys.stderr)
-                    add_result(tool_call, result_text)
-                    continue
-                if hook_out:
-                    try:
-                        rewritten = json.loads(hook_out)
-                    except json.JSONDecodeError:
-                        rewritten = None
-                    if not isinstance(rewritten, dict):
-                        result_text = (
-                            f"Rejected tool call {name}: pre_tool_use hook returned "
-                            "invalid replacement arguments."
-                        )
-                        add_result(tool_call, result_text)
-                        continue
-                    rewrite_error = _validate_schema_value(
-                        rewritten,
-                        tool_definitions[name]
-                        .get("function", {})
-                        .get("parameters", {}),
-                    )
-                    if rewrite_error:
-                        result_text = (
-                            f"Rejected rewritten arguments for {name}: "
-                            f"{rewrite_error}"
-                        )
-                        add_result(tool_call, result_text)
-                        continue
-                    arguments = rewritten
-                    print("  \033[2m(arguments rewritten by pre_tool_use hook)\033[0m",
-                          file=sys.stderr)
                 tool_failed = False
-                changed_path = None
-                checkpoint()
+                changed_path = changed_paths = None
+                if future is None:
+                    checkpoint()
                 try:
                     if name in builtin_clients:
-                        raw_result = builtin_clients[name].call_tool(name, arguments)
+                        raw_result = (
+                            future.result() if future is not None
+                            else builtin_clients[name].call_tool(name, arguments)
+                        )
                         tool_failed = bool(raw_result.get("isError"))
-                        # Set by edit_file/write_file on success: the file
-                        # post_edit_check runs on.
                         changed_path = raw_result.get("changed_path")
+                        # A partially applied rename reports only the files
+                        # actually changed, even when the tool returned an error.
+                        if name == "code_intel":
+                            changed_paths = raw_result.get("changed_paths")
                         content_blocks = raw_result.get("content", [])
                         if isinstance(content_blocks, list):
                             result_text = "\n".join(
@@ -2961,15 +3007,22 @@ def chat_turn(
                     result_text = _after_tool_use(
                         name, arguments, result_text, config,
                         changed_path=None if tool_failed else changed_path,
+                        changed_paths=changed_paths,
                         cwd=getattr(builtin_clients.get(name), "cwd", None),
+                        after_edit=(
+                            getattr(builtin_clients.get("code_intel"), "after_edit", None)
+                            if (changed_path or changed_paths) and "code_intel" in allowed_tool_names
+                            else None
+                        ),
                     )
-                is_error = result_text.startswith("Error") or "error" in result_text[:50].lower()
                 if activity is None:
+                    is_error = result_text.startswith("Error") or "error" in result_text[:50].lower()
                     _print_tool_result(result_text, verbose=_verbose_tools, error=is_error)
                 else:
+                    # A read of a source line containing "error" is not a failure.
                     is_error = (
-                        is_error
-                        or tool_failed
+                        tool_failed
+                        or result_text.startswith(("Error:", "Error executing ", "Error reading "))
                         or result_text.startswith((
                             "User declined", "User did not approve", "Refused:",
                             "Command interrupted", "Background tasks cannot prompt",
@@ -2987,7 +3040,195 @@ def chat_turn(
             finally:
                 if activity is not None:
                     _print_tool_result(
-                        result_text, verbose=_verbose_tools, error=is_error, activity=activity
+                        result_text, verbose=_verbose_tools, error=is_error, activity=activity,
+                        name=name, arguments=arguments,
+                    )
+
+        # A window is admitted as a unit, never a backlog of future work.
+        # Keep the cap small: each search may itself launch a subprocess.
+        read_limit = min(4, max_parallel_tool_calls, len(tool_calls))
+        reads = []
+        superseded = (
+            "Not executed: superseded by new user guidance. "
+            "Reconsider the next action using the guidance below."
+        )
+
+        def flush_reads():
+            if not reads:
+                return
+            checkpoint()
+            guidance.extend(take_steering())
+            if guidance:
+                while reads:
+                    queued, _, _, activity = reads.pop(0)
+                    if activity is not None:
+                        _print_tool_result(superseded, verbose=_verbose_tools, activity=activity)
+                    add_result(queued, superseded)
+                return
+            if len(reads) == 1:
+                execute(*reads.pop())
+                return
+            with ThreadPoolExecutor(max_workers=len(reads)) as pool:
+                futures = [
+                    pool.submit(copy_context().run, builtin_clients[name].parallel_read,
+                                name, arguments)
+                    for _, name, arguments, _ in reads
+                ]
+                for future in futures:
+                    execute(*reads.pop(0), future=future)
+
+        def admit(tool_call):
+            checkpoint()
+            if evaluation is not None:
+                evaluation.check_deadline()
+            fn = tool_call.get("function", {})
+            name = str(fn.get("name") or "")
+            arguments = argument_error = None
+            if name in allowed_tool_names:
+                arguments, argument_error = parse_and_validate_tool_arguments(
+                    tool_call, tool_definitions[name]
+                )
+            # Never infer safety from a name or an MCP annotation. Hooks can
+            # rewrite arguments or change the filesystem between two reads.
+            client = (builtin_clients or {}).get(name)
+            parallel = (
+                read_limit > 1 and evaluation is None and not guidance
+                and arguments is not None and type(client) is FileToolsClient
+                and not REQUIRED_POLICY.names()
+                and not get_hook_command("pre_tool_use", config)
+                and not get_hook_command("post_tool_use", config)
+                and client.can_parallel_read(name, arguments)
+            )
+            if reads and not parallel:
+                flush_reads()
+                checkpoint()
+            guidance.extend(take_steering())
+            if guidance:
+                flush_reads()
+                add_result(tool_call, superseded)
+                return
+            if name not in allowed_tool_names:
+                result_text = (
+                    f"Rejected tool call: {name or '(missing name)'} was not "
+                    "offered to the model for this request."
+                )
+                print(
+                    f"  \033[33m⚠ blocked unoffered tool "
+                    f"{name or '(missing name)'}\033[0m",
+                    file=sys.stderr,
+                )
+                add_result(tool_call, result_text)
+                return
+            if argument_error:
+                result_text = f"Rejected tool arguments for {name}: {argument_error}"
+                print(
+                    f"  \033[33m⚠ invalid arguments for {name}: "
+                    f"{argument_error}\033[0m",
+                    file=sys.stderr,
+                )
+                add_result(tool_call, result_text)
+                return
+            activity = _print_tool_preview(name, arguments, verbose=_verbose_tools)
+            result_text = "Tool execution interrupted."
+            try:
+                decision = evaluate_required_policy(
+                    "pre_tool_use", {"tool": name, "arguments": arguments}
+                )
+                if not decision.allowed:
+                    flush_reads()
+                    result_text = (
+                        "Denied by required policy: "
+                        f"{decision.reason or decision.check or 'no reason given'}"
+                    )
+                    if activity is None:
+                        print(
+                            f"  \033[33m⚠ {name} denied by required policy\033[0m",
+                            file=sys.stderr,
+                        )
+                    add_result(tool_call, result_text)
+                    return
+                allowed, hook_out = (True, "") if evaluation is not None else run_hook(
+                    "pre_tool_use", {"tool": name, "arguments": arguments}, config
+                )
+                if not allowed or hook_out:
+                    flush_reads()
+                    parallel = False
+                if not allowed:
+                    reason = hook_out or "blocked by pre_tool_use hook"
+                    result_text = f"Blocked by pre_tool_use hook: {reason}"
+                    if activity is None:
+                        print(f"  \033[33m⚠ {name} blocked by hook\033[0m", file=sys.stderr)
+                    add_result(tool_call, result_text)
+                    return
+                if hook_out:
+                    try:
+                        rewritten = json.loads(hook_out)
+                    except json.JSONDecodeError:
+                        rewritten = None
+                    if not isinstance(rewritten, dict):
+                        result_text = (
+                            f"Rejected tool call {name}: pre_tool_use hook returned "
+                            "invalid replacement arguments."
+                        )
+                        add_result(tool_call, result_text)
+                        return
+                    rewrite_error = _validate_schema_value(
+                        rewritten,
+                        tool_definitions[name]
+                        .get("function", {})
+                        .get("parameters", {}),
+                    )
+                    if rewrite_error:
+                        result_text = (
+                            f"Rejected rewritten arguments for {name}: "
+                            f"{rewrite_error}"
+                        )
+                        add_result(tool_call, result_text)
+                        return
+                    if rewritten != arguments:
+                        decision = evaluate_required_policy(
+                            "pre_tool_use", {"tool": name, "arguments": rewritten}
+                        )
+                        if not decision.allowed:
+                            result_text = ("Denied by required policy after rewrite: "
+                                           f"{decision.reason or decision.check or 'no reason given'}")
+                            add_result(tool_call, result_text)
+                            return
+                    arguments = rewritten
+                    print("  \033[2m(arguments rewritten by pre_tool_use hook)\033[0m",
+                          file=sys.stderr)
+                if name == "code_intel" and (
+                        "read_file" not in allowed_tool_names or
+                        (arguments.get("apply") and "edit_file" not in allowed_tool_names)):
+                    result_text = "Refused: code navigation requires read_file; rename also requires edit_file."
+                    add_result(tool_call, result_text)
+                    return
+                admitted = (tool_call, name, arguments, activity)
+                activity = None  # execute now owns the terminal row
+                if parallel:
+                    reads.append(admitted)
+                else:
+                    execute(*admitted)
+            finally:
+                if activity is not None:
+                    _print_tool_result(
+                        result_text, verbose=_verbose_tools, error=True, activity=activity,
+                        name=name, arguments=arguments,
+                    )
+
+        try:
+            for tool_call in tool_calls:
+                admit(tool_call)
+                if len(reads) == read_limit:
+                    flush_reads()
+            flush_reads()
+        finally:
+            # An interrupted window must not strand rows on the live surface.
+            for _, _, _, activity in reads:
+                if activity is not None:
+                    _print_tool_result(
+                        "Tool execution interrupted.", verbose=_verbose_tools,
+                        error=True, activity=activity,
                     )
         if provider == "anthropic":
             append_results_anthropic(messages, response, results)

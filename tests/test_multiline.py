@@ -75,6 +75,13 @@ class HelperTests(unittest.TestCase):
     def test_multiline_never_a_slash_command(self):
         self.assertFalse(multiline.is_slash_command("/help\nsecond line"))
 
+    def test_paste_trimmed_to_one_line_cannot_run_a_shell_command(self):
+        for paste in ("!echo hello\n", "\n!echo hello", "!echo hello\nnext"):
+            message = multiline.read_user_message(
+                "", input_fn=make_input([paste]), drain_fn=lambda: "", use_history=False)
+            self.assertIsNone(multiline.shell_command(message))
+            self.assertIn("!echo hello", message)
+
     def test_ssh_invocations_are_recognized(self):
         for command in (
             "ssh burt",

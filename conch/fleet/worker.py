@@ -96,6 +96,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks(state);
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -248,9 +249,10 @@ class WorkerSupervisor:
         self._db.commit()
 
     def _in_flight_count(self) -> int:
+        # A parked parent has neither a process nor a queue reservation.
         row = self._db.execute(
-            "SELECT COUNT(*) FROM tasks WHERE state IN (?,?,?)",
-            (OFFERED, RUNNING, WAITING_CHILD),
+            "SELECT COUNT(*) FROM tasks WHERE state IN (?,?)",
+            (OFFERED, RUNNING),
         ).fetchone()
         return int(row[0])
 
@@ -368,14 +370,16 @@ class WorkerSupervisor:
                     f" with a different attempt — refusing",
                     FailureClass.POLICY,
                 )
+        if (row is None or row["state"] not in (OFFERED, RUNNING)) and (
+            self._in_flight_count() >= self.max_queue
+        ):
+            raise _RpcFailure(
+                f"worker queue is full ({self.max_queue}) — retry later",
+                FailureClass.RESOURCE, retry_after=5.0,
+            )
+        if row is not None:
             # Newer fence: the controller superseded the old attempt.
             self._kill_task(envelope.task_id, row, reason="superseded")
-        else:
-            if self._in_flight_count() >= self.max_queue:
-                raise _RpcFailure(
-                    f"worker queue is full ({self.max_queue}) — retry later",
-                    FailureClass.RESOURCE, retry_after=5.0,
-                )
         workspace = self.workspace(envelope.task_id)
         workspace.mkdir(parents=True, exist_ok=True)
         receipt = {
@@ -429,11 +433,7 @@ class WorkerSupervisor:
                     "receipt": row["receipt"]}
         if row["state"] in (RUNNING, WAITING_CHILD):
             return {"state": row["state"], "duplicate": True}
-        if self._running_count() >= self.max_concurrency:
-            raise _RpcFailure(
-                "worker is at max concurrency — retry later",
-                FailureClass.RESOURCE, retry_after=3.0,
-            )
+        self._require_slot()
         self._spawn(task_id, row)
         return {"state": RUNNING, "duplicate": False}
 
@@ -598,6 +598,7 @@ class WorkerSupervisor:
                     and str(child_result.get("result_text") or "")
                     == result_text
                 ):
+                    self._require_slot(resume=True)
                     self._spawn(task_id, row, resume=True)
                     row = self._row(task_id)
             return {
@@ -632,6 +633,10 @@ class WorkerSupervisor:
                 f" {expected_call_id!r} — refusing",
                 FailureClass.POLICY,
             )
+        # Under the RPC lock, check before mutating the parked state or
+        # journaling acceptance. Duplicates above need no slot unless they
+        # actually have to complete an interrupted spawn.
+        self._require_slot(resume=True)
         resume["child_result"] = {
             "tool_call_id": tool_call_id,
             "result_text": result_text,
@@ -720,11 +725,18 @@ class WorkerSupervisor:
 
     # -- task subprocess lifecycle ------------------------------------------------
 
-    def _running_count(self) -> int:
-        row = self._db.execute(
+    def _require_slot(self, *, resume: bool = False) -> None:
+        running = self._db.execute(
             "SELECT COUNT(*) FROM tasks WHERE state=?", (RUNNING,)
-        ).fetchone()
-        return int(row[0])
+        ).fetchone()[0]
+        # Unlike a start, a resume doesn't own an OFFERED queue slot.
+        if running >= self.max_concurrency or (
+            resume and self._in_flight_count() >= self.max_queue
+        ):
+            raise _RpcFailure(
+                "worker is at capacity — retry later",
+                FailureClass.RESOURCE, retry_after=3.0,
+            )
 
     def _spawn(self, task_id: str, row: Dict[str, Any],
                resume: bool = False) -> None:

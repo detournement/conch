@@ -485,6 +485,50 @@ class TestBrokeredDelegationParking(WorkerCase):
             self.assertFalse(conflict.ok)
             self.assertEqual(conflict.error_class, FailureClass.POLICY)
 
+    def test_resume_checks_capacity_before_acceptance_and_recovery_spawn(self):
+        supervisor = WorkerSupervisor(self.home, config={"max_concurrency": 1})
+        self.addCleanup(supervisor.close)
+        parent, competitor = make_envelope(), make_envelope()
+        for task in (parent, competitor):
+            response = supervisor.handle_request(RpcRequest(
+                rpc_id=new_id("rpc"), op="task.offer",
+                args={"envelope": task.to_dict(), "attempt": 1, "fence": 1},
+            ))
+            self.assertTrue(response.ok)
+        supervisor._set_state(parent.task_id, WAITING_CHILD)
+        supervisor._set_state(competitor.task_id, RUNNING)
+        path = supervisor._resume_path(parent.task_id, 1)
+        path.write_text(json.dumps({"tool_call_id": "d"}))
+
+        def resume():
+            return supervisor.handle_request(RpcRequest(
+                rpc_id=new_id("rpc"), op="task.resume",
+                args={"task_id": parent.task_id, "attempt": 1, "fence": 1,
+                      "tool_call_id": "d", "result_text": "answer"},
+            ))
+
+        with patch.object(supervisor, "_spawn") as spawn:
+            refused = resume()
+            self.assertEqual(refused.error_class, FailureClass.RESOURCE)
+            self.assertGreater(refused.retry_after, 0)
+            self.assertNotIn("child_result", json.loads(path.read_text()))
+            self.assertIsNone(
+                supervisor._resume_acceptance(parent.task_id, 1, "d")
+            )
+            spawn.assert_not_called()
+
+            # Interrupted after acceptance but before process creation.
+            supervisor._set_state(competitor.task_id, WAITING_CHILD)
+            self.assertTrue(resume().ok)
+            supervisor._set_state(competitor.task_id, RUNNING)
+            self.assertEqual(resume().error_class, FailureClass.RESOURCE)
+            spawn.assert_called_once()
+            supervisor._set_state(competitor.task_id, WAITING_CHILD)
+            recovered = resume()
+            self.assertTrue(recovered.ok)
+            self.assertTrue(recovered.result["duplicate"])
+            self.assertEqual(spawn.call_count, 2)
+
     def test_delegate_parks_waiting_child_then_resumes(self):
         self.home.mkdir(parents=True, exist_ok=True)
         # First segment: model calls delegate_task. After resume: it sees

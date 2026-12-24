@@ -63,6 +63,10 @@ FLEET_DELEGATE_TOOL = {
                     "description": "Optional extra context the worker "
                                    "needs",
                 },
+                "role": {
+                    "type": "string", "enum": ["coding"],
+                    "description": "Require output artifacts and passing host checks",
+                },
                 "skill": {
                     "type": "string",
                     "description": "Optional skill the remote agent acts "
@@ -184,6 +188,7 @@ class FleetDelegateClient:
             wall = int(arguments.get("wall_clock_seconds") or 0)
             dispatch = run_fleet_task(
                 client, task=task, worker=worker, skill=skill,
+                role=str(arguments.get("role") or ""),
                 tools=list(tools) if isinstance(tools, list) else None,
                 model=str(arguments.get("model") or ""),
                 context=str(arguments.get("context") or ""),
@@ -220,6 +225,9 @@ class FleetDelegateClient:
                 "",
                 str(result.get("summary") or "(no summary)"),
             ]
+            if result.get("verification"):
+                import json
+                lines.append("Verification: " + json.dumps(result["verification"]))
             artifacts = result.get("artifacts") or []
             if artifacts:
                 lines.append("")

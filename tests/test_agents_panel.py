@@ -7,6 +7,7 @@ import io
 import os
 import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -14,7 +15,7 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
 from conch import settings_registry, subagent_activity
-from conch.agents_panel import PICK_MODEL, AgentsPanel, admin_loop, run_agents_panel
+from conch.agents_panel import PICK_MODEL, AgentsPanel, admin_loop, describe_text, run_agents_panel
 from conch.config import load_config
 from conch.tooling import DelegateTaskClient
 from tests.test_fanout import _Parent
@@ -63,6 +64,64 @@ class RegistryTests(_ActivityCase):
             subagent_activity.finish(token, "maybe")
 
 
+class HistoryTests(_ActivityCase):
+    def setUp(self):
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        env = mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp.name})
+        env.start()
+        self.addCleanup(env.stop)
+        self.path = Path(tmp.name) / "conch" / "agents" / "activity.json"
+
+    def test_only_finished_runs_survive_and_previews_are_private(self):
+        subagent_activity.enable_history()
+        subagent_activity.start("delegate", "unfinished")
+        key = "sk-" + "a1" * 18
+        token = subagent_activity.start("fan-out", "x" * 90 + " " + key, "custom/token=hunter2")
+        subagent_activity.finish(
+            token, "verified", 'password="two words" Bearer abc123 AWS_SECRET_ACCESS_KEY=privatekey '
+            'https://user:privatepass@example.com\nprivate detail')
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.path.parent.stat().st_mode & 0o777, 0o700)
+        data = self.path.read_text()
+        for sensitive in ("unfinished", key[:7], "hunter2", "two words", "abc123", "privatekey",
+                          "privatepass", "private detail"):
+            self.assertNotIn(sensitive, data)
+        subagent_activity.clear()
+        subagent_activity.enable_history()
+        run, = subagent_activity.snapshot()
+        self.assertEqual(run.status, "verified")
+        self.assertFalse(run.running)
+        self.assertIn("redacted", run.summary)
+        self.path.unlink()
+        self.assertEqual(subagent_activity.snapshot(), [run])
+
+    def test_history_is_bounded_and_recovers_from_corruption(self):
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text("not JSON")
+        subagent_activity.enable_history()
+        for i in range(subagent_activity.KEEP_FINISHED + 2):
+            token = subagent_activity.start("fan-out", f"job {i}")
+            subagent_activity.finish(token, "blocked" if i % 2 else "finished", f"result {i}")
+        subagent_activity.clear()
+        subagent_activity.enable_history()
+        runs = subagent_activity.snapshot()
+        self.assertEqual([r.label for r in runs],
+                         [f"job {i}" for i in range(subagent_activity.KEEP_FINISHED + 1, 1, -1)])
+        self.assertEqual(runs[-1].summary, "result 2")
+        self.assertEqual(runs[-2].status, "blocked")
+
+    def test_embedded_runs_do_not_use_disk_and_write_failure_keeps_result(self):
+        subagent_activity.finish(subagent_activity.start("delegate", "embedded"), "done")
+        self.assertFalse(self.path.exists())
+        subagent_activity.enable_history()
+        self.path.parent.parent.mkdir()
+        self.path.parent.write_text("not a directory")
+        subagent_activity.finish(subagent_activity.start("delegate", "local"), "done")
+        self.assertEqual(self.statuses(), [("delegate", "local", "done")])
+
+
 class FanOutActivityTests(_ActivityCase):
     def test_each_worker_is_recorded_with_its_outcome(self):
         def worker(envelope, timeout):
@@ -72,7 +131,7 @@ class FanOutActivityTests(_ActivityCase):
 
         _Parent(self, mode="safe_auto", worker=worker).fan_out("one", "two")
         self.assertEqual(sorted(self.statuses()),
-                         [("fan-out", "one", "done"), ("fan-out", "two", "failed")])
+                         [("fan-out", "one", "finished"), ("fan-out", "two", "failed")])
         self.assertTrue(all(run.model == "custom/m" for run in subagent_activity.snapshot()))
 
     def test_a_worker_that_raises_is_recorded_as_failed(self):
@@ -244,6 +303,98 @@ class PanelTests(_ConfigCase):
         for expected in ("fanout_concurrency", "side_task_model", "summarize the logs",
                          "openai/gpt-6-luna"):
             self.assertIn(expected, text)
+
+
+class JobPanelTests(_ConfigCase):
+    def setUp(self):
+        super().setUp()
+        self.jobs = mock.Mock()
+        self.jobs.jobs.return_value = [
+            dict(id="scan", task="find usages", model="local/a", status="verified",
+                 seconds=1, depends_on=[], activity="checks passed"),
+            dict(id="edit", task="fix usages", model="local/b", status="running",
+                 seconds=71, depends_on=["scan"], activity="reading callers"),
+        ]
+        self.jobs.control.return_value = "Result: changed\nVerification: passed\nTokens: 320 · $0.01"
+
+    @staticmethod
+    def text(lines):
+        return "\n".join("".join(fragment for _, fragment in row) for row in lines)
+
+    def test_live_selection_tracks_identity_and_inspection_is_a_scrollable_snapshot(self):
+        panel = self.panel(None, jobs=self.jobs, busy=True)
+        panel.move(1)
+        self.jobs.jobs.return_value = list(reversed(self.jobs.jobs.return_value))
+        body = self.text(panel._render_body(80, 10))
+        details = self.text(panel._render_details(80, 2))
+        for item in ("running", "1m11s", "reading callers", "fix usages"):
+            self.assertIn(item, body)
+        self.assertIn("Depends on: scan", details)
+        self.assertIn("local/b", details)
+        self.jobs.control.assert_not_called()
+        panel.action("inspect")
+        self.assertIn("Result: changed", self.text(panel._render_body(80, 4)))
+        panel.move(4)
+        bottom = self.text(panel._render_body(70, 4))
+        self.assertIn("Verification: passed", bottom)
+        self.assertIn("Tokens: 320 · $0.01", bottom)
+        self.jobs.control.assert_called_once_with("inspect", "edit")
+
+    def test_open_job_by_id_follows_completion_and_shows_host_receipt(self):
+        import json
+
+        row = self.jobs.jobs.return_value[1]
+        self.jobs.control.side_effect = lambda action, identifier: json.dumps(row)
+        panel = self.panel("edit", jobs=self.jobs)
+        self.assertIn("reading callers", self.text(panel._render_body(90, 20)))
+        row.update(status="verified", checks=[{"command": "pytest tests", "exit_code": 0}],
+                   files=["auth.py"], integrated=False, summary="fix complete")
+        text = self.text(panel._render_body(90, 20))
+        for expected in ("passed  pytest tests", "auth.py", "/diff", "fix complete"):
+            self.assertIn(expected, text)
+        row["integrated"] = True
+        text = self.text(panel._render_body(90, 20))
+        self.assertIn("unstaged", text)
+        self.assertNotIn("Ready for review", text)
+
+    def test_panel_keys_target_jobs_only_and_preserve_message_text(self):
+        subagent_activity.finish(subagent_activity.start("delegate", "prior"), "done", "old answer")
+        with create_pipe_input() as pipe:
+            # Inspect, diff, send, cancel, retry, resume. Read-only activity
+            # and settings pages must not dispatch job controls.
+            pipe.send_text("j\rqdqmcheck my request\rcru\tcru\rq\tcruq")
+            run_agents_panel(self.config, jobs=self.jobs, input=pipe, output=DummyOutput())
+        self.assertEqual(self.jobs.control.call_args_list, [
+            mock.call("inspect", "edit"), mock.call("diff", "edit"),
+            mock.call("send", "edit", "check my request"), mock.call("cancel", "edit"),
+            mock.call("retry", "edit"), mock.call("resume", "edit"),
+        ])
+
+    def test_message_stays_addressed_to_original_job_when_jobs_change(self):
+        panel = self.panel(None, jobs=self.jobs)
+        panel.action("send")
+        panel.edit_input.text = "wait for tests"
+        self.jobs.jobs.return_value = [self.jobs.jobs.return_value[1]]
+        panel._render_body(70, 8)
+        panel.finish_edit(save=True)
+        self.jobs.control.assert_called_once_with("send", "scan", "wait for tests")
+
+    def test_history_includes_success_summary_without_job_controls(self):
+        token = subagent_activity.start("fan-out", "old job")
+        subagent_activity.finish(token, "finished", "old result")
+        panel = self.panel(None, jobs=self.jobs)
+        panel.switch(1)
+        panel.action("inspect")
+        self.assertIn("old result", self.text(panel._render_body(50, 10)))
+        self.jobs.control.assert_not_called()
+
+    def test_plain_text_shows_dependencies_and_escapes_terminal_controls(self):
+        self.jobs.jobs.return_value[1]["activity"] = "\033[2Jchecking callers"
+        text = "\n".join(describe_text(self.config, jobs=self.jobs))
+        self.assertIn("depends on: scan", text)
+        self.assertIn("checking callers", text)
+        self.assertNotIn("\033", text)
+        self.jobs.control.assert_not_called()
 
 
 class AdminLoopTests(_ConfigCase):

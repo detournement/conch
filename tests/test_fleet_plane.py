@@ -12,12 +12,13 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 from conch.fleet.plane import TaskPlane
 from conch.fleet.registry import FleetRegistry
 from conch.kernel.model import DispatchState, WorkerState
 from conch.kernel.store import MissionStore
-from conch.swarm.protocol import FailureClass, TaskEnvelope, new_id
+from conch.swarm.protocol import FailureClass, RpcResponse, TaskEnvelope, new_id
 
 from tests.fleet_fakes import FakeSSHWorkerTransport, LocalWorkerProcess
 
@@ -120,6 +121,20 @@ class TestSchedulingAndCompletion(PlaneCase):
         kinds = {e["kind"] for e in events}
         self.assertIn("started", kinds)
         self.assertIn("result", kinds)
+
+    def test_coding_role_rejects_prose_only_receipt_from_older_worker(self):
+        self.start_worker()
+        plane = self.make_plane()
+        task_id = plane.submit(self.envelope(role="coding"))
+        plane.schedule_once()
+        dispatch = self.store.get_dispatch(task_id)
+        self.assertEqual(dispatch["state"], DispatchState.RUNNING)
+        receipt = {"attempt": dispatch["attempt"], "fence": dispatch["fence"],
+                   "outcome": "success", "payload": {"summary": "everything passed"}}
+        plane._finalize_from_receipt(dispatch, receipt, {"failed": 0})
+        dispatch = self.store.get_dispatch(task_id)
+        self.assertEqual(dispatch["state"], DispatchState.FAILED)
+        self.assertEqual(dispatch["failure_class"], FailureClass.POLICY)
 
     def test_no_eligible_worker_leaves_queued(self):
         # Worker trust too low for the required trust.
@@ -381,6 +396,115 @@ class TestBrokeredDelegation(PlaneCase):
             DispatchState.SUCCEEDED,
         )
         self.assertIn("7", final["result"]["summary"])
+
+    def test_parent_child_and_resume_share_one_queue_and_execution_slot(self):
+        worker_id = self.start_worker(
+            script=self._branched_script(self.root), max_concurrency=1,
+            config_json={
+                "agent_mode": True, "max_queue": 1, "max_concurrency": 1,
+            },
+        )
+        plane = self.make_plane()
+        task_id = plane.submit(self.envelope(tools=("delegate_task",)))
+        final = self.drive(plane, task_id)
+        self.assertEqual(final["state"], DispatchState.SUCCEEDED)
+        child, = self.store.list_dispatches(parent_task_id=task_id)
+        self.assertEqual(child["state"], DispatchState.SUCCEEDED)
+        self.assertEqual(child["worker_id"], worker_id)
+        self.assertEqual((final["attempt"], child["attempt"]), (1, 1))
+        self.assertIn("7", final["result"]["summary"])
+
+    def test_competing_resumes_share_one_worker_slot(self):
+        self._check_resume_priority(shared_endpoint=False)
+
+    def test_competing_resumes_share_one_endpoint_slot(self):
+        self._check_resume_priority(shared_endpoint=True)
+
+    def _check_resume_priority(self, *, shared_endpoint):
+        # Both tasks parked before the controller restarted, with their
+        # events durably recorded but not yet brokered. Rejecting at depth
+        # zero makes both parents immediately ready to resume.
+        parents = []
+        for name in ("one", "two"):
+            if shared_endpoint or not parents:
+                worker_id = self.registry.enroll(
+                    name, host=name,
+                    resource_group="shared" if shared_endpoint else "",
+                    max_concurrency=2 if shared_endpoint else 1,
+                )
+                self.registry.activate(worker_id)
+            task_id = self.store.create_dispatch(self.envelope().to_dict())
+            parents.append(task_id)
+            self.store.transition_dispatch(
+                task_id, DispatchState.OFFERING, worker_id=worker_id,
+                attempt=1, fence=1,
+            )
+            self.store.transition_dispatch(task_id, DispatchState.RUNNING)
+            self.store.record_dispatch_events([
+                {"task_id": task_id, "attempt": 1, "sequence": 0,
+                 "kind": "delegation_requested",
+                 "payload": {"delegation_id": "d"}},
+                {"task_id": task_id, "attempt": 1, "sequence": 1,
+                 "kind": "log", "payload": {"line": "parked"}},
+            ])
+
+        attempts = []
+        cursors = []
+
+        def call(op, args):
+            if op == "task.events":
+                cursors.append(args["since_seq"])
+                result = {"events": [], "state": "waiting_child"}
+            elif op == "task.resume":
+                attempts.append(args)
+                if len(attempts) == 1:
+                    raise ConnectionError("accepted but lost reply")
+                result = {"state": "running", "accepted": True}
+            else:
+                raise AssertionError(f"unexpected {op}")
+            return RpcResponse(rpc_id=new_id("rpc"), ok=True, result=result)
+
+        transport = Mock(call=call)
+
+        def restart():
+            return TaskPlane(
+                self.store, self.registry, lambda worker: transport,
+                config={
+                    "max_delegation_depth": 0,
+                    "resource_group_caps": {"shared": 1},
+                    # Prove the slot holds independently of transport backoff.
+                    "transport_backoff_cap_seconds": 0,
+                },
+            )
+
+        plane = restart()
+        plane.poll_once()
+        self.assertEqual(cursors, [1, 1])
+        self.assertEqual(len(attempts), 1)
+        first = attempts[0]["task_id"]
+        second, = [p for p in parents if p != first]
+        self.assertEqual(sum(self.store.worker_dispatch_loads().values()), 1)
+        self.assertEqual(
+            self.store.get_dispatch(second)["state"],
+            DispatchState.WAITING_CHILD,
+        )
+
+        plane = restart()
+        queued = plane.submit(self.envelope())
+        self.assertEqual(plane.schedule_once(), [])
+        self.assertEqual(plane.poll_once()["resumed"], 1)
+        self.assertEqual(attempts, [attempts[0], attempts[0]])
+        self.assertEqual(
+            self.store.get_dispatch(first)["state"], DispatchState.RUNNING
+        )
+        self.store.transition_dispatch(first, DispatchState.SUCCEEDED)
+        # A fresh queue entry must not steal the next free endpoint slot.
+        self.assertEqual(plane.schedule_once(), [])
+        self.assertEqual(plane.poll_once()["resumed"], 1)
+        self.assertEqual(attempts[-1]["task_id"], second)
+        self.assertEqual(
+            self.store.get_dispatch(queued)["state"], DispatchState.QUEUED
+        )
 
     def test_max_depth_rejected(self):
         script = self._branched_script(self.root / "p2")

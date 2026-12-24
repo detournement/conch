@@ -72,7 +72,8 @@ class TestMainWiring(unittest.TestCase):
     def _run_shell(self, argv, tty):
         calls = []
 
-        def fake_chat_loop(new_conversation=False, interactive=True, startup_check=None):
+        def fake_chat_loop(new_conversation=False, interactive=True, startup_check=None,
+                           pick_repository=None):
             calls.append((new_conversation, interactive))
 
         wizard = mock.Mock(return_value=False)
@@ -98,6 +99,13 @@ class TestMainWiring(unittest.TestCase):
         calls, wizard = self._run_shell([], tty=False)
         self.assertEqual(calls, [(False, False)])
         self.assertEqual(wizard.call_count, 0)
+
+    def test_repo_picker_refuses_piped_input_and_one_shots(self):
+        for argv, tty in ((["--repos"], False), (["--repos", "ask"], True),
+                          (["--repos", "--non-interactive"], True)):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit) as error:
+                self._run_shell(argv, tty)
+            self.assertEqual(error.exception.code, 2)
 
     def test_flag_combines_with_new_in_either_order(self):
         calls, _ = self._run_shell(["--non-interactive", "--new"], tty=True)

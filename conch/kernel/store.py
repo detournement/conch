@@ -395,6 +395,7 @@ CREATE TABLE IF NOT EXISTS dispatches (
     max_attempts INTEGER NOT NULL DEFAULT 3,
     worker_id TEXT NOT NULL DEFAULT '',
     fence INTEGER NOT NULL DEFAULT 0,
+    resume_reserved INTEGER NOT NULL DEFAULT 0,
     not_before REAL NOT NULL DEFAULT 0,
     failure_class TEXT NOT NULL DEFAULT '',
     result TEXT NOT NULL DEFAULT '{}',
@@ -405,6 +406,8 @@ CREATE TABLE IF NOT EXISTS dispatches (
 );
 CREATE INDEX IF NOT EXISTS idx_dispatches_state
     ON dispatches(state, not_before);
+CREATE INDEX IF NOT EXISTS idx_dispatches_resume
+    ON dispatches(resume_reserved) WHERE resume_reserved=1;
 CREATE TABLE IF NOT EXISTS dispatch_events (
     task_id TEXT NOT NULL,
     attempt INTEGER NOT NULL,
@@ -415,6 +418,9 @@ CREATE TABLE IF NOT EXISTS dispatch_events (
     received_at REAL NOT NULL,
     PRIMARY KEY(task_id, attempt, seq)
 );
+CREATE INDEX IF NOT EXISTS idx_dispatch_delegations
+    ON dispatch_events(task_id, attempt, seq)
+    WHERE kind='delegation_requested';
 CREATE TABLE IF NOT EXISTS items (
     item_id TEXT PRIMARY KEY,
     space TEXT NOT NULL,
@@ -534,7 +540,7 @@ REPLAYED_TABLES: Dict[str, Tuple[str, ...]] = {
         "task_id", "status", "cursor", "detail", "updated_at",
     ),
     # Fleet registry / dispatch truth is replayed; heartbeat columns and
-    # dispatch_events (worker observations) are operational by design.
+    # resume reservations and dispatch_events are operational by design.
     "workers": (
         "worker_id", "name", "host", "ssh_user", "ssh_port", "state",
         "trust_level", "data_ceiling", "labels", "capabilities",
@@ -1038,9 +1044,9 @@ def _apply_event(conn: sqlite3.Connection, mission_id: str, kind: str,
         )
     elif kind == "dispatch_transitioned":
         conn.execute(
-            "UPDATE dispatches SET state=?, attempt=?, worker_id=?,"
-            " fence=?, not_before=?, failure_class=?, result=?, error=?,"
-            " version=?, updated_at=? WHERE task_id=?",
+            "UPDATE dispatches SET resume_reserved=0, state=?, attempt=?,"
+            " worker_id=?, fence=?, not_before=?, failure_class=?, result=?,"
+            " error=?, version=?, updated_at=? WHERE task_id=?",
             (data["to"], data["attempt"], data["worker_id"], data["fence"],
              data["not_before"], data.get("failure_class", ""),
              _canonical(data.get("result", {})), data.get("error", ""),
@@ -1334,6 +1340,9 @@ class MissionStore:
         events that predate the column).
         """
         additions = {
+            "dispatches": (
+                ("resume_reserved", "INTEGER NOT NULL DEFAULT 0"),
+            ),
             "resource_bindings": (
                 ("task_id", "TEXT NOT NULL DEFAULT ''"),
                 ("status", "TEXT NOT NULL DEFAULT 'active'"),
@@ -3289,15 +3298,39 @@ class MissionStore:
             result.append(data)
         return result
 
+    def set_resume_reservation(self, task_id: str, version: int,
+                               reserved: bool) -> None:
+        """Hold a slot across the resume RPC, including a lost reply.
+
+        Any state transition clears this operational bit atomically. The
+        version guard prevents a stale poll from touching another attempt.
+        """
+        def fn(conn):
+            changed = conn.execute(
+                "UPDATE dispatches SET resume_reserved=? WHERE task_id=?"
+                " AND version=? AND state=?",
+                (int(reserved), task_id, version, DispatchState.WAITING_CHILD),
+            )
+            if not changed.rowcount:
+                raise ConflictError(f"dispatch {task_id} is no longer parked")
+        self._mutate(fn)
+
+    def worker_dispatch_loads(self, worker_id: str = "") -> Dict[str, int]:
+        """Slots in use, excluding parked parents until a resume is issued."""
+        query = (
+            "SELECT worker_id, COUNT(*) FROM dispatches"
+            " WHERE (state IN (?,?) OR resume_reserved=1)"
+        )
+        params = [DispatchState.OFFERING, DispatchState.RUNNING]
+        if worker_id:
+            query += " AND worker_id=?"
+            params.append(worker_id)
+        return dict(self._read_conn().execute(
+            query + " GROUP BY worker_id", params
+        ))
+
     def count_worker_dispatches(self, worker_id: str) -> int:
-        """In-flight dispatches assigned to one worker (capacity checks)."""
-        row = self._read_conn().execute(
-            "SELECT COUNT(*) FROM dispatches WHERE worker_id=? AND state"
-            " IN (?,?,?)",
-            (worker_id, DispatchState.OFFERING, DispatchState.RUNNING,
-             DispatchState.WAITING_CHILD),
-        ).fetchone()
-        return int(row[0])
+        return self.worker_dispatch_loads(worker_id).get(worker_id, 0)
 
     def record_dispatch_events(self, events: List[Dict[str, Any]]) -> int:
         """Persist worker-observed task events. Idempotent on
@@ -3319,6 +3352,24 @@ class MissionStore:
                 inserted += cursor.rowcount
             return inserted
         return self._mutate(fn)
+
+    def dispatch_event_watermark(self, task_id: str, attempt: int) -> int:
+        """Last durably ingested sequence, via the composite primary key."""
+        row = self._read_conn().execute(
+            "SELECT MAX(seq) FROM dispatch_events"
+            " WHERE task_id=? AND attempt=?",
+            (task_id, attempt),
+        ).fetchone()
+        return -1 if row[0] is None else int(row[0])
+
+    def dispatch_delegations(self, task_id: str, attempt: int) -> List[dict]:
+        """Replay even a request persisted just before a controller crash."""
+        rows = self._read_conn().execute(
+            "SELECT payload FROM dispatch_events WHERE task_id=?"
+            " AND attempt=? AND kind='delegation_requested' ORDER BY seq",
+            (task_id, attempt),
+        )
+        return [_json.loads(row[0]) for row in rows]
 
     def list_dispatch_events(self, task_id: str,
                              attempt: Optional[int] = None,

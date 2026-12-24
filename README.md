@@ -8,10 +8,10 @@ one-off commands to durable missions running across your machines.
 **Capture → compile → operate.**
 
 [Official website](https://conch-site-gamma.vercel.app/) ·
-[Current release: v1.0.7][release] ·
+[Current release: v1.0.8][release] ·
 [Changelog](CHANGELOG.md) · [MIT License](LICENSE)
 
-[release]: https://github.com/detournement/conch/releases/tag/v1.0.7
+[release]: https://github.com/detournement/conch/releases/tag/v1.0.8
 
 ```bash
 curl -fsSL https://conch-site-gamma.vercel.app/install | sh
@@ -60,7 +60,7 @@ one, or send a single prompt without entering the interactive shell:
 conch "explain the failing tests in this repository"
 ```
 
-Options (`--new`, `--non-interactive`, `--help`, `--version`) are recognised
+Options (`--new`, `--repos`, `--non-interactive`, `--help`, `--version`) are recognised
 only before the prompt, so words inside a prompt are never read as options;
 put `--` before a prompt whose first word starts with a dash. Unknown options
 are rejected with a usage error.
@@ -284,8 +284,16 @@ submission.
   resets to the default. Changes are validated and saved like `set_setting`.
 - **Skill subagents:** every skill a `delegate_task` call can scope to, with its
   model preference, tools, and rounds.
-- **Activity:** fan-out workers and delegated subagents of this session, running and
-  finished, with model, status, and time. `x` stops running fan-out workers.
+- **Jobs:** Tab to the worker list. Use `/agents j2` to go directly to a job.
+  Enter shows live state, dependencies, ownership and checks; `J` toggles
+  the raw receipt. Workers can have short names; IDs still identify jobs.
+  `d` shows the diff,
+  `m` sends guidance, `c` cancels one worker, `r` retries, `u` resumes with
+  prior results and `x` stops all workers. Controls work between turns too.
+- **Activity:** live delegation and the last 30 completed previews. Interactive
+  sessions keep redacted previews in `$XDG_STATE_HOME/conch/agents/activity.json`
+  (default `~/.local/state/conch/agents/activity.json`). History is read-only;
+  processes and patches do not survive a conversation reset or exit.
 
 It opens during a turn too, so you can watch workers run; setting changes apply to
 the next subagent call.
@@ -314,6 +322,7 @@ columns by 31 rows); pipes and smaller windows skip it.
 | Key or command | Action |
 | --- | --- |
 | Enter | Send; while busy, steer the active turn at its next safe boundary |
+| `!command` or `! command` | Run a shell command immediately; Enter again sends the result, Ctrl+C discards it |
 | Option+Q (Mac) / Alt+Q | Queue a follow-up for after the current turn |
 | Ctrl+Q | View pending guidance/follow-ups; Enter edits, Delete or Backspace removes |
 | Option+R / Alt+R | Hide/show provider reasoning and generation progress |
@@ -323,7 +332,11 @@ columns by 31 rows); pipes and smaller windows skip it.
 | Up/Down, Page Up/Down | Select and scroll commands without changing the draft |
 | Tab / Enter in the browser | Fill the selected command / run it |
 | Escape in the browser | Dismiss; Ctrl+P restores the previous draft |
-| `/help` | Search commands in a separate picker; selecting fills the composer |
+| `/help [query]` | Search the same command palette by name or description |
+| Option+A / D / P | Open workers, patch review or task plan (Alt on Linux) |
+| Option+C / T / O | Inspect context, tool activity or staged shell results |
+| Option+L / K | Cycle layouts or toggle quiet mode |
+| `@` then Tab | Complete a source; arrows select, Esc dismisses, Enter sends |
 | `/shortcuts` | Open a searchable keyboard reference, grouped by where each key works |
 | `/notifications [on\|off]` | Open the desktop alerts menu, or set and save On/Off directly |
 | `/colorscheme [name]` | Pick and save colors for the composer and panels |
@@ -349,7 +362,17 @@ key to **Esc+**). Without changing settings, press Esc, then `q`, `r`, `u`, or E
 Tool activity is compact by default; `/verbose on` shows full returned results.
 Approval prompts use a separate input buffer: queued chat and unfinished drafts
 cannot approve a command. `/queue off` keeps the draft editable but disables
-submission during a turn. Multiline paste stays one message and Enter sends it.
+chat submission during a turn. Multiline paste stays one message and Enter sends it.
+
+Type `! git status --short` to run a single shell command yourself, even during
+a turn or with `/queue off`. It uses the current execution backend without a
+model request or an approval prompt. Output appears in the terminal and stays
+out of chat until your next message. Press Enter on an empty prompt to send
+just the command and output, or type a question first. Multiple `!` results
+are sent together. Ctrl+C discards them. Normal steering and queue settings
+apply to the message, not the command. Use `/terminal` for interactive programs;
+`!` has no stdin and uses the shell tool's 60-second timeout and output limit.
+Multiline input and piped text never run as `!` commands.
 
 The command browser closes when you start entering arguments; multiline messages
 remain literal. `/colorscheme` offers `default`, `dark`, `light`, `dracula`,
@@ -373,7 +396,8 @@ silently interrupted or rolled back. Slash commands and exit requests wait until
 the turn ends; they are not injected into the model as guidance. Existing turn
 and token budgets still apply.
 
-Panels open right away during a turn instead of waiting: `/models`, `/provider`,
+Panels open right away during a turn instead of waiting: `/plan`, `/diff`
+(read-only during the turn), `/activity`, `/context`, `/layout`, `/quiet`, `/models`, `/provider`,
 `/help`, `/shortcuts`, `/notifications`, `/convos` (and `/switch` with no id), `/agents`, plus the read-only reports
 `/status`, `/cost`, `/tools`, `/profiles`, `/skills`, `/facts`, `/memories`,
 `/tasks`, and `/ps`. The turn keeps running behind a full-screen panel and its output appears
@@ -386,6 +410,69 @@ In the pending-message editor, Enter saves, Option+Enter (Alt+Enter on Linux) in
 Escape restores the original. Your composer draft is preserved. A message being
 edited is reserved against delivery; messages already delivered cannot be edited.
 Approval prompts remain separate and can supersede the queue editor safely.
+
+#### Workspace and review
+
+`/layout auto` adapts to the work in progress. Choose `focus` for a minimal
+composer, `code` for the plan and changed files, or `swarm` for workers and
+dependencies. An explicit choice stays in effect until changed. `/quiet`
+hides routine activity without hiding errors, approvals or verified proposals.
+The main conversation stays in ordinary scrollback.
+
+- **Plan:** `/plan` opens the same steps the agent sees. Add with `a`, edit
+  pending steps with Enter, reorder with `K`/`J`, remove with Delete. Use
+  `p`/`r`/`b`/`c` for pending, running, blocked or completed. `w` links
+  an existing worker; it doesn't start a job or mark the step verified.
+  Changes during a turn steer at the next safe boundary. Steps are saved
+  per conversation; old worker IDs don't link to a new session's jobs.
+- **Review:** `/diff` separates the last changed turn's checkpoint delta,
+  pre-existing edits and isolated worker proposals. Concurrent manual edits
+  can be in the turn delta. Without a checkpoint pair, working-tree changes
+  are for inspection only. Select a file with the arrows and a hunk with
+  `[`/`]`; `f` switches to file scope. `a`/`r` mark accept/reject, Enter
+  previews the decision and `y` confirms. Accepted local changes stay put;
+  rejecting local hunks reverts only that selection. Use `m` for worker
+  feedback and `i` to integrate a verified proposal. Selected worker changes
+  are rechecked against committed HEAD, **not** unrelated uncommitted edits.
+  Applying a subset consumes the proposal. Integration leaves changes unstaged.
+- **Activity:** `/activity [query]` searches this conversation's recent
+  tool calls. Enter expands groups, `/` filters, `f` shows failures, `o`
+  opens a location, `c` copies. `/open list` lists file references;
+  `/open 1` or `/open path:line` opens the editor. `/copy list` previews
+  available blocks and commands. `/copy code 2` copies the second newest
+  block, `/copy command` the latest command. Clipboard support depends on
+  a local clipboard utility.
+- **Context:** type `@src/auth.py`, `@"two words.txt"`, `@src/` (listing),
+  `@authenticate()` or `@src/auth.py:authenticate()`. `@git` adds recent
+  commits, `@diff` the tracked diff against HEAD, `@j2` worker findings,
+  `@last` the latest tool result and `@errors` the latest failure.
+  Escape a literal with `\@`. Check the estimated token cost before sending.
+  Attachments are bounded and sensitive paths excluded. `/context` shows
+  usage and sources. Enter inspects, `p` pins a snapshot, `s` summarizes
+  locally, `r` reloads, and `x` removes. Changes update the attached blocks
+  in saved history at a safe boundary; they cannot retract earlier requests.
+  Pins are scoped to the open conversation, not kept across restarts.
+- **Shell attachments:** Option+O selects among staged `!` results. Use
+  Up/Down, PgUp/PgDn and Delete to review, remove or cancel just one.
+  Shell output never expands `@` references. Only Enter sends it.
+- **Recovery:** `/rewind` selects a retained prompt. Choose conversation,
+  code, both, branch or retry with a different model. Inspect the preview
+  and confirm with `y`. A branch preserves the original; a retry replaces
+  the selected turn and later chat without restoring files. Code restore
+  needs matching, retained checkpoints. `/handoff` creates a local recap
+  of decisions, changes, checks, blockers and next steps without inference.
+- **Continuity:** ordinary unsent text is recovered per checkout and
+  conversation. Approval answers, `!` commands and results, and detected
+  credentials stay out of draft recovery. `conch --repos` or `/repos`
+  opens recent repositories; type to filter or enter a Git directory.
+  Switching starts a fresh chat in the selected checkout. `/preset` saves
+  a private model and permission preference for future interactive launches;
+  wider permissions and `yolo` require consent at startup.
+
+`/shortcuts` shows the active bindings. Customize the primary keys in your
+user config with `keybindings=palette:Ctrl+P,diff:F6,agents:F7`. Use
+Alt/Option plus a letter, digit or Enter, Ctrl plus an unreserved letter,
+or F1–F12. Invalid or conflicting maps fall back to the default bindings.
 
 Provider-supplied reasoning and generation progress are visible by default in a
 bounded panel, separate from final answers and tool results. Option+R (Alt+R on Linux) hides the
@@ -443,6 +530,29 @@ change and an `after` snapshot when it changed the worktree — without adding
 commits to your branch. `/undo` restores the `before` state of the last such
 turn, as uncommitted work, after confirmation; files the turn created stay.
 
+### Navigate and verify code
+
+`code_intel` finds definitions, references, callers, callees and affected tests.
+Python works with the built-in AST. Install `conch-shell[intel]` for additional
+Tree-sitter indexing, including JavaScript and TypeScript. Structural matches
+and test suggestions are candidates, not proof. Supported edits report diagnostics.
+
+For semantic rename, set `CONCH_LSP_PYTHON` to the absolute path of
+`pyright-langserver` or `basedpyright-langserver` (Ruff supports diagnostics),
+or `CONCH_LSP_TYPESCRIPT` to `typescript-language-server` installed alongside
+`typescript`. Use trusted workspaces only: servers run locally and must be
+installed outside the project. Preview first, read each affected file, then
+apply. Approval and stale-read checks are per file, so a refusal can leave a
+partial rename.
+
+Conch overlaps up to four adjacent safe file reads and searches. Writes,
+approval prompts and configured tool hooks preserve serial order. Repeated
+file results and large outputs can return a `read_result` ID. Retrieve pages
+by character offset and limit (up to 16,384); follow `next` until `end`.
+The in-memory cache holds 64 outputs or 8 MiB, whichever comes first. Only
+captured output is available (up to 512 Ki characters per snapshot); rerun a
+narrower query for expired IDs or output already cut off by the source tool.
+
 ### Start a durable mission
 
 Setup marker: run `/install edge` once on the controller.
@@ -487,6 +597,15 @@ Fleet setup marker: `/install fleet`.
 /fleet enroll burt-1 burt@192.0.2.152
 /fleet run burt-1 "report uname -a and disk free"
 ```
+
+For fleet coding deliverables, set `fleet_coding_check` in the worker host's
+`config.json` to a trusted command that checks `out/` in the task workspace.
+Use `/fleet run auto "..." --role coding` or `fleet_delegate` with
+`role: "coding"`. Success requires a passing host check and at least one
+published artifact. The role requests compute and task-local writes within
+the caller's authority and requires the local shell.
+Parents waiting on brokered children release their execution slots; ready
+parents resume before fresh offers, within worker and endpoint limits.
 
 Capitol setup marker: `/install works`.
 
@@ -800,9 +919,9 @@ For a read-only launcher inventory, run the installer with `--check`.
 Existing shells retain aliases and command hashes: use the printed absolute
 launcher immediately, then open a new terminal for the repaired startup files.
 
-`conch-shell` is not published on PyPI at v1.0.7. GitHub releases include a
+`conch-shell` is not published on PyPI at v1.0.8. GitHub releases include a
 source distribution, wheel, and SHA-256 sidecars; the website installer follows
-`edge` by default. Set `CONCH_INSTALL_REF=v1.0.7` to install the release sdist.
+`edge` by default. Set `CONCH_INSTALL_REF=v1.0.8` to install the release sdist.
 
 ### Updating
 
@@ -1111,10 +1230,15 @@ refused in non-interactive runs: `rm`, `dd`, `mkfs`, `find … -delete`,
 `2>&1`, and redirects into new files are ordinary). The list is a
 heuristic, not a sandbox.
 
-At the prompt, Enter or `y` runs, `n` declines with optional feedback, `e`
-edits the command, and `a` allowlists that prefix for the session. No answer
-is never consent: Ctrl-C or a closed stdin (EOF) at the prompt declines and
-the command is not run.
+At the prompt, Enter or `y` approves once, `n` declines with optional
+feedback, `e` edits a command, `p` previews the full redacted file diff,
+and `?` shows the choices. When offered,
+`t` allows that exact command in that directory or edits to that file for
+the current task. A new foreground turn clears task grants. `r` (`a` for
+shell commands also works) allows a constrained family such as `git status`
+in this repository for the session. For file edits, `d` grants a directory
+and `a` grants ordinary repository edits for this session. These answers
+do not write grants to disk. Ctrl+C or closed stdin declines.
 
 File edits, `web_fetch`, risky `conch_config` changes, and `fan_out` have their
 own approval rules, described with the [tools](#tools-and-integrations), the
@@ -1505,10 +1629,10 @@ Built-in tools are `local_shell` (with `process_output`, `process_kill`, and
 `process_list` for its background runs), `interactive_terminal`, `ssh_remote`,
 `read_file`, `edit_file`, `write_file`, `grep`, `glob`, `web_fetch`, `manage_tools`,
 `save_memory`, `search_conversations`, `todo_list`, `personal_items`,
-`delegate_task`, `fan_out`, `skill_manage`, `conch_config`,
+`delegate_task`, `fan_out`, `code_intel`, `read_result`, `skill_manage`, `conch_config`,
 `conch_introspect`, and `public_api`; configured components add `api_layer`,
 `llamaidx_registry`, `fleet_delegate`, and `capitol_control`. Ollama and custom
-endpoints are offered at most 19 tools per request: 15 pinned ones (shell, SSH,
+endpoints are offered at most 22 tools per request: 18 pinned ones (shell, SSH,
 file and search tools, `web_fetch`, `delegate_task`, `conch_config`, ...) plus four picked
 by relevance. On every provider, tool schemas are also held to about 35% of
 the context budget: when the enabled tools would take more, a request carries
@@ -1658,6 +1782,40 @@ a fresh worker process with a clean context, and gets one summary back per
 task. It suits work that splits cleanly: searching several areas, reading
 several files, comparing options.
 
+`fan_out` waits by default. `action: "spawn"` returns job IDs immediately
+and defaults to read-only `explore`. `depends_on` lists IDs from previous
+calls: dependents receive summaries, not another job's unmerged edits.
+Failed prerequisites block their dependents without occupying worker slots.
+Use `list`, `status`, `inspect`, `diff`, `send`, `cancel`, `retry`, `resume`,
+or `wait` (`ids`, optional `first` and timeout in seconds). Guidance is
+queued for the next safe boundary; inspect `received` to check delivery.
+Retry and resume create new IDs. A resume also carries prior guidance,
+evidence and the previous unintegrated patch. Legacy `general` workers are
+for synchronous calls and can share your checkout; use `coding` for edits.
+
+For isolated implementation, start in a Git checkout, enable `accept_edits`
+or agent mode, and configure a trusted `fanout_check` in your user config.
+Example tool arguments:
+
+```json
+{"action":"spawn","mode":"coding","tasks":[
+  {"task":"Fix parsing and add a regression","files":["parser.py","tests/test_parser.py"]},
+  {"task":"Fix rendering","files":["render.py"]}
+]}
+```
+
+Workers start from committed HEAD in separate disposable clones. They can
+edit only their declared repository-relative files or directories; no worker
+shell is offered in coding mode. The supervisor collects the actual diff,
+changed paths, check output and exit status. No changes or missing checks
+block verification. Inspect the receipts and diffs, then explicitly request
+`{"action":"integrate","ids":["j1","j2"]}`. Conch rechecks the combined
+patch on current HEAD and refuses conflicts, overlapping paths or dirty
+targets. Application is unstaged and uses the normal edit and undo controls.
+Unrelated local changes are **not** part of verification. Git isolation is
+not a security sandbox: checks can execute generated code with your account's
+authority. Coding jobs refuse to bypass a configured shell sandbox.
+
 The session's model stays your default. `fanout_model` chooses what workers
 use:
 
@@ -1681,6 +1839,15 @@ subscription seat never moves work to API billing, and `local_only` keeps
 everything local. Other providers appear only when already usable: a key in the
 environment, a signed-in seat, a reachable local server. An explicit
 `fanout_model` is your own choice and is not limited this way.
+
+With `fanout_adaptive=true` (default), `auto` learns from at least three
+outcomes per route, mode and effort. Within the selected tier it weighs
+reliability, elapsed time and estimated cost. Only verified coding changes
+count as successes. The local `worker-outcomes.sqlite3` in Conch's state
+directory stores hashed model/endpoint identifiers and aggregate counters,
+not task text. Explicit routes never move. `fanout_warm_workers=true` opts
+into preloaded interpreters on supported Unix hosts; each task still runs in
+a fresh child with its own process group. The default is a cold start.
 
 A key that is set is treated as usable without being tested first. If an
 auto-chosen model then fails, that task is retried once on the session's model
@@ -2043,7 +2210,10 @@ network sandbox for tools you explicitly enable or approve.
 | `extra_models` | unset | Comma-separated `provider/model` entries added in the model picker |
 | `model_effort`, `model_context` | unset | Per-model effort and context window set in the model picker: `provider/model=value` lists |
 | `web_fetch_allow_domains` | unset | Comma-separated hosts (subdomains included) `web_fetch` reads without asking |
-| `allow_prefixes` | unset | Comma-separated shell command prefixes that never prompt |
+| `allow_prefixes` | unset | Comma-separated eligible simple command families, not arbitrary shell prefixes |
+| `layout`, `quiet` | `auto`, `off` | Workspace layout and suppression of routine activity |
+| `keybindings` | defaults | Comma-separated `action:key` overrides for primary shortcuts |
+| `startup_repos` | `false` | Open the repository picker on ordinary interactive launches |
 | `detect_location` | `false` | Look up the city from the public IP at startup |
 | `multiline_paste` | `true` | A multi-line paste is one message |
 | `max_identical_tool_batches` | `3` | Repeated identical tool batches allowed in a turn; minimum `2` |
@@ -2130,7 +2300,12 @@ plain sessions. This table groups the shipped commands.
 | `/ebrake [on\|off\|status]` | Pause/resume all session agents at safe boundaries |
 | `/models`, `/model <name> [--provider <name>]`, `/provider <name>` | Open the model picker, or switch the validated model/provider |
 | `/fanout [auto\|default\|<provider/model>]` | Show or set the fan-out worker model |
-| `/agents`, `/subagents` | Subagent settings, skill subagents, and live worker activity |
+| `/agents [job-id]`, `/subagents` | Subagent settings, skill subagents, and live worker activity |
+| `/layout`, `/quiet`, `/shortcuts` | Change the workspace, hide routine activity, inspect keybindings |
+| `/plan`, `/diff`, `/activity`, `/context` | Edit steps, review changes, search tools, manage attachments |
+| `/open`, `/copy` | Visit file references or copy code and commands |
+| `/rewind`, `/handoff` | Restore or branch from a turn; summarize work locally |
+| `/repos`, `/preset` | Switch repository or save its startup preferences |
 | `/registry [set <url>\|off]`, `/llamaidx` | Configure and inspect llama-idx |
 | `/remember`, `/memories`, `/forget`, `/fact`, `/facts` | Persistent memory and always-loaded facts |
 | `/skills`, `/skill <name> [task]` | List or run skills |

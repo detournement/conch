@@ -558,8 +558,29 @@ def _restart_after_update(conversation_id: str) -> int:
         return 1
 
 
+def _restart_in_repository(repository):
+    """Rebuild all cwd-bound clients. Never carry a prompt or permissions over."""
+    from .keys.identity import package_dir
+
+    package_root = str(package_dir().parent)
+    bootstrap = (
+        "import sys; "
+        "sys.path[:] = [entry for entry in sys.path if entry]; "
+        "sys.path.insert(0, sys.argv[1]); "
+        "from conch.app import chat_loop; "
+        "sys.argv = [sys.argv[2]]; "
+        "chat_loop(new_conversation=True, pick_repository=False)"
+    )
+    try:
+        repository.enter()
+        os.execv(sys.executable, [sys.executable, "-c", bootstrap, package_root, sys.argv[0]])
+    except (ValueError, OSError) as exc:
+        print(f"Restart failed: {exc}. Your conversation was saved.", file=sys.stderr)
+        return 1
+
+
 def chat_loop(new_conversation=False, interactive=True, startup_check=None,
-              resume_id=None):
+              resume_id=None, pick_repository=None):
     # Startup wiring lives in conch.bootstrap so headless modes can reuse it;
     # this function owns only the interactive composition (warnings printed
     # to stderr, startup failures become process exits).
@@ -577,6 +598,29 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
         print(_NON_INTERACTIVE_NOTICE, file=sys.stderr)
     with Spinner("Starting Conch") if interactive else contextlib.nullcontext():
         config = load_config()
+    _workspace = None
+    _next_repository = None
+    if _use_terminal_ui:
+        import asyncio
+        from .continuity import pick_repo, prepare_repository
+
+        if pick_repository is None:
+            pick_repository = not resume_id and get_bool(config, "startup_repos", False)
+        if pick_repository:
+            chosen = asyncio.run(pick_repo(config))
+            if chosen and chosen.path != os.getcwd():
+                try:
+                    chosen.enter()
+                except (OSError, ValueError) as exc:
+                    print(f"Could not enter repository: {exc}", file=sys.stderr)
+                    return
+                new_conversation = True
+                startup_check = None
+                config = load_config()
+        notice = prepare_repository(config)
+        if notice:
+            startup_check = None
+            print(notice)
     # Repository awareness: the repo and branch now, the GitHub snapshot in
     # the background (it joins the system prompt before the first turn that
     # finds it ready, and the status bar as soon as it lands).
@@ -709,6 +753,11 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
     _drain_fn = multiline.drain_pending_input if _paste_coalesce else (lambda: "")
 
     def _save_current() -> bool:
+        # Workers may finish between turns. Charge each completion once, on
+        # the UI thread, outside the foreground turn's usage delta.
+        worker_usage = builtin_clients["fan_out"].drain_usage()
+        add_usage(session_usage, worker_usage)
+        add_usage(current_conv.usage, worker_usage)
         current_conv.messages = messages
         current_conv.provider = provider
         current_conv.model = model_name
@@ -869,11 +918,11 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
                 print(_repo_ctx.banner_line())
             resumed = any(message.get("role") == "user" for message in messages)
             if resumed:
-                print(f"\033[2mResumed: {current_conv.title} · /new starts fresh\033[0m")
+                print(f"\033[2mResumed: {current_conv.title} · /handoff recaps · /new starts fresh\033[0m")
             else:
                 print("Describe what you want to do. For example:")
                 print('  "Explain this project" or "Help me understand a failing command".')
-                print("Use /model to choose a model; Ctrl+P finds commands.")
+                print("Use @ to attach context, / for commands, /layout to change the workspace.")
                 _mode = session.permissions.get_permission_mode()
                 if _mode == "prompt_all":
                     print("Shell commands require your approval before they run.")
@@ -950,7 +999,10 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
     # Subagent delegation reads live config/tool state (plan 3.1)
     builtin_clients["delegate_task"].bind_session(session)
     # Fan-out workers may run other models; their use joins the session cost.
-    builtin_clients["fan_out"].bind_session(session, usage=session_usage)
+    builtin_clients["fan_out"].bind_session(session, usage={})
+    if interactive:
+        from . import subagent_activity
+        subagent_activity.enable_history()
     # skill_manage action='use' activates a skill's declared tools the
     # same way /skill does (and reports the ones this session lacks).
     builtin_clients["skill_manage"].bind_state(chat_state)
@@ -1004,25 +1056,43 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
     # only records the state /undo would want to leave).
     _ckpt_turn_label = ""
     _ckpt_before_taken = False
+    _ckpt_before = None
     _ckpt_lock = threading.Lock()
 
     def _begin_checkpoint_turn(label: str) -> None:
-        nonlocal _ckpt_turn_label, _ckpt_before_taken
+        nonlocal _ckpt_turn_label, _ckpt_before_taken, _ckpt_before
         with _ckpt_lock:
             _ckpt_turn_label = label
             _ckpt_before_taken = False
+            _ckpt_before = None
 
     def _before_mutation(what: str) -> None:
         """Hook run by local_shell / interactive_terminal before executing."""
-        nonlocal _ckpt_before_taken
+        nonlocal _ckpt_before_taken, _ckpt_before
         with _ckpt_lock:
-            if _ckpt_before_taken or not _git_ckpt.enabled():
+            if _ckpt_before_taken:
                 return
             _ckpt_before_taken = True
+            if not _git_ckpt.enabled():
+                return
             label = _ckpt_turn_label or (
                 str(what).strip().splitlines() or ["command"]
             )[0][:80]
-            _git_ckpt.snapshot(label, kind="before")
+            _ckpt_before = _git_ckpt.snapshot(label, kind="before")
+
+    def _finish_checkpoint_turn(prompt, fingerprint):
+        # A status fingerprint alone misses dirty-to-dirty edits to the same file.
+        after = None
+        if _ckpt_before or (fingerprint is not None and _git_ckpt.fingerprint() != fingerprint):
+            after = _git_ckpt.snapshot(_ckpt_turn_label, paired=_ckpt_before)
+        if _workspace:
+            _workspace.rewind.record(current_conv.id, prompt, _ckpt_before, after,
+                                     mutated=_ckpt_before_taken or bool(after))
+            if _ckpt_before and after and after is not _ckpt_before:
+                _workspace.review.record(_ckpt_before, after)
+        if after and after is not _ckpt_before:
+            print(f"  \033[2mcheckpoint #{len(_git_ckpt.list())} saved ({after['stat']})"
+                  " — /undo reverts, /checkpoint lists\033[0m")
 
     for _hooked in ("local_shell", "interactive_terminal", "edit_file", "write_file"):
         if hasattr(builtin_clients.get(_hooked), "set_before_run"):
@@ -1071,6 +1141,7 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
                 context_used = estimate_tokens(messages, key=calibration_key(provider, config))
             if context_window is None:
                 context_window = get_context_limit(provider, config)
+            _workspace.sources.window = lambda: context_window
             gauge = format_context_gauge(context_used, context_window)
             session_cost = format_session_cost(session_usage, provider, model_name, config)
             if _infobar_turn:
@@ -1220,15 +1291,7 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
             _ui.run_panel(lambda: browse_shortcuts(config))
             return None
         if head in ("/help", "/h", "/?"):
-            needle = argument.strip().casefold()
-            options = [
-                (spec.split()[0], spec, description)
-                for spec, description in _command_choices
-                if not needle or needle in (spec + " " + description).casefold()
-            ]
-            selected = _ui.choose("Commands · select to edit, Enter to send", options)
-            if selected:
-                _ui.prefill(selected + " ")
+            _ui.open_palette(argument.strip())
             return None
         if head == "/provider" and not argument.strip():
             selected = _ui.choose("Provider", [
@@ -1253,6 +1316,8 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
         still waits for the turn."""
         head, _, argument = command.partition(" ")
         head, argument = head.lower(), argument.strip()
+        if head in _workspace.LIVE:
+            return lambda: _workspace.run(_ui, head, argument, busy=True)
         if head in ("/ebrake", "/colorscheme", "/infobar", "/notifications"):
             return lambda: _apply_session_control(head[1:], argument)
         if head in ("/help", "/h", "/?", "/shortcuts") or (head == "/provider" and not argument):
@@ -1265,7 +1330,7 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
             return _live_models
         if head in ("/convos", "/switch") and not argument:
             return _live_conversations
-        if head in ("/agents", "/subagents") and not argument:
+        if head in ("/agents", "/subagents"):
             def agents():
                 # The subagent panel; a model setting goes through the
                 # picker and back. x stops this session's running fan-out.
@@ -1277,7 +1342,8 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
                     config, provider, model_name,
                     lambda select, notice: _ui.run_panel(
                         lambda: run_agents_panel_during_turn(
-                            config, stop_fanout=stop, select=select, notice=notice)),
+                            config, stop_fanout=stop, jobs=builtin_clients.get("fan_out"),
+                            select=select or argument or None, notice=notice)),
                     lambda cfg, prov, mod, purpose=None: _ui.run_panel(
                         lambda: pick_model_during_turn(cfg, prov, mod, purpose=purpose)))
             return agents
@@ -1408,14 +1474,53 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
     _pending_images: List[dict] = []
     _pending_update = None
     _restart_update = False
-    from .terminal_ui import UpdateRequested
+    from .terminal_ui import UpdateRequested, shell_result
+
+    # Readline has no UI thread: stage results locally between prompts.
+    _shell_draft = []
+    _shell_conversation = current_conv.id
+
+    def _clear_conversation():
+        nonlocal _infobar_turn
+        from .conversations import delete_workspace_state
+
+        _infobar_turn = None
+        old_count = sum(m.get("role") == "user" for m in messages)
+        _reset_conversation_tools()
+        messages[:] = [{"role": "system", "content": system_prompt}]
+        current_conv.messages = messages
+        current_conv.previous_context = ""
+        if _save_current():
+            delete_workspace_state(current_conv.id, keep_empty_plan=bool(_ui))
+        elif _ui:
+            _ui.discard_draft()
+        print(f"\n  \033[1;32m✓ Cleared {old_count} messages\033[0m\n")
+
+    def _reset_conversation_tools():
+        nonlocal _shell_conversation, _replay_message
+        _replay_message = None
+        builtin_clients["fan_out"].reset()
+        builtin_clients["read_result"].reset()
+        builtin_clients["code_intel"].close()
+        _shell_draft.clear()
+        _pending_images.clear()
+        _shell_conversation = current_conv.id
+        if _ui:
+            _ui.discard_shell()
+            _workspace.reset(_ui, current_conv.id)
+        else:
+            builtin_clients["todo_list"].clear()
 
     try:
         if _use_terminal_ui:
             from .terminal_ui import TerminalUI
             from .runtime import set_verbose_tools
+            from .workspace import Workspace
+
+            _workspace = Workspace(session, _git_ckpt, current_conv.id, lambda: messages, _suspend_ui)
             _ui = TerminalUI(lambda: _command_choices, history_file,
-                             live_command=_live_command)
+                             live_command=_live_command, shell=builtin_clients["local_shell"],
+                             workspace=_workspace)
             _ui.start()
             set_verbose_tools(False)
             _sync_ui_context()
@@ -1440,13 +1545,40 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
             # a message typed while they were still loading).
             _attach_loaded_tools()
             _sync_ui_context()
+            if current_conv.id != _shell_conversation:
+                _reset_conversation_tools()
+            # Shell output is context, not typed input: never interpret its
+            # contents as commands or paths to images to upload.
+            _image_input = None
             try:
                 if _ui:
-                    user_input = _ui.read_message()
+                    submission = _ui.read_message()
+                    user_input = submission.payload
+                    if submission.shell_context:
+                        _image_input = submission.text
                 else:
                     user_input = multiline.read_user_message(
                         "\033[1;33myou:\033[0m ", drain_fn=_drain_fn,
                     )
+                    if interactive and sys.stdin.isatty() and user_input is not None:
+                        command = multiline.shell_command(user_input)
+                        if command is not None:
+                            if not command:
+                                print("  Type ! followed by a shell command")
+                                continue
+                            output = builtin_clients["local_shell"].run_operator_command(
+                                command, threading.Event())
+                            print(output)
+                            _shell_draft.append(shell_result(command, output))
+                            print("  Enter sends shell output · Ctrl+C discards")
+                            continue
+                        if (_shell_draft and not multiline.is_slash_command(user_input)
+                                and not multiline.is_ssh_command(user_input)
+                                and user_input.strip().lower() not in ("exit", "quit")):
+                            _image_input = user_input
+                            user_input = "\n\n".join(([user_input] if user_input.strip() else [])
+                                                     + _shell_draft)
+                            _shell_draft.clear()
             except UpdateRequested:
                 # Attachments can arrive from a slash command between the
                 # UI's safety check and this prompt boundary.
@@ -1465,6 +1597,10 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
                 print()
                 break
             except KeyboardInterrupt:
+                if _shell_draft:
+                    _shell_draft.clear()
+                    print("  Shell output discarded")
+                    continue
                 now = datetime.datetime.now().timestamp()
                 if now - last_interrupt < 1.5:
                     print()
@@ -1540,7 +1676,9 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
 
             _set_foreground_policies()
 
-            if not _literal_block and multiline.is_slash_command(user_input):
+            _slash = not _literal_block and multiline.is_slash_command(user_input)
+            _typed_prompt = _ui and not _literal_block and not _slash
+            if _slash:
                 if _ui:
                     stripped = _interactive_command(stripped)
                     if stripped is None:
@@ -1563,6 +1701,79 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
                         messages=messages,
                         server_status=lambda: _tool_loader.statuses(),
                     )
+                if isinstance(result, tuple) and result[0] == "workspace":
+                    _, command, argument = result
+                    if not _ui:
+                        print(f"  {command} needs an interactive terminal.")
+                        continue
+                    try:
+                        if command == "/repos":
+                            selected = _ui.run_panel(lambda: pick_repo(config))
+                            if selected and selected.path != os.getcwd() and _save_current():
+                                _next_repository = selected
+                                break
+                            continue
+                        if command != "/rewind":
+                            _workspace.run(_ui, command, argument)
+                            if command == "/context" and _workspace.sources.apply_changes():
+                                _save_current()
+                            continue
+                        if not _save_current():
+                            continue
+                        rewind = _workspace.rewind
+                        action = _ui.run_panel(lambda: rewind.panel(current_conv))
+                        if not action:
+                            continue
+                        if action.kind == "retry":
+                            from .model_picker import pick_model
+
+                            if session.agents_paused:
+                                print("  Resume agents before retrying.")
+                                continue
+                            with _suspend_ui():
+                                entry = pick_model(config, provider, model_name, selection_only=True)
+                            if not entry:
+                                continue
+                            if entry.key == (provider, model_name):
+                                print("  Choose a different model to retry.")
+                                continue
+                            # Validate via the regular route before changing history.
+                            route = dict(config)
+                            with _suspend_ui():
+                                switched = handle_slash_command(entry.switch_command(), route,
+                                                                provider, model_name, set_agent_mode)
+                            if not switched:
+                                continue
+                            from .modelcheck import take_route_check
+
+                            check = take_route_check(route, *switched[:2])
+                            if check:
+                                with Spinner("Verifying retry model"):
+                                    probe = check.wait()
+                                if not probe.ok:
+                                    _workspace.notice(f"Retry cancelled: {probe.describe()}")
+                                    continue
+                        current_conv = rewind.apply(action, current_conv, conv_mgr)
+                        messages = current_conv.messages
+                        if action.kind == "code":
+                            _workspace.clear_review()
+                        else:
+                            _infobar_turn = None
+                            _reset_conversation_tools()
+                        if action.kind != "retry":
+                            print(f"  Rewind complete: {action.kind}.")
+                            continue
+                        config.update(route)
+                        _refresh_model(normalize_history=True)
+                        from .conversations import prompt_text
+                        from .runtime import append_model_switch_note
+                        append_model_switch_note(messages, provider=provider, model=model_name, config=config)
+                        _backend_failed = False
+                        result = ("user_prompt", prompt_text(action.prompt).strip() or "(retry)")
+                        _replay_message = action.prompt
+                    except (OSError, ValueError, KeyboardInterrupt, EOFError) as exc:
+                        _workspace.notice(f"{command}: {exc or 'cancelled'}")
+                        continue
                 if isinstance(result, tuple) and result[0] == "update":
                     if not _save_current():
                         continue
@@ -1653,7 +1864,8 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
                               file=sys.stderr)
                         continue
                     messages = current_conv.messages
-                    builtin_clients["todo_list"].clear()
+                    if _workspace:
+                        _workspace.rewind.inherit(_parent_id, current_conv.id)
                     print(f"\n  \033[1;32m⑂ Forked into {current_conv.id}; "
                           f"{_parent_id} is unchanged\033[0m\n")
                     continue
@@ -1709,19 +1921,10 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
                     current_conv = _new_conv
                     messages = [{"role": "system", "content": system_prompt}]
                     current_conv.messages = messages
-                    builtin_clients["todo_list"].clear()
                     print("\n  \033[1;32m✓ New conversation started\033[0m\n")
                     continue
                 if result == "clear_conversation":
-                    _infobar_turn = None
-                    old_count = len([m for m in messages if m.get("role") == "user"])
-                    messages.clear()
-                    messages.append({"role": "system", "content": system_prompt})
-                    current_conv.messages = messages
-                    current_conv.previous_context = ""
-                    builtin_clients["todo_list"].clear()
-                    _save_current()
-                    print(f"\n  \033[1;32m\u2713 Cleared {old_count} messages\033[0m\n")
+                    _clear_conversation()
                     continue
                 if result == "reset_tool_calling":
                     from .runtime import reset_tool_calling
@@ -1828,7 +2031,7 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
                             "message was not sent.\033[0m\n"
                         )
                     if _ui:
-                        _ui.prefill(user_input)
+                        _ui.prefill(submission if submission.shell_context else user_input)
                     continue
                 if not _route_probe.ok:
                     _route_check.restore(config)
@@ -1844,7 +2047,7 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
                         "your message was not sent.\033[0m\n"
                     )
                     if _ui:
-                        _ui.prefill(user_input)
+                        _ui.prefill(submission if submission.shell_context else user_input)
                     continue
 
             # Preflight after a failed turn (plan 3.3): don't burn the message
@@ -1861,7 +2064,7 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
                         f"when the server is back)\033[0m\n",
                     )
                     if _ui:
-                        _ui.prefill(user_input)
+                        _ui.prefill(submission if submission.shell_context else user_input)
                     continue
                 _backend_failed = False
                 print("  \033[2m(server back online)\033[0m")
@@ -1911,15 +2114,24 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
                 # dropped into the message ride along as image blocks.
                 from .images import turn_images, user_content
                 _turn_images = turn_images(
-                    user_input, _pending_images,
+                    user_input if _image_input is None else _image_input, _pending_images,
                     provider=provider, model=model_name, config=config,
                 )
+                prompt = user_input
+                if _typed_prompt and submission.text.strip():
+                    expanded = _workspace.sources.expand(submission.text)
+                    _workspace.sources.apply_changes()
+                    prompt = "\n\n".join(part for part in (expanded, submission.shell_context) if part)
                 user_message = {"role": "user", "content": user_content(
-                    _augment_user_message(user_input, mem_context), _turn_images,
+                    _augment_user_message(prompt, mem_context), _turn_images,
                 )}
             messages.append(user_message)
+            session.permissions.begin_task()
 
             if _ui:
+                _workspace.history.begin_turn()
+                # Edits made while idle are already in the plan sent with this turn.
+                _workspace.todo.take_guidance()
                 _sync_ui_context()
                 _ui.set_busy(True)
 
@@ -1936,8 +2148,7 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
                 (user_input.strip().splitlines() or [""])[0][:80]
             )
 
-            # Everything accounted from here to the end of the turn (fan-out
-            # workers included) is this conversation's usage.
+            # Foreground usage only; asynchronous jobs are drained on save.
             _usage_mark = dict(session_usage)
             _turn_started = time.monotonic()
             try:
@@ -1948,6 +2159,7 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
                     steering_fn=_ui.take_steering if _ui else None,
                 )
             except KeyboardInterrupt:
+                builtin_clients["fan_out"].stop()
                 if _printer:
                     _printer.flush()
                 if _ui:
@@ -1960,6 +2172,7 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
                 else:
                     print("\n\n  \033[33m\u26a0 Interrupted\033[0m\n")
                 add_usage(current_conv.usage, session_usage, since=_usage_mark)
+                _finish_checkpoint_turn(user_message, _ckpt_fp)
                 _save_current()
                 continue
             except BaseException:
@@ -2065,16 +2278,9 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
                               reply=reply or "", failed=_backend_failed,
                               conversation=current_conv.title)
 
-            # Git checkpoint when the turn mutated the worktree.
-            if _ckpt_fp is not None and _git_ckpt.fingerprint() != _ckpt_fp:
-                _label = user_input.strip().splitlines()[0][:80]
-                _snap = _git_ckpt.snapshot(_label)
-                if _snap:
-                    _n = len(_git_ckpt.list())
-                    print(
-                        f"  \033[2mcheckpoint #{_n} saved ({_snap['stat']})"
-                        f" — /undo reverts, /checkpoint lists\033[0m"
-                    )
+            _finish_checkpoint_turn(user_message, _ckpt_fp)
+            if _workspace:
+                _workspace.finish_turn()
 
             # Process any config changes made by the LLM via conch_config tool
             _cfg_client = builtin_clients["conch_config"]
@@ -2112,12 +2318,7 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
                     session.budgets.max_tool_rounds = _action[1]
                     chat_state.requested_tool_rounds = 0
                 elif _action[0] == "clear_history":
-                    old_count = len([m for m in messages if m.get("role") == "user"])
-                    messages.clear()
-                    messages.append({"role": "system", "content": system_prompt})
-                    current_conv.messages = messages
-                    current_conv.previous_context = ""
-                    print(f"  \033[1;32m\u2713 Cleared {old_count} messages\033[0m")
+                    _clear_conversation()
                 elif _action[0] == "new_conversation":
                     if _save_current():
                         try:
@@ -2148,6 +2349,7 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
             if _bg_stopped:
                 print(f"\033[2mStopped {len(_bg_stopped)} background "
                       "process(es).\033[0m")
+        builtin_clients["fan_out"].close()
         _saved_on_exit = _save_current()
         if not _saved_on_exit:
             print("  \033[33m⚠ Exiting with unsaved conversation changes.\033[0m",
@@ -2175,6 +2377,12 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
         session.mcp_clients = mcp_clients
         session.close()
         conv_mgr.close()
+
+    if _next_repository is not None:
+        if not _saved_on_exit:
+            print("Repository switch cancelled: conversation could not be saved.", file=sys.stderr)
+            return
+        raise SystemExit(_restart_in_repository(_next_repository))
 
     if _pending_update is not None:
         if not _saved_on_exit:
@@ -2206,7 +2414,7 @@ class _ArgumentParser(argparse.ArgumentParser):
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = _ArgumentParser(
         prog="conch",
-        usage="conch [-n | --new] [--non-interactive] [--] [prompt ...]\n"
+        usage="conch [-n | --new] [--repos] [--non-interactive] [--] [prompt ...]\n"
               "       conch convos\n"
               "       conch auth [login|status|logout] [claude-code|codex]\n"
               "       conch keys [list|check|set NAME|rotate|doctor|...]\n"
@@ -2247,6 +2455,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=("Start the interactive shell with a fresh conversation\n"
               "instead of resuming the most recent one (same as /new\n"
               "inside the shell). Takes no prompt."),
+    )
+    parser.add_argument(
+        "--repos", action="store_true",
+        help="Choose a recent repository before opening the interactive shell.",
     )
     parser.add_argument(
         "--non-interactive", action="store_true",
@@ -2328,6 +2540,10 @@ def main():
         return
     new_conversation = options.new
     interactive = session_is_interactive(options.non_interactive)
+    if options.repos and (argv or not interactive or not sys.stdout.isatty()
+                          or os.environ.get("TERM") == "dumb"):
+        print("conch: --repos needs an interactive terminal and takes no prompt", file=sys.stderr)
+        sys.exit(2)
     initial_check = None
     # First-run onboarding: on a truly unconfigured interactive launch
     # (real TTY, no config anywhere, no provider key), walk through
@@ -2416,7 +2632,7 @@ def main():
             session.close()
     else:
         chat_loop(new_conversation=new_conversation, interactive=interactive,
-                  startup_check=initial_check)
+                  startup_check=initial_check, pick_repository=options.repos or None)
 
 
 _NON_INTERACTIVE_NOTICE = (

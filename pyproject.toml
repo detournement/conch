@@ -27,6 +27,14 @@ dependencies = [
     "prompt-toolkit>=3.0.50,<4",
 ]
 
+[project.optional-dependencies]
+intel = [
+    "tree-sitter>=0.23,<0.26",
+    "tree-sitter-python>=0.23,<0.24",
+    "tree-sitter-javascript>=0.23,<0.24",
+    "tree-sitter-typescript>=0.23,<0.24",
+]
+
 [project.scripts]
 conch = "conch.app:main"
 conch-chat = "conch.app:main"

@@ -54,7 +54,8 @@ BUILTIN_SLASH_COMMANDS = (
     "/resettools", "/retry", "/rounds", "/s", "/sandbox", "/schedule", "/search",
     "/shortcuts", "/skill", "/skills", "/ssh", "/status", "/subagents", "/switch", "/tasks",
     "/terminal", "/tks", "/todo", "/tools", "/tty", "/undo", "/update", "/verbose",
-    "/yolo",
+    "/yolo", "/activity", "/context", "/copy", "/diff", "/handoff", "/layout",
+    "/open", "/plan", "/preset", "/quiet", "/repos", "/rewind",
 )
 
 # Handled by the shell loop before the dispatcher sees them.
@@ -186,7 +187,19 @@ SLASH_COMMANDS = [
     ("/tks [on|off]", "Toggle the per-message token stats line (tokens, cost, tok/s)"),
     ("/fanout [auto|default|<provider/model>]",
      "Show or set the model parallel fan-out workers use"),
-    ("/agents", "Subagent panel: fan-out and delegate settings, skill subagents, live activity"),
+    ("/agents [job-id]", "Manage workers or jump directly to live details for a job"),
+    ("/layout [auto|focus|code|swarm]", "Pick a workspace layout"),
+    ("/quiet [on|off]", "Toggle routine activity without hiding decisions and errors"),
+    ("/plan", "Edit task steps, reorder pending work and assign workers"),
+    ("/diff", "Review changes by file and hunk; integrate verified worker patches"),
+    ("/activity [query]", "Search and expand groups of tool calls and results"),
+    ("/context", "Inspect token use; manage, pin or refresh @ attachments"),
+    ("/rewind", "Preview and restore earlier turns, branch or retry with another model"),
+    ("/open [path:line|N|list]", "Open a source link in your editor"),
+    ("/copy [code|command] [N]", "Copy a code block or command (newest first); /copy list previews"),
+    ("/repos", "Save and restart in a recent repository"),
+    ("/preset", "Save this repository's model and permission preferences"),
+    ("/handoff", "Summarize this session's progress, decisions and remaining work"),
     ("/subagents", "Alias for /agents"),
     ("/sandbox [docker [image]|e2b|off]",
      "Run approved shell commands in a sandbox instead of locally"),
@@ -1536,10 +1549,14 @@ def handle_slash_command(
     if command == "/eval":
         return ("eval", arg)
 
+    if command in ("/activity", "/context", "/copy", "/diff", "/handoff", "/layout",
+                   "/open", "/plan", "/preset", "/quiet", "/repos", "/rewind"):
+        return ("workspace", command, arg)
+
     if command == "/shortcuts":
         from .shortcuts import meta_tip, shortcut_text
 
-        print(f"\nKeyboard shortcuts\n\n{shortcut_text()}\n\n{meta_tip()}\n")
+        print(f"\nKeyboard shortcuts\n\n{shortcut_text(config=config)}\n\n{meta_tip()}\n")
         return None
 
     if command in ("/help", "/h", "/?"):
@@ -1554,6 +1571,8 @@ def handle_slash_command(
         print(
             "\n\033[1;36mSlash commands:\033[0m\n"
             "  \033[1m/shortcuts\033[0m           Browse keyboard shortcuts\n"
+            "  \033[1mWorkspace (interactive)\033[0m /layout /quiet /plan /diff /activity /context\n"
+            "                          /rewind /open /copy /repos /preset /handoff\n"
             "  \033[1m/notifications [on|off]\033[0m  Turn desktop alerts on or off\n"
             "  \033[1m/ebrake [on|off|status]\033[0m Pause all session agents; off resumes\n"
             "  \033[1m/colorscheme [name]\033[0m  Pick and save terminal colors\n"
@@ -2311,16 +2330,18 @@ def handle_slash_command(
         from .agents_panel import admin_loop, describe_text, run_agents_panel
         from .convo_browser import can_browse
 
+        jobs = (tool_map or {}).get("fan_out")
         if can_browse():
             from .model_picker import pick_model
 
-            # No turn runs here, so there is no fan-out to stop.
             admin_loop(config, provider, model_name,
                        lambda select, notice: run_agents_panel(
-                           config, select=select, notice=notice),
+                           config, select=select or arg or None, notice=notice, jobs=jobs,
+                           stop_fanout=getattr(jobs, "stop", None)),
                        pick_model)
         else:
-            print("\n" + "\n".join("  " + line for line in describe_text(config)) + "\n")
+            lines = describe_text(config, jobs=jobs)
+            print("\n" + "\n".join("  " + line for line in lines) + "\n")
         return None
 
     if command in ("/models", "/ls", "/model") and not arg:

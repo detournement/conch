@@ -40,7 +40,7 @@ from ..swarm.protocol import FailureClass, TaskEnvelope, new_id
 #: is allowed but rebound to the brokered client.
 WORKER_TOOL_DENYLIST = frozenset({
     "conch_config", "manage_tools", "interactive_terminal", "ssh_remote",
-    "skill_manage", "fleet_delegate", "fan_out",
+    "skill_manage", "fleet_delegate", "fan_out", "code_intel", "read_result",
 })
 
 #: Files a task leaves under ``<workspace>/out`` are published as
@@ -220,6 +220,9 @@ class TaskExecutor:
         if context:
             user += f"\n\nContext:\n{context}"
         system = WORKER_SYSTEM_PROMPT
+        if self._coding():
+            system += ("\nPlace the requested coding deliverables under out/ in your task "
+                       "workspace. The host verifies them independently before publication.")
         if skills:
             from ..skills import render_skill
 
@@ -273,6 +276,31 @@ class TaskExecutor:
         if raw_fn is None:
             raise RuntimeError(f"unknown provider {provider!r} for worker task")
         return provider, raw_fn
+
+    def _coding(self):
+        # Brokered children may be research-only. Verify the final deliverable.
+        return self.envelope.role == "coding" and not self.envelope.parent_task_id
+
+    def _verify(self, config, clients):
+        import threading
+        from ..coding import run_check
+        from ..swarm.protocol import ActionClass
+
+        command = str(config.get("fleet_coding_check") or "").strip()
+        if not command:
+            return {"status": "blocked", "error": "No fleet_coding_check on this worker"}
+        if ("local_shell" not in clients or ActionClass.COMPUTE not in self.envelope.action_classes
+                or ActionClass.WRITE_LOCAL not in self.envelope.action_classes
+                or getattr(clients["local_shell"], "_exec_backend", None) is not None):
+            return {"status": "blocked", "error": "Host verification is outside task authority"}
+        try:
+            check, error = run_check(self.workspace, command, threading.Event(),
+                                     self.envelope.wall_clock_seconds, supervised=True)
+        except (OSError, ValueError) as exc:
+            return {"status": "blocked", "error": str(exc)}
+        if error or check["exit_code"]:
+            return {"status": "failed", "checks": [check], "error": error or "Coding check failed"}
+        return {"status": "verified", "checks": [check]}
 
     # -- run --------------------------------------------------------------------
 
@@ -331,7 +359,7 @@ class TaskExecutor:
             )
             return 1
         summary = str(reply or "").strip()
-        if not summary:
+        if not summary or usage.get("error") or usage.get("undispatchable"):
             self.spool.emit(
                 "failed", {"error": "worker produced no reply"},
                 failure_class=FailureClass.TRANSIENT,
@@ -341,19 +369,27 @@ class TaskExecutor:
                 error="worker produced no reply (provider error?)",
             )
             return 1
-        artifacts = self._publish_artifacts()
-        self.spool.emit("result", {
-            "summary": summary[:4000],
-            "input_tokens": int(usage.get("input_tokens", 0)),
-            "output_tokens": int(usage.get("output_tokens", 0)),
-            "artifacts": artifacts,
-        })
-        self._write_result("success", payload={
+        payload = {
             "summary": summary,
             "input_tokens": int(usage.get("input_tokens", 0)),
             "output_tokens": int(usage.get("output_tokens", 0)),
-            "artifacts": artifacts,
-        })
+        }
+        if self._coding():
+            proof = self._verify(config, clients)
+            payload["verification"] = proof
+            artifacts = self._publish_artifacts() if proof["status"] == "verified" else []
+            if proof["status"] == "verified" and not artifacts:
+                proof.update(status="blocked", error="No coding deliverables in out/")
+            if proof["status"] != "verified":
+                reason = FailureClass.POLICY if proof["status"] == "blocked" else FailureClass.BUG
+                self.spool.emit("failed", proof, failure_class=reason)
+                self._write_result("failure", failure_class=reason, error=proof["error"], payload=payload)
+                return 1
+        else:
+            artifacts = self._publish_artifacts()
+        payload["artifacts"] = artifacts
+        self.spool.emit("result", dict(payload, summary=summary[:4000]))
+        self._write_result("success", payload=payload)
         # A clean completion supersedes any stale resume marker.
         try:
             self._resume_path().unlink()
@@ -372,14 +408,14 @@ class TaskExecutor:
         import shutil
 
         out_dir = self.workspace / ARTIFACT_OUT_DIR
-        if not out_dir.is_dir():
+        if out_dir.is_symlink() or not out_dir.is_dir():
             return []
         store = self.home / "artifacts" / "sha256"
         references: List[Dict[str, Any]] = []
         total = 0
         try:
             files = sorted(
-                path for path in out_dir.rglob("*") if path.is_file()
+                path for path in out_dir.rglob("*") if not path.is_symlink() and path.is_file()
             )
         except OSError:
             return []

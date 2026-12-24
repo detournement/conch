@@ -24,7 +24,7 @@ from typing import Any, Dict, List, Optional
 from ..kernel import control
 from ..kernel.model import DispatchState, KernelError
 from ..kernel.store import MissionStore
-from ..swarm.protocol import TaskEnvelope, new_id
+from ..swarm.protocol import ActionClass, TaskEnvelope, new_id
 from . import authority
 from .controller import (
     check_skill_availability,
@@ -54,7 +54,7 @@ DEFAULT_TOOL_ROUNDS = 10
 
 def build_task_envelope(*, task: str, mission_id: str,
                         worker: Optional[Dict[str, Any]] = None,
-                        skill: str = "",
+                        skill: str = "", role: str = "",
                         tools: Optional[List[str]] = None,
                         actions: Optional[List[str]] = None,
                         model: str = "", data: str = "",
@@ -77,6 +77,12 @@ def build_task_envelope(*, task: str, mission_id: str,
     task = str(task or "").strip()
     if not task:
         raise KernelError("a fleet task needs a non-empty prompt")
+    if role not in ("", "coding"):
+        raise KernelError("fleet role must be coding or omitted")
+    if role == "coding" and actions is None:
+        # Ask for the exact task-local actions the role requires. The clamp
+        # still rejects callers or workers that cannot grant them.
+        actions = [ActionClass.COMPUTE, ActionClass.WRITE_LOCAL]
     skills: tuple = ()
     if skill:
         from ..skills import get_skill
@@ -115,6 +121,9 @@ def build_task_envelope(*, task: str, mission_id: str,
             pseudo_worker, tools=tools, actions=actions, data=data,
             token_budget=token_budget, caller=caller_auth,
         )
+    if role == "coding" and ("local_shell" not in clamped["tools"] or
+                             not authority.DEFAULT_WORKER_ACTIONS.issubset(clamped["actions"])):
+        raise KernelError("coding requires local_shell, compute and write_local authority")
     return TaskEnvelope(
         task_id=new_id("task"),
         mission_id=mission_id,
@@ -122,6 +131,7 @@ def build_task_envelope(*, task: str, mission_id: str,
         task=task,
         idempotency_key=new_id("task"),
         issued_at=time.time(),
+        role=role,
         context=str(context or ""),
         model=str(model or ""),
         skills=skills,
@@ -444,7 +454,7 @@ def attach_fleet(config: dict, *, socket_path: Optional[Path] = None,
 
 
 def run_fleet_task(client, *, task: str, worker: str = "auto",
-                   skill: str = "", tools: Optional[List[str]] = None,
+                   skill: str = "", role: str = "", tools: Optional[List[str]] = None,
                    actions: Optional[List[str]] = None, model: str = "",
                    data: str = "", token_budget: int = 0,
                    wall_clock_seconds: int = 0, context: str = "",
@@ -472,7 +482,7 @@ def run_fleet_task(client, *, task: str, worker: str = "auto",
             record = None  # socket path: the daemon clamps
     envelope = build_task_envelope(
         task=task, mission_id=client.adhoc_mission_id(), worker=record,
-        skill=skill, tools=tools, actions=actions, model=model, data=data,
+        skill=skill, role=role, tools=tools, actions=actions, model=model, data=data,
         token_budget=token_budget, wall_clock_seconds=wall_clock_seconds,
         context=context, principal=principal, caller=caller,
     )

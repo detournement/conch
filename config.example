@@ -182,6 +182,16 @@ api_key_env=
 # project .conchrc cannot set it.
 #permission_mode=safe_auto
 
+# Interactive workspace. Auto follows the work; focus, code, swarm pin a view.
+# /layout and /quiet save choices. /preset saves private checkout defaults.
+#layout=auto
+#quiet=off
+#startup_repos=false
+# Comma-separated action:key pairs (Alt/Option, Ctrl, F1 to F12).
+# Actions: palette, pending, followup, newline, details, update, attachments,
+# agents, diff, plan, context, activity, layout, quiet. See /shortcuts.
+#keybindings=palette:Ctrl+P,diff:F6,agents:F7
+
 # Info bar in the live editor; per-reply detailed stats in plain sessions.
 # /tks toggles visibility for the session. Detail shows tokens in/out, cost,
 # tok/s, context, and model. Speed is exact with backend timing, otherwise
@@ -204,11 +214,12 @@ api_key_env=
 #notifications=on
 #notify_after_seconds=30
 
-# Command prefixes that never prompt (comma-separated).
+# Eligible simple command families, not general shell prefixes. Compound
+# commands, unsafe flags and paths outside the repository still need approval.
 #allow_prefixes=git status, ls, cat
 
 # Editor for every editor-backed command (/edit, /paste --editor,
-# /notes new, /notes open). Resolution: this key → $VISUAL → $EDITOR →
+# /notes new, /notes open, /open). Resolution: this key → $VISUAL → $EDITOR →
 # nano if installed → vi. The value may carry arguments (e.g. `code --wait`).
 # The editor takes the terminal under the /terminal gate, so these commands
 # work in interactive local sessions only.
@@ -262,6 +273,13 @@ api_key_env=
 #fanout_concurrency=4   # default 4; workers on one local server run one at a time
 #fanout_rounds=10
 #fanout_timeout=600     # seconds per task
+#fanout_adaptive=true   # use local success, time and cost history for auto
+#fanout_warm_workers=false  # preload modules on Unix; still one fresh child per job
+# Coding mode: trusted user config only. Runs at the root of an isolated
+# Git checkout, including generated code, NOT in a security sandbox.
+# Without a passing check the patch cannot be integrated.
+#fanout_check=python -m unittest tests.test_parser
+# Fleet verification is separate: set fleet_coding_check on the worker host.
 
 # --- Edge daemon and missions (Swarm Phase 1) ----------------------------------
 # Off by default: the shell keeps its classic in-process scheduler and never

@@ -209,7 +209,9 @@ def make_builtin_clients(
         ssh_remote.allow_prefixes(prefixes)
     # File tools (one client behind read_file/edit_file/write_file/grep/glob) and
     # web_fetch share local_shell's policy defaults and result budget.
+    from .code_intel import CodeIntelClient
     from .filetools import FILE_TOOL_NAMES, FileToolsClient
+    from .result_store import ResultStore
     from .webfetch import WebFetchClient
 
     files = FileToolsClient(permissions=perms, config=config)
@@ -244,6 +246,8 @@ def make_builtin_clients(
         "personal_items": PersonalItemsClient(),
         "delegate_task": DelegateTaskClient(),
         "fan_out": FanOutClient(),
+        "code_intel": CodeIntelClient(files),
+        "read_result": ResultStore(),
         "skill_manage": SkillManageClient(),
         "conch_introspect": ConchIntrospectClient(),
         "web_fetch": web,

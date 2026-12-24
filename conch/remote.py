@@ -251,7 +251,7 @@ REMOTE_EXCLUDED_TOOLS = {
     "ssh_remote", "fleet_delegate",
     # No way to review a diff over a channel. read_file and web_fetch stay:
     # their per-turn remote variants never prompt (see _remote_clients).
-    "edit_file", "write_file",
+    "edit_file", "write_file", "code_intel", "read_result",
     # Background processes belong to the hosting terminal session; remote
     # turns can neither start them nor watch or stop the host's.
     "process_output", "process_kill", "process_list",

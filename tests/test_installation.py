@@ -126,6 +126,18 @@ with recovery.locked(state), recovery.candidate(state, dest) as stage:
             installation._run([sys.executable, '-c', 'raise SystemExit("sensitive backend output")'], self.root, 'build')
         self.assertNotIn('sensitive backend output', str(failure.exception))
 
+    def test_venv_survives_removal_of_bootstrap_python_shim(self):
+        shim = self.root / 'python3'
+        shim.symlink_to(sys.executable)
+        staged = self.root / 'candidate'
+        # Use a real stdlib venv; stop at the package installation boundary.
+        with patch.object(sys, 'executable', str(shim)), self.assertRaisesRegex(
+                installation.InstallError, 'Installing the candidate package'):
+            installation._build(staged, None, 'unreachable', False, self.root, shutil.which('false') or '/bin/false')
+        shim.unlink()
+        self.assertEqual(installation._run([staged / 'bin/python', '-I', '-c', 'import sys;print(sys.prefix)'],
+                                           self.root, 'verify'), str(staged))
+
     def test_fresh_preflight_refuses_symlink_or_full_volume_before_writes(self):
         link = self.root / 'linked'
         link.symlink_to(self.target)

@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import os
+from collections import Counter
 from pathlib import Path
 import re
 import sqlite3
@@ -105,8 +106,9 @@ def route(task, arm, budget, row):
     start = time.monotonic()
     try:
         result = router.plan(task.prompt, [{'role': 'user', 'content': task.prompt}], None)
+        fallback = hosted and 'local (' in result.note
         row.update(role=result.role, effort=result.effort, route=result.note,
-                   fallback='local (' in result.note, role_correct=result.role == 'coding')
+                   fallback=fallback, role_correct=None if fallback else result.role == 'coding')
     finally:
         row['decision_seconds'] = round(time.monotonic() - start, 5)
         if hosted:
@@ -148,7 +150,8 @@ def attempt(args, task, arm, repeat):
     except ERRORS + (RoutingError,) as exc:
         row['reason'] = str(exc) if isinstance(exc, Failure) else type(exc).__name__
     row.update(elapsed_seconds=round(time.monotonic() - started, 3), calls=meter.calls,
-               tool_requests=meter.tool_requests, observed_models=sorted(meter.models), coding_usd=meter.cost)
+               tool_requests=meter.tool_requests, observed_models=sorted(meter.models),
+               coding_usd=meter.cost if meter.calls else 0)
     return row
 
 
@@ -159,13 +162,18 @@ def summarize(rows):
         if not selected:
             continue
         wins = sum(r['status'] == 'passed' for r in selected)
-        elapsed = sorted(r['elapsed_seconds'] for r in selected)
+        elapsed = sorted(r['elapsed_seconds'] for r in selected if r.get('calls'))
+        decisions = sorted(r['decision_seconds'] for r in selected if arm != 'manual' and 'decision_seconds' in r)
+        classified = [r['role_correct'] for r in selected if r.get('role_correct') is not None]
         costs = [r[k] for r in selected for k in ('coding_usd', 'decision_usd')]
         total = None if None in costs else round(math.fsum(costs), 10)
         result[arm] = dict(attempts=len(selected), passed=wins, errors=sum(r['status'] == 'error' for r in selected),
                            cost_usd=total, usd_per_success=round(total / wins, 8) if wins and total is not None else None,
-                           median_seconds=round(statistics.median(elapsed), 3), p95_seconds=elapsed[math.ceil(.95*len(elapsed))-1],
-                           correct_role=sum(r.get('role_correct', False) for r in selected) if arm != 'manual' else None,
+                           median_seconds=round(statistics.median(elapsed), 3) if elapsed else None,
+                           p95_seconds=elapsed[math.ceil(.95*len(elapsed))-1] if elapsed else None,
+                           median_decision_seconds=statistics.median(decisions) if decisions else None,
+                           classified=len(classified), correct_role=sum(classified) if classified else None,
+                           statuses=dict(Counter(r.get('reason', r['status']) for r in selected)),
                            fallback=sum(r.get('fallback', False) for r in selected),
                            primary=sum(r.get('model') == PRIMARY for r in selected))
     return result
@@ -206,6 +214,15 @@ def run(args, pool, tasks, report):
                 break
     if args.live:
         report['summary'] = summarize(rows)
+    else:
+        local = [r for r in rows if r['arm'] == 'local']
+        times = sorted(r['decision_seconds'] for r in local if 'decision_seconds' in r)
+        report['offline_plans'] = dict(
+            tasks=len(tasks), manual=sum(r['arm'] == 'manual' and r['status'] == 'planned' for r in rows),
+            correct_coding_role=sum(r.get('role_correct') is True for r in local),
+            median_local_seconds=statistics.median(times) if times else None,
+            p95_local_seconds=times[math.ceil(.95 * len(times))-1] if times else None,
+        )
     return int(any(r['status'] == 'error' for r in rows) or bool(report.get('stopped')))
 
 
@@ -247,7 +264,7 @@ def main():
         with concurrent.futures.ProcessPoolExecutor(args.jobs) as pool:
             status = run(args, pool, tasks[:1] if args.pilot else tasks, report)
     args.output.write_text(json.dumps(report, indent=2, allow_nan=False) + '\n')
-    print(json.dumps(report.get('summary', {})))
+    print(json.dumps(report.get('summary') or report.get('offline_plans', {})))
     return status
 
 

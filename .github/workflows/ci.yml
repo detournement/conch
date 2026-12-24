@@ -101,7 +101,9 @@ jobs:
           chown -R fixture:fixture /home/fixture/src
           su - fixture -c 'cd src && python3 tools/check_install.py'
           '@
-          $script.Replace("`r", "") | wsl -d Ubuntu-24.04 -u root -- bash -se
+          # PowerShell appends CRLF to a native pipe, even for an LF-only string.
+          [IO.File]::WriteAllText("$PWD/check-wsl.sh", $script.Replace("`r", ""))
+          wsl -d Ubuntu-24.04 -u root -- bash check-wsl.sh
           if ($LASTEXITCODE) { throw 'WSL2 install or recovery check failed' }
 
   package:

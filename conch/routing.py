@@ -30,6 +30,7 @@ ENGINES = {
     'jev': 'TypeSafe Jev · billable · sends up to 2,048 typed characters per task.',
     'openai': 'OpenAI Decisions · billable · sends up to 2,048 typed characters per task.',
 }
+_LINK = re.compile(r'https?://\S+', re.I)
 _ROLE_RULES = (
     ('review', re.compile(r'\b(review|audit|critique|inspect (?:this |the )?(?:diff|pr))\b', re.I)),
     ('documentation', re.compile(r'\b(docs?|document(?:ation)?|readme|changelog|release notes)\b', re.I)),
@@ -208,8 +209,10 @@ class Router:
         return not local_only_enabled(self.config) and session_choice(self.config).billing == 'api'
 
     def _classify(self, text, *, local_only=False):
-        role = next((name for name, pattern in _ROLE_RULES if pattern.search(text)), 'supervisor')
-        effort = classify_effort(text)
+        # Reference URLs aren't instructions (e.g. /docs/ in a coding request).
+        intent = _LINK.sub(' ', text)
+        role = next((name for name, pattern in _ROLE_RULES if pattern.search(intent)), 'supervisor')
+        effort = classify_effort(intent)
         if local_only or self.engine == 'local' or self.mode == 'private' or not self._cloud_allowed():
             return role, effort, 'local'
         if get_int(self.config, 'turn_token_budget') > 0:

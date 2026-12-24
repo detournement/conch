@@ -185,7 +185,9 @@ def _build(staged, target, spec, editable, home, uv):
         staged.chmod(0o700)
         _retarget(staged, target, staged)
     else:
-        command = [sys.executable, '-I', '-m', 'venv']
+        # Linux venv can link bin/python to the spelling used to invoke
+        # Python. A temporary PATH shim must not become a runtime dependency.
+        command = [Path(sys.executable).resolve(), '-I', '-m', 'venv']
         if uv:
             command.append('--without-pip')
         _run(command + [staged], home, 'Creating the candidate virtual environment')

@@ -51,6 +51,12 @@ class RoutingTests(unittest.TestCase):
         self.assertIsNone(self.plan())
         self.classify.assert_not_called()
 
+    def test_links_do_not_override_the_requested_role(self):
+        self.router.command('balanced local')
+        self.assertEqual(self.plan('Implement parsing using https://example.org/docs/review').role, 'coding')
+        self.assertEqual(self.plan('Document https://example.org/review/code').role, 'documentation')
+        self.classify.assert_not_called()
+
     def test_modes_preserve_primary_and_require_explicit_higher_rates(self):
         for mode, task, expected in [
             ('balanced', 'find the file', 'gpt-6-luna'), ('balanced', 'write code', 'gpt-6-sol'),

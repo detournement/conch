@@ -149,7 +149,9 @@ class DecisionTests(unittest.TestCase):
     def test_no_redirects_retries_or_error_text_leaks(self):
         for status in (307, 401, 429, 503):
             self.conn.reset_mock()
-            self.assert_failed(self.classify("openai", b"openai-test-value", status=status))
+            result = self.classify("openai", b"openai-test-value", status=status)
+            self.assert_failed(result)
+            self.assertIn(f"HTTP {status}", result.error)
             self.conn.request.assert_called_once()
             self.conn.close.assert_called_once()
         self.conn.reset_mock()

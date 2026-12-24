@@ -31,6 +31,14 @@ class BudgetTests(unittest.TestCase):
         with self.assertRaisesRegex(Failure, 'metering_stopped'):
             self.budget.admit()
 
+    def test_early_fallback_is_not_hosted_accuracy_or_completion_latency(self):
+        row = dict(arm='jev', decision_usd=.00001, coding_usd=0, calls=0, role_correct=None,
+                   fallback=True, status='error', reason='metering_stopped', elapsed_seconds=.02)
+        result = summarize([row])['jev']
+        self.assertEqual(result['classified'], 0)
+        self.assertIsNone(result['median_seconds'])
+        self.assertEqual(result['cost_usd'], .00001)
+
     def test_failed_requests_cannot_disappear_from_cost_per_success(self):
         row = dict(arm='local', elapsed_seconds=1, decision_usd=.001, coding_usd=.01)
         result = summarize([dict(row, status='passed'), dict(row, status='failed')])['local']

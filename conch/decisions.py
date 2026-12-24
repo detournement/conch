@@ -207,7 +207,7 @@ def classify(engine: str, text: str, config: dict) -> Decision:
             })
             with conn.getresponse() as response:
                 if response.status != 200:
-                    return Decision(error="classifier request rejected")
+                    return Decision(error=f"classifier request rejected (HTTP {response.status})")
                 raw = response.read(_MAX_RESPONSE + 1)
     except (OSError, http.client.HTTPException, ValueError):
         return Decision(error="classifier request failed")

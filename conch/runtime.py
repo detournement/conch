@@ -661,6 +661,7 @@ def auto_compact(
     *,
     force: bool = False,
     focus: str = "",
+    route=None,
 ) -> bool:
     """LLM-generated compaction: at ~70% of the context budget, replace older
     history with a single model-written summary, keeping the system prompt,
@@ -697,9 +698,14 @@ def auto_compact(
         return False
     # Compaction is a side task: run it on the weak model when configured
     # (plan 2.7) so the main model's KV cache and VRAM stay untouched.
-    summary_fn, summary_config = side_task_fn(config, raw_fn, config)
-    if summary_fn is None:
-        return False
+    if route is not None:
+        summary_config = route.compactor.apply(route.router.config)
+        if route.router.mode == "private":
+            summary_config["local_only"] = "true"
+    else:
+        summary_fn, summary_config = side_task_fn(config, raw_fn, config)
+        if summary_fn is None:
+            return False
     summary_provider = str(
         (summary_config or {}).get("provider", provider) or provider
     ).lower()
@@ -716,7 +722,8 @@ def auto_compact(
     ]
     try:
         checkpoint()
-        response = summary_fn(summary_config, summary_messages, None)
+        response = (route.compact(summary_config, summary_messages) if route is not None
+                    else summary_fn(summary_config, summary_messages, None))
     except Exception:
         return False
     if is_error_response(response):
@@ -2283,6 +2290,7 @@ def chat_turn(
     input_fn=None,
     steering_fn=None,
     evaluation=None,
+    route=None,
 ) -> tuple:
     """Returns (reply_text, usage_info) where usage_info is a dict with
     input_tokens, output_tokens, and model.
@@ -2418,7 +2426,7 @@ def chat_turn(
             if raw_fn is not None and estimate >= limit * AUTO_COMPACT_THRESHOLD:
                 try:
                     compacted = auto_compact(
-                        messages, send_tools, provider, config, raw_fn, force=True
+                        messages, send_tools, provider, config, raw_fn, force=True, route=route
                     )
                 except Exception:
                     compacted = False
@@ -2432,6 +2440,9 @@ def chat_turn(
                 if provider == "anthropic":
                     sanitize_anthropic_messages(messages)
         send_messages = normalize_messages_for_provider(messages, provider)
+        if (route is not None and route.system_prompt and send_messages
+                and send_messages[0].get("role") == "system"):
+            send_messages[0] = dict(send_messages[0], content=route.system_prompt)
 
         # Keep model-facing self-knowledge accurate after fallback and after a
         # local server reports its loaded context. This is request-scoped so
@@ -2589,7 +2600,9 @@ def chat_turn(
                 # by switching to another model on the same provider.
                 _structural = is_structural_error(err_detail)
                 current_model = config.get("chat_model", config.get("model", ""))
-                fallback_chain = get_fallback_chain(provider, current_model, config)
+                # Routed turns have a closed set of authorized endpoints. Never
+                # escape it or change model halfway through a tool transaction.
+                fallback_chain = [] if route is not None else get_fallback_chain(provider, current_model, config)
                 if _structural:
                     fallback_chain = [
                         (p, m, s) for p, m, s in fallback_chain if p != provider

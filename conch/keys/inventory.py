@@ -353,6 +353,15 @@ class InventoryBuilder:
                     label = f"custom endpoint {get_custom_base_url(config)} (active model {model})"
                 self.declare(key_env, provider, label, required=True,
                              extra={"provider": provider, "config": dict(config)})
+        # Optional even when configured: a missing decision key uses local
+        # classification. Never borrow the active model's api_key_env.
+        engine = config.get("routing_engine")
+        routing = config.get("routing_mode") in ("economy", "balanced", "performance", "custom")
+        if routing and engine == "openai":
+            self.declare("OPENAI_API_KEY", "openai", "OpenAI Decisions (routing)", required=False)
+        if ((routing and engine == "jev") or "TYPESAFE_API_KEY" in self.file_entries
+                or self.inherited.get("TYPESAFE_API_KEY")):
+            self.declare("TYPESAFE_API_KEY", "jev", "TypeSafe Jev (routing)", required=False)
         weak = str(config.get("weak_provider") or "").lower()
         if weak in PROVIDER_SERVICES and weak != provider:
             key_env = DEFAULT_API_KEY_ENVS.get(weak, "")

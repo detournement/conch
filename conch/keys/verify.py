@@ -373,6 +373,8 @@ def attach_verifiers(inventory: Inventory, timeout: float = DEFAULT_TIMEOUT) -> 
             return lambda t: verify_matrix(value, homeserver, t, name=name)
         if service == "llamaidx":
             return lambda t: verify_llamaidx(value, str(extra.get("url") or ""), t, name)
+        if service == "jev":
+            return lambda t: (SKIPPED, "Jev inference is billable; key presence only, access unverified")
         if service == "status":
             return lambda t: verify_format_only(
                 value, name, "status page ingest is write-only (no read probe)"

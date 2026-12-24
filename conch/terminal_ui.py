@@ -1160,6 +1160,8 @@ class TerminalUI:
             if self._busy and not self._show_activity():
                 mode += f" · Working {int(time.monotonic() - self._busy_started)}s"
             parts.append(mode)
+        if fields.get("routing"):
+            parts.append("Route: " + str(fields["routing"]))
         if fields.get("repo"):
             # Where the session is (🐙 owner/repo ⎇ branch #PR ✓) before
             # the model: the clip drops the title and tool count first.

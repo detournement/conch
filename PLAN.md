@@ -23,7 +23,7 @@ one model do not establish a general advantage.
 | 5. Providers | Native OpenAI Responses alongside Chat Completions; automatic capability discovery and verified tool support. | Raw, streamed, multi-turn tool calls work. Discovered ≠ verified. Protect credentials and local-only sessions; no silent billing changes. |
 | 6. Verification | Select affected tests after edits, run them in isolation and use failures for bounded repair attempts. | Report exact commands, outcomes and limits. Distinguish failed, skipped and unverified work. Never claim success on missing checks. |
 
-### Next decision: measure 1.1 before changing routing
+### Next decision: measure 1.1 before promoting routing
 
 1. Repeat the two baseline tasks with the v1.1.0 release archive, the same
    model, tools and budgets, keeping the original run intact. Report denied
@@ -41,12 +41,94 @@ one model do not establish a general advantage.
    valid credentials before promoting models. Keep routing opt-in until
    measured gains hold without permission violations or false passes.
 
+### 1.2 — Model intelligence (unreleased)
+
+Interactive `/routing` is opt-in. Manual selection stays the default.
+[Modes and configuration](README.md#intelligent-routing-unreleased-opt-in)
+cover private, economy, balanced, performance and custom profiles, the six
+roles, named registry endpoints, native providers, cached metadata, failure
+cooldowns and verified outcome counters. Local rules or an explicitly chosen
+Jev or OpenAI classifier determine role and effort; Conch authorizes routes.
+
+Before release, compare manual, local and separately authorized hosted
+classification on the same held-out tasks. Record role accuracy, verified
+completion, latency, total cost including decisions and errors, and the
+fraction of turns pinned or downgraded. Require zero unauthorized routes,
+credential disclosures or permission changes. No measured advantage or
+live classifier entitlement is implied by the offline protocol tests.
+
+### Install and upgrade reliability — release gate for 1.2
+
+**Target: 100% recoverable installs and upgrades in the supported matrix.**
+A network outage, revoked key or provider shutdown can prevent inference.
+The guarantee to test is narrower: never destroy a working install, silently
+change billing or lose credentials, and never call an unverified route ready.
+This is a release criterion, not a guarantee about published installers.
+The checkout installer and self-updater share preflight, staged activation
+and standalone recovery. `tools/check_install.py` exercises real installs
+in a disposable home. `--matrix` adds editable upgrades from 1.0.9 and 1.1.0
+and `uv tool` / `pipx` recovery. Keep the gate open pending the separately
+hosted bootstrap, native WSL2, live daemon and conversation continuity,
+and published matrix results.
+
+1. **One read-only preflight.** Have the website installer, checkout
+   `install.sh`, `conch update --check` and `/update` use the same inventory
+   from `conch/keys/identity.py`, `conch/launchers.py` and `conch/update.py`.
+   Show the selected executable, interpreter, install owner, provenance,
+   current and target revision, effective config directory and daemon version.
+   Detect stale aliases, multiple installs, unsafe symlinks, insufficient
+   space, locked files and unsupported Python before writing anything.
+   Refuse ambiguous ownership; never rewrite an unrelated checkout or profile.
+2. **Separate software health from access.** Reuse `conch setup --check`,
+   `conch keys required`, `conch keys check` and seat-specific `conch auth
+   status`. Report **installed**, **authenticated**, **model entitled** and
+   **native tools verified** independently. A valid login is not a model
+   probe. Check primary, fallback, side-task, worker and optional routing
+   credentials separately. A missing Jev key must not block manual chat.
+   Distinguish missing/invalid key, expired seat, wrong account or region,
+   model retirement, no tool support, quota, rate limit, offline and timeout.
+   No paid probes in the installer without consent. No automatic cloud,
+   seat-to-API or provider switch. Local-only checks stay local.
+3. **Preserve identity and secrets.** Before and after, compare effective
+   variable names, sources and redacted fingerprints, never values. Preserve
+   XDG paths, managed `env.manifest.json` precedence over stale exports,
+   process precedence for hand-written entries, custom `api_key_env`, model
+   pins, endpoints, MCP references and local-only policy. Upgrades must not
+   rewrite key files or read native CLI tokens. For explicit key repairs,
+   verify before replacing, use private atomic writes, and prove the shell,
+   `conch-ask` and daemon agree after reload. Never put secrets in argv,
+   logs, crash reports, support bundles, backups of shell output or CI.
+4. **Stage, verify, activate.** Resolve moving refs once. Verify artifact
+   integrity against trusted release metadata, install in a separate
+   versioned environment and run both entrypoints, imports and dependency
+   checks from outside the checkout. Preserve the existing `uv`, `pipx`
+   or venv owner. Lock concurrent upgrades; switch launchers only after
+   checks pass. Preserve dirty checkout changes, untracked files and
+   recovery stashes. Test migrations on a private copy before activation.
+   An offline provider is not a corrupt package.
+5. **Recover without a working new binary.** Keep the previous environment
+   and a private non-secret transaction journal. On interruption, resume
+   or roll back idempotently, including launcher and schema changes. Ship
+   a standalone rollback path and print its absolute command. Verify the
+   actual PATH winner in a fresh shell and reopen the same conversation.
+   On a first install with no credentials, keep setup usable; interactive
+   repair offers native login or hidden key entry. Headless runs never
+   prompt and return stable reason codes plus a specific repair command.
+6. **Gate every release.** In disposable homes test macOS arm64, Linux
+   x86_64/arm64 and WSL2, supported Python versions, bash/zsh/fish, TTY and
+   pipes. Cover clean install, repeated install, previous two releases →
+   candidate, pinned vs moving refs, checkout divergence, upgrade while the
+   daemon runs, rollback and retry. Inject interrupted download, corrupt
+   wheel, full disk, permission denial, concurrent upgrade, lost network,
+   stale/rotated credentials, 401/403/404/429/5xx and revoked seat. Use
+   synthetic canaries and local provider fixtures in CI; real-provider
+   smoke checks are separately authorized and redacted. Require zero secret
+   leaks, zero unexpected credential or route changes, correct auth verdicts,
+   and a usable previous version after **every** failed upgrade. Publish
+   matrix results and explicit skips; don’t promote `edge` on a gap.
+
 ### Subsequent milestones
 
-- **1.2 — Model intelligence.** Multiple named endpoints and native providers,
-  automatic metadata refresh, health and cooldowns. Assign supervisor, coding,
-  exploration, review, documentation and compaction roles. Offer private,
-  economy, balanced, performance and custom routing based on verified outcomes.
 - **1.3 — Agent teams.** Persistent specialists, typed results, direct
   messaging, live steering, pause/reassign/resume and independent review.
   Let dependent jobs consume explicit patch snapshots, recover after restart,

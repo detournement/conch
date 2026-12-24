@@ -159,6 +159,17 @@ class TestInventory(KeysCase):
         self.assertIn("MCP_ATLASSIAN_TOKEN", names)
         self.assertNotIn("OPENROUTER_API_KEY", names)
 
+    def test_routing_key_is_optional_and_never_verified_by_paid_inference(self):
+        self.write_config("provider = openrouter\nrouting_mode = balanced\nrouting_engine = jev\n")
+        self.write_env(f"OPENROUTER_API_KEY={GOOD_OR}\nTYPESAFE_API_KEY=test-only-jev\n")
+        code, data = self.run_json(["check"])
+        self.assertEqual(code, 0, data["problems"])
+        row = self.row(data, "TYPESAFE_API_KEY")
+        self.assertFalse(row["required"])
+        self.assertEqual(row["status"], "skipped")
+        self.assertIn("unverified", row["detail"])
+        self.assertNotIn("test-only-jev", str(data))
+
     def test_identity_line_first(self):
         code, text = self.run_keys(["list"])
         self.assertTrue(text.splitlines()[0].startswith("conch t (abc1234) from /x — install: checkout"), text)
@@ -318,6 +329,20 @@ class TestCheckClassification(KeysCase):
 
 
 class TestSetImportRotate(KeysCase):
+    def test_offline_replacement_keeps_working_credentials(self):
+        self.write_env(f"OPENROUTER_API_KEY={GOOD_OR}\n")
+        original = self.env_path.read_bytes()
+        offline = {"CONCH_OPENROUTER_API_BASE": closed_port_url() + "/v1"}
+        code, text = self.run_keys(["set", "OPENROUTER_API_KEY", "--stdin"], offline, stdin=STALE_OR + "\n")
+        self.assertEqual(code, 1)
+        self.assertIn("not saved", text)
+        self.assertNotIn(STALE_OR, text)
+        code, text = self.run_keys(["import", "OPENROUTER_API_KEY", "--yes"],
+                                   dict(offline, OPENROUTER_API_KEY=STALE_OR))
+        self.assertEqual(code, 1)
+        self.assertNotIn(STALE_OR, text)
+        self.assertEqual(self.env_path.read_bytes(), original)
+
     def test_set_refuses_rejected_then_saves_verified(self):
         code, text = self.run_keys(["set", "OPENROUTER_API_KEY", "--stdin"], stdin=STALE_OR + "\n")
         self.assertEqual(code, 1)

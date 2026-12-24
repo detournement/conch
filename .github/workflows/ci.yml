@@ -39,6 +39,71 @@ jobs:
       - name: Check entrypoint syntax
         run: sh -n docker-entrypoint.sh
 
+  install-recovery:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install shell fixtures
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            command -v fish || brew install fish
+          else
+            sudo apt-get update -qq
+            sudo apt-get install -y zsh fish
+          fi
+      - name: Prepare package managers and historical release fixtures
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          git fetch --no-tags origin refs/tags/v1.0.9:refs/tags/v1.0.9 refs/tags/v1.1.0:refs/tags/v1.1.0
+          python -m pip install uv pipx
+      - name: Verify real install and standalone rollback in an isolated home
+        run: |
+          if [ "${{ matrix.os }}" = ubuntu-22.04 ]; then
+            python tools/check_install.py --matrix
+          else
+            python tools/check_install.py
+          fi
+
+  wsl2-recovery:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run the Linux install matrix on a real WSL2 kernel
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          wsl --set-default-version 2
+          if ($LASTEXITCODE) { throw 'Cannot select WSL2' }
+          wsl --install --web-download --no-launch -d Ubuntu-24.04
+          if ($LASTEXITCODE) { throw 'WSL2 distribution installation failed' }
+          git archive -o source.tar HEAD conch bin shell install.sh pyproject.toml README.md LICENSE CHANGELOG.md MANIFEST.in tools/check_install.py
+          if ($LASTEXITCODE) { throw 'Cannot archive candidate' }
+          $script = @'
+          set -eu
+          uname -a
+          uname -r | grep -qi 'microsoft.*WSL2'
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq git python3-venv zsh fish
+          useradd -m fixture
+          mkdir -p /home/fixture/src
+          tar -xf source.tar -C /home/fixture/src
+          chown -R fixture:fixture /home/fixture/src
+          su - fixture -c 'cd src && python3 tools/check_install.py'
+          '@
+          $script.Replace("`r", "") | wsl -d Ubuntu-24.04 -u root -- bash -se
+          if ($LASTEXITCODE) { throw 'WSL2 install or recovery check failed' }
+
   package:
     runs-on: ubuntu-latest
     steps:

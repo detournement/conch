@@ -96,7 +96,11 @@ def install_source_record() -> Dict[str, str]:
     state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "conch"
     record: Dict[str, str] = {}
     try:
-        for line in (state / "install-source").read_text().splitlines():
+        # Staged self-updates carry provenance with the environment, so an
+        # atomic rollback also restores the previous source and checksum.
+        local = Path(sys.prefix) / "conch-install-source"
+        path = local if sys.prefix != sys.base_prefix and local.is_file() else state / "install-source"
+        for line in path.read_text().splitlines():
             if "=" in line:
                 key, value = line.split("=", 1)
                 record[key.strip()] = value.strip()

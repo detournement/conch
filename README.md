@@ -182,6 +182,78 @@ cost when available. The [baseline](tools/benchmark-baseline.json) measures
 the **released** Conch in the image, not the uncommitted working tree.
 Two focused tasks are a reproducibility check, not a leaderboard.
 
+### Intelligent routing (unreleased, opt-in)
+
+**Manual selection stays the default.** In interactive chat, `/routing` opens
+a mode picker, then a classifier picker if your primary uses metered API
+billing. Escape cancels. Try `/routing balanced` first: it classifies locally,
+without a second inference call. Local **classification** does not make a cloud
+chat model private.
+
+| Command | What changes for this session |
+| --- | --- |
+| `/routing private` | Local classifier and local/LAN inference only. Select a local Ollama or custom primary first. |
+| `/routing economy` | Prefer light models for routine work and lower estimated cost within the tier. |
+| `/routing balanced` | Match light, standard or heavy work to the corresponding model tier. |
+| `/routing performance` | Prefer the highest eligible tier, even for simple tasks. |
+| `/routing custom` | Use your role assignments; otherwise keep the primary. |
+| `/routing status` | Show mode, classifier and the last decision or fallback reason. |
+| `/routing off` | Return to manual selection. A successful `/model` or `/provider` switch also does this. |
+
+Conch prints the role, effort and selected model before sending the task.
+A route lasts through the tool rounds of one turn. It doesn't change your
+default, grant tool access or change approval rules. A failed route cools
+down for 60 seconds; Conch won't replay the task on a different backend.
+Retries, command templates and histories containing images use the primary.
+One-shots, pipes, `conch-ask`, workers and evaluations don't use this router.
+
+**Optional paid classification.** `/routing balanced jev` uses
+[TypeSafe Jev](https://docs.typesafe.ai/models) (`jev-1.16.0`);
+`/routing balanced openai` uses [OpenAI Decisions](https://developers.openai.com/api/docs/guides/decisions)
+(`gpt-6-luna`). Set the corresponding `TYPESAFE_API_KEY` or `OPENAI_API_KEY`
+with `conch keys set NAME` using the hidden prompt. These are separate from
+a custom chat key or a native seat login. `conch keys check` does not run
+paid Jev inference. A present key is not proof of entitlement.
+
+A remote classifier receives up to 2,048 characters of your typed request,
+**not** saved history, expanded files, shell output, images or tool results.
+Don't type secrets: detection is best-effort. The selected **chat model**
+receives the normal conversation, including context. Only enable providers
+you trust with that history. Private, local-only, seat and token-budgeted
+turns don't call a remote classifier. With no useful choice, a missing key,
+a detected credential, failed request or confidence below 70%, Conch uses
+local rules, not a second paid service. Reported classifier usage counts
+toward session costs, not as another chat turn.
+
+To opt in at startup, use your **user config**, not a project `.conchrc`:
+
+```ini
+routing_mode=balanced
+routing_engine=local
+routing_models=openai/gpt-6-luna,openai/gpt-6-sol
+routing_roles=exploration=openai/gpt-6-luna,coding=openai/gpt-6-sol,compaction=openai/gpt-6-luna
+```
+
+- With no `routing_models`, alternatives stay on the primary provider.
+  Implicit priced alternatives cannot exceed either primary token rate.
+  Listing `provider/model` or `llamaidx/box/model` explicitly can authorize
+  another endpoint **or higher rates**. The primary stays eligible. Local
+  sessions cannot upgrade to paid inference, nor can seats switch to API
+  billing. The profile isn't a dollar cap.
+- Eligibility uses catalog tool checks, local server capabilities or
+  cached route checks, not just model names. Local and registry metadata
+  refresh on demand after 30 seconds. Availability for your account can
+  still differ. Use `/model` to check or pin an individual model.
+- `routing_roles` accepts `supervisor`, `coding`, `exploration`, `review`,
+  `documentation` and `compaction`. Assignments take precedence in every
+  enabled mode, but cannot add a route. Unavailable assignments fall back
+  to the primary; automatic compaction defaults to the active turn model.
+- Tiers are estimates from seat aliases, price bands and model names, not
+  quality scores. After three observed test results for a role and effort,
+  verified outcomes can break ties within a tier. Only aggregate counts,
+  elapsed time and cost keyed by a model/endpoint hash are retained for this.
+  Private routing limits inference; it isn't a network sandbox for tools.
+
 ### Model evaluations
 
 `/eval` opens a **selection-only** model picker: Enter chooses the evaluation
@@ -1005,27 +1077,35 @@ stay quiet; no packages or checkout files change until you request an update.
 One-shot commands and non-interactive sessions do not run the background check.
 
 ```bash
-conch update --check   # preview; fetches a checkout's upstream without changing local work
-conch update           # fast-forward, or merge divergent checkout history
-conch update --rebase  # explicitly rebase local commits instead
+conch update --check     # inspect this install and access; look up upstream without fetching
+conch update             # fast-forward, or merge divergent checkout history
+conch update --rebase    # explicitly rebase local commits instead
+conch update --rollback  # restore the previous installation without downloading
 ```
 
 The updater targets the Conch installation you ran, not the repository in your
 current directory. A source checkout follows its existing branch/upstream,
 preserves staged, unstaged, and untracked work, and refreshes its editable
 installation and dependencies. Detached HEAD, unfinished Git operations, and
-unsafe file collisions are refused. Failed integration is aborted; if restoring
-local work conflicts, its recovery stash is retained with instructions.
-It never force-pushes or discards local commits.
-Editable installs use a PEP 660-capable installer: old pip (before 21.3) is
-upgraded in the same isolated/user environment, or `uv` is used. System pip
-is never automatically upgraded. Successful updates reconcile startup
-launcher selection; unrelated environments and checkouts are not deleted.
+unsafe file collisions are refused. Git integration runs in a temporary
+worktree. A failed install rolls back the checkout; recovery stops rather
+than overwriting later edits. No push is performed.
 
-Managed/package installations reinstall from their recorded Git or download
-source in the same Python environment, not from a potentially older PyPI
-release. `--check` only reports the proposed package update. Missing or
-ambiguous provenance fails with repair guidance.
+The checkout installer and self-updater stage a separate environment, check
+dependencies, imports and both command versions, then swap it into place.
+They require a user-owned virtual environment and a filesystem supporting
+atomic directory exchange on macOS or Linux. Shared Python, `--user` and
+custom-prefix installs need their original installer. Official `edge` and
+`main` archives resolve to a commit; official release downloads require
+the published SHA-256. The separate website bootstrap and commands run
+directly through package managers do not provide these rollback guarantees.
+
+**If the new command won't start**, run the absolute `python3 -I .../rollback.py`
+command printed before activation. It uses only Python's standard library
+and, for a checkout, Git. Use the environment rollback command for a paired
+update; use the checkout-only command if interrupted before environment
+activation. Keep the recovery directory until the new install is working.
+Rerunning recovery is safe. Restart any running Conch processes afterward.
 
 Inside chat, `/update` takes the same options. `/update --check` and
 `/update --help` keep chat open; an actual update saves the conversation,
@@ -1037,23 +1117,27 @@ other running Conch processes and services must also be restarted.
 ```bash
 git clone https://github.com/detournement/conch.git
 cd conch
+./install.sh --check  # optional read-only preflight
 ./install.sh
 ```
 
-The source installer creates or updates `.venv`, installs Conch and its terminal
-dependencies there, and wires the repository's shell integration. The source
-`bin/conch` and `bin/conch-chat` launchers use that environment when present,
-without requiring shell activation or modifying system Python.
-Existing credentials/configuration are preserved. Installation verifies the
-configured model and offers the same setup below if access fails; API keys are
-optional. The venv's Python is not added to your global PATH. This is the
-developer path; the website one-liner is the end-user path.
+The source installer creates or updates `.venv`, installs dependencies and
+wires the shell integration. `bin/conch`, `bin/conch-ask` and `bin/conch-chat`
+use that environment without adding its Python to your global PATH. The
+installer lists credential sources without showing values, sourcing `.env`,
+logging into providers or running inference. Missing access does not block
+installation. Existing keys, endpoints and model selections are preserved.
 
 ### Provider setup and first launch
 
 Run `conch setup` to verify or repair your primary provider, or
-`conch setup --check` for verification without prompts or file changes.
-The installer and an unconfigured interactive launch offer **Claude seats**
+`conch setup --check` for a non-generating metadata check. Exit 0 means
+the native login, model listing or local metadata check succeeded, not
+that the model will accept a request. Exit 69 means the check failed or
+was disabled. `conch setup --check --probe` explicitly requests a live
+native tool call **which may incur charges**. Neither check chooses a fallback.
+
+Interactive setup and an unconfigured interactive launch offer **Claude seats**
 and **ChatGPT seats** before API-key providers, showing native sign-in state.
 Enter defaults to a signed-in seat, then an installed seat, then Claude.
 After verifying one subscription, you can connect the other and choose which
@@ -2296,6 +2380,8 @@ network sandbox for tools you explicitly enable or approve.
 | `editor` | `$VISUAL`, `$EDITOR`, nano, vi | Editor for `/edit` and `/notes` |
 | `turn_token_budget` | off | Per-turn cap; exhaustion produces a progress summary |
 | `weak_model`, `weak_provider` | unset | Small model for summaries, compaction, and mission reviews |
+| `routing_mode`, `routing_engine` | `off`, `local` | [Interactive routing](#intelligent-routing-unreleased-opt-in); `CONCH_ROUTING_MODE`, `CONCH_ROUTING_ENGINE` |
+| `routing_models`, `routing_roles` | unset | Allowed alternatives and role assignments; `CONCH_ROUTING_MODELS`, `CONCH_ROUTING_ROLES` |
 | `session_summary_min_turns` | `3` | User turns before a session is summarized into memory (tool use also qualifies); `0` disables |
 | `subagent_model`, `subagent_rounds` | parent, `10` | Defaults for delegated subtasks |
 | `fanout_model` | `subagent_model`, else session model | Fan-out worker model: a model, `provider/model`, or `auto`; `/fanout default` clears it |

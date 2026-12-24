@@ -9,6 +9,22 @@ Releases before 0.6.0 predate this changelog.
 
 ## [Unreleased]
 
+### Added
+
+- Read-only install preflight, staged self-updates, `conch update --rollback`
+  and a standalone recovery command for broken launchers. Checkout updates
+  preserve local work and stop on conflicting later edits.
+- `conch setup --check` now checks login or model metadata without generation.
+  Use `--check --probe` for a potentially billable native tool check. Failed
+  credential verification no longer silently replaces a saved key.
+
+- Opt-in `/routing` for interactive chat. Choose private, economy, balanced,
+  performance or custom, with local classification by default and optional
+  TypeSafe Jev or OpenAI Decisions. Inspect the last decision with
+  `/routing status`; `/routing off` returns to manual selection.
+- Per-role model assignments, scoped endpoint discovery, failure cooldowns
+  and same-tier selection informed by observed test outcomes.
+
 ## [1.1.0] - 2026-12-24
 
 ### Added

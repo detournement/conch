@@ -547,14 +547,149 @@ class TestSetupCommand(OnboardingCase):
             result = modelcheck.probe_model("openai", "gpt-4o-mini", config_mod.load_config())
         self.assertEqual(result.status, modelcheck.MISCONFIGURED)
 
+    def endpoint(self):
+        from tests.modelcheck_stubs import StubEndpoint
+
+        server = StubEndpoint(models=("gpt-4o-mini",)).start()
+        self.addCleanup(server.stop)
+        os.environ["CONCH_OPENAI_API_BASE"] = server.v1
+        return server
+
     def test_check_reports_invalid_primary_even_if_an_alternative_could_work(self):
         self.existing()
-        bad = modelcheck.ProbeResult("openai", "gpt-4o-mini", modelcheck.AUTH_FAILED)
-        with patch("conch.onboarding.probe_model", return_value=bad) as probe, \
-                patch("conch.modelcheck.discover_alternatives", side_effect=AssertionError("no discovery")), \
+        config_mod.set_config_values({"fallback_models": "codex/default"})
+        server = self.endpoint()
+        server.require_token = "different-credential"
+        with patch("conch.modelcheck.discover_alternatives", side_effect=AssertionError("no discovery")), \
                 patch("builtins.input", side_effect=AssertionError("no prompts")):
             self.assertEqual(onboarding.main(["--check"]), 69)
-        probe.assert_called_once()
+        self.assertEqual(server.requests, [("GET", "/v1/models")])
+        self.assertIn("conch keys set OPENAI_API_KEY", self.error.getvalue())
+        self.assertIn("Authenticated: no", self.output.getvalue())
+
+    def test_metadata_listing_does_not_attest_login_or_entitlement_or_run_tools(self):
+        self.existing()
+        server = self.endpoint()
+        config_mod.set_config_values({"routing_mode": "balanced", "routing_engine": "jev"})
+        before = self.snapshot()
+        self.assertEqual(onboarding.main(["--check"]), 0)
+        self.assertEqual(server.requests, [("GET", "/v1/models")])
+        self.assertEqual(self.snapshot(), before)
+        for marker in ("Authenticated: unverified", "Model entitled: unverified (listed only)",
+                       "Native tools verified: no", "--probe"):
+            self.assertIn(marker, self.output.getvalue())
+
+    def test_custom_metadata_honors_named_key_without_conformance_or_login(self):
+        server = self.endpoint()
+        server.require_token = "custom-secret"
+        config_mod.set_config_values({"provider": "custom", "custom_model": "gpt-4o-mini",
+                                      "custom_base_url": server.v1, "api_key_env": "PRIVATE_SERVER"})
+        self.assertEqual(onboarding.main(["--check"]), 69)
+        self.assertEqual(server.requests, [])
+        self.assertIn("conch keys set PRIVATE_SERVER", self.error.getvalue())
+        config_mod.set_env_values({"PRIVATE_SERVER": "custom-secret"})
+        os.environ["PRIVATE_SERVER"] = "stale-export"
+        before = self.snapshot()
+        self.assertEqual(onboarding.main(["--check"]), 0)
+        self.assertEqual(server.requests, [("GET", "/v1/models")])
+        self.assertEqual(self.snapshot(), before)
+        self.assertNotIn("custom-secret", self.output.getvalue() + self.error.getvalue())
+
+    def test_unlisted_alias_does_not_silently_trigger_completion(self):
+        self.existing()
+        server = self.endpoint()
+        server.models.clear()
+        self.assertEqual(onboarding.main(["--check"]), 69)
+        self.assertIn("model_not_found", self.error.getvalue())
+        self.assertEqual(server.requests, [("GET", "/v1/models")])
+
+    def test_only_explicit_probe_requests_a_native_tool_call_and_requires_exact_proof(self):
+        self.existing()
+        server = self.endpoint()
+        before = self.snapshot()
+        call = {"type": "function", "function": {"name": "conch_probe", "arguments": "{}"}}
+        server.force_status = (200, {"choices": [{"message": {"tool_calls": [call]}}]})
+        self.assertEqual(onboarding.main(["--check", "--probe"]), 69)
+        self.assertIn("conformance_failed", self.error.getvalue())
+        self.assertIn("Native tools verified: no", self.output.getvalue())
+        call["function"]["arguments"] = '{"token":"conch-ok"}'
+        self.assertEqual(onboarding.main(["--check", "--probe"]), 0)
+        for label in ("Authenticated", "Model entitled", "Native tools verified"):
+            self.assertIn(f"{label}: yes", self.output.getvalue())
+        self.assertEqual(server.requests, [("POST", "/v1/chat/completions")] * 2)
+        self.assertEqual(before, self.snapshot())
+
+    def test_metadata_http_failures_are_classified_without_provider_output(self):
+        self.existing()
+        server = self.endpoint()
+        for code, kind, message in ((401, "auth_failed", "invalid key"), (403, "forbidden", "region"),
+                                    (404, "model_not_found", "retired"), (429, "quota", "insufficient_quota"),
+                                    (429, "rate_limited", "too many requests"), (503, "server_error", "down")):
+            with self.subTest(code=code, kind=kind):
+                self.error.seek(0)
+                self.error.truncate()
+                server.force_status = (code, {"error": {"message": f"{message} RAW-BODY old-openai-secret"}})
+                self.assertEqual(onboarding.main(["--check"]), 69)
+                self.assertIn(kind, self.error.getvalue())
+                output = self.output.getvalue() + self.error.getvalue()
+                self.assertNotIn("RAW-BODY", output)
+                self.assertNotIn("old-openai-secret", output)
+        self.assertEqual(server.paths("POST"), [])
+
+    def test_unreachable_and_timeout_are_distinct(self):
+        self.existing()
+        self.endpoint()
+        for exception, reason in ((TimeoutError("private"), "timeout"), (ConnectionRefusedError("private"), "unreachable")):
+            with self.subTest(reason=reason), patch("urllib.request.OpenerDirector.open", side_effect=exception):
+                self.assertEqual(onboarding.main(["--check"]), 69)
+                self.assertIn(reason, self.error.getvalue())
+                self.assertNotIn("private", self.error.getvalue())
+
+    def test_seat_login_is_not_model_or_native_tool_proof(self):
+        config_mod.set_config_values({"provider": "codex"})
+        with patch("conch.auth.cli_installed", return_value=True), \
+                patch("conch.seats.complete", side_effect=AssertionError("no inference")), \
+                patch("conch.seats.status", side_effect=[(True, "secret"), (False, "expired secret")]):
+            self.assertEqual(onboarding.main(["--check"]), 0)
+            self.assertIn("Authenticated: yes (native login only)", self.output.getvalue())
+            self.assertIn("Model entitled: unverified", self.output.getvalue())
+            self.assertIn("Native tools verified: no", self.output.getvalue())
+            self.assertEqual(onboarding.main(["--check"]), 69)
+            self.assertIn("conch auth login codex", self.error.getvalue())
+        self.assertNotIn("secret", self.output.getvalue() + self.error.getvalue())
+
+    def test_explicit_seat_probe_needs_structured_call_not_just_login(self):
+        config_mod.set_config_values({"provider": "codex"})
+        with patch("conch.auth.cli_installed", return_value=True), \
+                patch("conch.seats.status", return_value=(True, "signed in")), \
+                patch("conch.seats.complete", return_value={"content": "looks good"}) as complete:
+            self.assertEqual(onboarding.main(["--check", "--probe"]), 69)
+            self.assertIn("Authenticated: yes (native login)", self.output.getvalue())
+            self.assertIn("Native tools verified: no", self.output.getvalue())
+            complete.return_value = {"tool_calls": [{"function": {
+                "name": "conch_probe", "arguments": '{"ok":true}',
+            }}]}
+            self.assertEqual(onboarding.main(["--check", "--probe"]), 0)
+            self.assertIn("Native tools verified: yes", self.output.getvalue())
+
+    def test_ollama_metadata_is_not_a_native_call_or_permission_to_use_remote_models(self):
+        server = self.endpoint()
+        config_mod.set_config_values({"provider": "ollama", "model": "local",
+                                      "ollama_base_url": server.url})
+        server.force_status = (200, {"capabilities": ["tools"]})
+        self.assertEqual(onboarding.main(["--check"]), 0)
+        self.assertIn("Native tools verified: no (advertised only)", self.output.getvalue())
+        server.force_status = (200, {"capabilities": ["tools"], "remote_model": "external"})
+        self.assertEqual(onboarding.main(["--check", "--probe"]), 69)
+        self.assertEqual(server.paths(), ["/api/show", "/api/show"])
+
+    def test_local_only_prevents_external_custom_and_cloud_ollama_checks(self):
+        with patch("urllib.request.OpenerDirector.open", side_effect=AssertionError("no external request")):
+            for provider, model in (("custom", "pinned"), ("ollama", "pinned:cloud")):
+                config_mod.set_config_values({"provider": provider, "model": model,
+                                              "custom_base_url": "https://untrusted.example/v1"})
+                self.assertEqual(onboarding.main(["--check", "--probe"]), 69)
+                self.assertIn("local_only", self.error.getvalue())
 
     def test_non_tty_invalid_primary_fails_without_recovery(self):
         bad = modelcheck.ProbeResult("openai", "gpt-4o-mini", modelcheck.AUTH_FAILED)

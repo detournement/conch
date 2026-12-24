@@ -158,6 +158,21 @@ api_key_env=
 # the registry; cloud entries need their key and respect local_only.
 #fallback_models=ollama/qwen2.5:7b, anthropic/claude-sonnet-5
 
+# Interactive /routing only. Default off; manual /model selection turns it off.
+# Modes: off, private (local primary only), economy, balanced, performance, custom.
+# Engines: local (no extra request), jev (TYPESAFE_API_KEY), openai (OPENAI_API_KEY).
+# Cloud engines bill separately and receive up to 2,048 typed characters per task.
+# Set credentials with conch keys set NAME, never here. This is user config only.
+#routing_mode=off
+#routing_engine=local
+# The primary is always included unless unavailable. Without an explicit list,
+# consider same-provider alternatives only. Listing other routes (including
+# llamaidx/box/model) can send full chat context there and allow higher rates.
+#routing_models=openai/gpt-6-luna,openai/gpt-6-sol
+# Roles: supervisor, coding, exploration, review, documentation, compaction.
+# A role does not authorize a new model. Separate assignments with commas.
+#routing_roles=exploration=openai/gpt-6-luna,coding=openai/gpt-6-sol,compaction=openai/gpt-6-luna
+
 # --- Behavior ----------------------------------------------------------------
 # Auto-execute shell commands without confirmation (a startup notice is shown
 # when this is enabled here). Off by default.

@@ -79,6 +79,10 @@ ENV_CONFIG_KEYS = {
     "CONCH_SESSION_SUMMARY_MIN_TURNS": "session_summary_min_turns",
     "CONCH_MODEL_CHECK": "model_check",
     "CONCH_MODEL_DISCOVERY": "model_discovery",
+    "CONCH_ROUTING_MODE": "routing_mode",
+    "CONCH_ROUTING_ENGINE": "routing_engine",
+    "CONCH_ROUTING_MODELS": "routing_models",
+    "CONCH_ROUTING_ROLES": "routing_roles",
     "CONCH_OPENAI_API": "openai_api",
     "CONCH_AUTO_VERIFY": "auto_verify",
     "CONCH_VERIFY_IMAGE": "verify_image",
@@ -399,8 +403,9 @@ def _write_private_file(path: Path, text: Union[str, bytes], *,
     writing, and its final permissions are installed before replacement.
     """
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    import tempfile
+
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb" if isinstance(text, bytes) else "w") as handle:
             handle.write(text)
@@ -430,9 +435,11 @@ def set_config_values(updates: Dict[str, str], header: str = "") -> str:
     preserved. Returns the config path.
     """
     path = Path(get_config_path())
+    if path.is_symlink():
+        raise OSError("Refusing to replace a symlinked Conch config")
     try:
         lines = path.read_text().splitlines()
-    except OSError:
+    except FileNotFoundError:
         lines = [header.rstrip()] if header else []
     remaining = dict(updates)
     output = []
@@ -488,9 +495,14 @@ def set_env_values(updates: Dict[str, str], *, set_by: str = "conch keys",
     never logs them.
     """
     path = Path(get_env_file_path())
+    manifest = Path(get_env_manifest_path())
+    if path.is_symlink() or manifest.is_symlink() or path.parent.is_symlink():
+        raise OSError("Refusing to replace linked credential files")
+    if any(not key or "=" in key or any(c in key + value for c in "\r\n\0") for key, value in updates.items()):
+        raise ValueError("Invalid environment variable name or multiline credential")
     try:
         lines = path.read_text().splitlines()
-    except OSError:
+    except FileNotFoundError:
         lines = ENV_FILE_HEADER.splitlines()
     remaining = dict(updates)
     output = []
@@ -505,9 +517,32 @@ def set_env_values(updates: Dict[str, str], *, set_by: str = "conch keys",
         output.append(line)
     for key, value in remaining.items():
         output.append(f"{key}={value}")
-    _write_private_file(path, "\n".join(output).rstrip("\n") + "\n")
     if managed:
+        import json
+
+        # Write the non-secret side first: a full disk or unwritable manifest
+        # must never replace a working key with a shadowed one.
+        try:
+            previous = manifest.read_bytes()
+        except FileNotFoundError:
+            previous = None
+        if previous is not None:
+            try:
+                data = json.loads(previous)
+            except ValueError:
+                raise OSError("Repair env.manifest.json before changing credentials") from None
+            if not isinstance(data, dict) or not isinstance(data.get("keys", {}), dict):
+                raise OSError("Repair env.manifest.json before changing credentials")
         record_managed_keys(updates, set_by=set_by, verified=verified)
+    try:
+        _write_private_file(path, "\n".join(output).rstrip("\n") + "\n")
+    except BaseException:
+        if managed:
+            if previous is None:
+                manifest.unlink(missing_ok=True)
+            else:
+                _write_private_file(manifest, previous)
+        raise
     for key, value in updates.items():
         os.environ[key] = value
         _ENV_LOAD_STATE["from_file"][key] = value  # type: ignore[index]

@@ -51,7 +51,7 @@ BUILTIN_SLASH_COMMANDS = (
     "/models", "/new", "/note", "/notes", "/notifications", "/paste", "/permissions",
     "/profile", "/profiles",
     "/provider", "/ps", "/queue", "/registry", "/reload", "/remember", "/rename", "/reset",
-    "/resettools", "/retry", "/rounds", "/s", "/sandbox", "/schedule", "/search",
+    "/resettools", "/retry", "/rounds", "/routing", "/s", "/sandbox", "/schedule", "/search",
     "/shortcuts", "/skill", "/skills", "/ssh", "/status", "/subagents", "/switch", "/tasks",
     "/terminal", "/tks", "/todo", "/tools", "/tty", "/undo", "/update", "/verbose",
     "/yolo", "/activity", "/context", "/copy", "/diff", "/handoff", "/layout",
@@ -154,6 +154,7 @@ SLASH_COMMANDS = [
     ("/infobar [detail|progress]", "Pick and save detailed stats or a context-progress bar"),
     ("/models", "Model picker: every model, roles (fan-out, side tasks), add your own"),
     ("/model <name>", "Switch model (no name: open the model picker)"),
+    ("/routing [mode] [local|jev|openai]", "Choose per-task routing or off for manual model selection"),
     ("/eval [provider/model|results|share] [--suite code]", "Evaluate one model on 12 Conch tasks (or 4 coding tasks with --suite code); save locally and optionally share"),
     ("/llamaidx", "Fleet status from the llama-idx registry (up/degraded/down boxes)"),
     ("/registry [set <url>|off]", "Show, wire, or remove the llama-idx registry (llamaidx_url)"),
@@ -216,7 +217,7 @@ SLASH_COMMANDS = [
      "List conch components or set one up (edge, fleet, works)"),
     ("/keys [check|set NAME|rotate|doctor|import|required|reload]",
      "See, verify, and rotate every credential conch uses (hot-reloads this session)"),
-    ("/update [--check] [--merge|--rebase]",
+    ("/update [--check|--rollback] [--merge|--rebase]",
      "Update Conch safely; saves and closes this session before installing"),
     ("/todo [add|done|due|list|show|work|escalate ...]",
      "Personal todo list (bare /todo = today view)"),
@@ -1543,6 +1544,9 @@ def handle_slash_command(
     if command == "/infobar":
         return ("infobar", arg)
 
+    if command == "/routing":
+        return ("routing", arg)
+
     if command == "/notifications":
         return ("notifications", arg)
 
@@ -1579,6 +1583,7 @@ def handle_slash_command(
             "  \033[1m/infobar [detail|progress]\033[0m Pick and save the info bar style\n"
             "  \033[1m/models\033[0m              Model picker: every model, roles, add your own\n"
             "  \033[1m/model <name>\033[0m        Switch model (no name: open the model picker)\n"
+            "  \033[1m/routing [mode] [engine]\033[0m Per-task model choice; /routing off restores manual selection\n"
             "  \033[1m/eval [provider/model] [--suite code]\033[0m Run 12 model checks (--suite code: 4 coding checks); results browses, share publishes with consent\n"
             "  \033[1m/llamaidx\033[0m            Fleet status from the llama-idx registry\n"
             "  \033[1m/registry [set <url>|off]\033[0m  Show, wire, or remove the llama-idx registry\n"
@@ -1622,7 +1627,7 @@ def handle_slash_command(
             "  \033[1m/missions\033[0m            List durable missions (edge daemon)\n"
             "  \033[1m/mission show|new|pause|resume|abort|input|verify\033[0m  Manage a mission / verify the journal\n"
             "  \033[1m/install [component]\033[0m List or set up components (edge, fleet, works, capture)\n"
-            "  \033[1m/update [--check] [--merge|--rebase]\033[0m  Update Conch; save and close the session first\n"
+            "  \033[1m/update [--check|--rollback] [--merge|--rebase]\033[0m  Preview, update or restore Conch\n"
             "  \033[1m/keys [check|set NAME|rotate|doctor]\033[0m  See, verify, rotate credentials (hot-reloads this session)\n"
             "  \033[1m/todo\033[0m                Today's personal todos (due, overdue, most urgent)\n"
             "  \033[1m/todo add <title> [due:...] [p1-5] [#tag] [-- body]\033[0m  Capture a todo\n"
@@ -2784,6 +2789,8 @@ def handle_slash_command(
         print(f"    Version:        {__version__}")
         print(f"    Provider:       {provider}")
         print(f"    Model:          {model_name}")
+        from .routing import routing_label
+        print(f"    Routing:        {routing_label(config)}")
         print(f"    Context window: {window:,} tokens")
         print(
             f"    Local only:     "

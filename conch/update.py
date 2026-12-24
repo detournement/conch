@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import argparse
 import ast
+import hashlib
 import json
 import os
 import re
 import shlex
 import shutil
-import site
 import subprocess
 import sys
 import sysconfig
@@ -31,7 +31,6 @@ _DISTRIBUTION = "conch-shell"
 _OFFICIAL_REPOSITORY = "https://github.com/detournement/conch"
 _OFFICIAL_SOURCE = _OFFICIAL_REPOSITORY + "/archive/refs/heads/edge.tar.gz"
 _GIT_TIMEOUT = 180
-_INSTALL_TIMEOUT = 600
 _CHECK_TIMEOUT = 3
 _CHECK_MAX_BYTES = 64 * 1024
 _OPERATIONS = (
@@ -287,7 +286,18 @@ def _abort_update(root: Path, original: str) -> None:
         raise UpdateError(f"Could not restore the original HEAD {original}; inspect git status.")
 
 
-def update_checkout(root: Path, *, strategy: str = "merge", check: bool = False) -> bool:
+def _integrate_checkout(root: Path, target: str, ahead: int, strategy: str) -> None:
+    if not ahead:
+        _git(root, "merge", "--ff-only", "--commit", "--no-squash", "--no-overwrite-ignore", target)
+    elif strategy == "rebase":
+        _git(root, "rebase", "--rebase-merges", "--no-autostash", target)
+    else:
+        _git(root, "merge", "--no-ff", "--commit", "--no-squash", "--no-edit",
+             "--no-stat", "--no-overwrite-ignore", target)
+
+
+def update_checkout(root: Path, *, strategy: str = "merge", check: bool = False,
+                    _integrate=None, expected_commit=None) -> bool:
     """Fetch and integrate one checkout's upstream; return whether HEAD changed.
 
     Package installation is intentionally separate: callers can update a Git
@@ -300,6 +310,8 @@ def update_checkout(root: Path, *, strategy: str = "merge", check: bool = False)
     print(f"Conch checkout: {root}\nBranch: {branch}; upstream: {_safe_text(remote)}/{upstream[11:]}")
     _git(root, "fetch", "--no-tags", "--no-recurse-submodules", "--", remote, upstream)
     target = _git(root, "rev-parse", "--verify", "FETCH_HEAD^{commit}").stdout.strip()
+    if expected_commit is not None and target != expected_commit:
+        raise UpdateError("The selected branch moved during download. Retry to pin its new commit.")
     counts = _git(root, "rev-list", "--left-right", "--count", f"{original}...{target}").stdout.split()
     ahead, behind = (int(value) for value in counts)
     action = ("already up to date" if not ahead and not behind else
@@ -315,6 +327,8 @@ def update_checkout(root: Path, *, strategy: str = "merge", check: bool = False)
     if _git(root, "merge-base", original, target, allow_failure=True).returncode:
         raise UpdateError("Upstream has unrelated history; inspect the configured upstream before updating.")
     _refuse_ignored_collisions(root, target, original, bool(ahead and strategy == "rebase"))
+    if _integrate is not None:
+        return _integrate(root, original, target, ahead, strategy)
     stash = _save_work(root)
     started = False
     try:
@@ -324,13 +338,7 @@ def update_checkout(root: Path, *, strategy: str = "merge", check: bool = False)
                 "(for example, a dirty submodule). Stop other writers and preserve that work manually."
             )
         started = True
-        if not ahead:
-            _git(root, "merge", "--ff-only", "--commit", "--no-squash", "--no-overwrite-ignore", target)
-        elif strategy == "rebase":
-            _git(root, "rebase", "--rebase-merges", "--no-autostash", target)
-        else:
-            _git(root, "merge", "--no-ff", "--commit", "--no-squash", "--no-edit",
-                 "--no-stat", "--no-overwrite-ignore", target)
+        _integrate_checkout(root, target, ahead, strategy)
     except (UpdateError, KeyboardInterrupt) as exc:
         try:
             if started:
@@ -363,7 +371,9 @@ def build_parser(prog: str = "conch update") -> argparse.ArgumentParser:
         prog=prog, allow_abbrev=False,
         description="Update this Conch installation from its Git/source origin, preserving local work.",
     )
-    parser.add_argument("--check", action="store_true", help="fetch/report only; do not change local work or install packages")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--check", action="store_true", help="inspect installation and access without installing or running inference")
+    action.add_argument("--rollback", action="store_true", help="restore the previous environment and checkout without downloading")
     strategy = parser.add_mutually_exclusive_group()
     strategy.add_argument("--merge", dest="strategy", action="store_const", const="merge",
                           help="merge divergent checkout history (default)")
@@ -415,33 +425,17 @@ def _running_distribution(pkg: Path):
     return dist
 
 
-def _user_install(pkg: Path, dist, *, checkout: bool = False) -> bool:
-    """Keep a pip --user installation in the same scheme, not the system copy."""
-    location = Path(dist.locate_file("")).resolve() if dist is not None else pkg.parent
-    user_site = site.getusersitepackages()
-    user_sites = user_site if isinstance(user_site, (tuple, list)) else [user_site]
-    if any(location == Path(path).resolve() for path in user_sites):
-        return True
-    if not checkout:
-        environment_sites = {Path(sysconfig.get_path(key)).resolve() for key in ("purelib", "platlib")}
-        if location not in environment_sites:
-            raise UpdateError(
-                "This Conch uses a custom installation directory outside this interpreter's "
-                "package paths. Update it with its original --target/--prefix installation "
-                "command; automatic update cannot safely select that destination."
-            )
-    return False
-
-
 def _source_spec(url: str, *, subdirectory: str = "") -> str:
     if not url or any(char.isspace() or ord(char) < 32 for char in url):
         raise UpdateError("The recorded installation source is not a supported URL; reinstall from an explicit source.")
     git = url.startswith("git+")
     parsed = urlsplit(url[4:] if git else url)
-    allowed = ("https", "http", "ssh", "git", "file") if git else ("https", "http", "file")
+    allowed = ("https", "ssh", "file") if git else ("https", "file")
     if parsed.scheme not in allowed or (parsed.scheme != "file" and not parsed.hostname):
-        raise UpdateError("Unsupported installation source; only Git URLs and direct HTTP(S)/local package URLs can be updated.")
-    if parsed.password or (parsed.username and parsed.scheme != "ssh") or credential_findings(url):
+        raise UpdateError("Unsupported installation source; use HTTPS, Git over SSH/HTTPS, or a local source.")
+    if (parsed.query or parsed.password or (parsed.username and parsed.scheme != "ssh")
+            or (parsed.fragment and not re.fullmatch(r"sha256=[0-9a-fA-F]{64}", parsed.fragment))
+            or credential_findings(url)):
         raise UpdateError("The source URL contains credentials; replace it with a credential-free URL and use a Git credential helper.")
     if subdirectory:
         parts = subdirectory.replace("\\", "/").split("/")
@@ -487,6 +481,12 @@ def _installed_source(dist) -> Tuple[str, str]:
             return _source_spec(url, subdirectory=subdirectory), "recorded Git source" + (
                 f" (revision {_safe_text(revision)})" if revision else " (default branch)"
             )
+        commit = record.get("commit", "")
+        if (re.fullmatch(r"[0-9a-f]{40}", commit)
+                and url == f"{_OFFICIAL_REPOSITORY}/archive/{commit}.tar.gz"
+                and record.get("resolved") == url
+                and record.get("source") in (_OFFICIAL_SOURCE, _OFFICIAL_SOURCE.replace("/edge.", "/main."))):
+            return _source_spec(record["source"]), "recorded official branch"
         local = _local_source(url)
         directory = direct.get("dir_info")
         archive = direct.get("archive_info")
@@ -674,121 +674,127 @@ def check_for_update() -> Optional[str]:
         return None
 
 
-def _installer_command(spec: str, *, editable: bool = False, user: bool = False) -> List[str]:
-    probe = _run([sys.executable, "-m", "pip", "--version"], timeout=30,
-                 operation="Checking this interpreter's pip", allow_failure=True)
-    pip_usable = probe.returncode == 0
-    if editable and pip_usable:
-        version = re.match(r"pip (\d+)\.(\d+)", probe.stdout)
-        if not version:
-            raise UpdateError("Cannot determine pip's editable-build support; repair this interpreter's pip first.")
-        if tuple(map(int, version.groups())) < (21, 3):
-            if not user and shutil.which("uv"):
-                pip_usable = False
-            elif sys.prefix == sys.base_prefix and not user:
-                raise UpdateError(
-                    "This system Python's pip predates editable pyproject builds. "
-                    "Use this checkout's virtual environment or install uv; system pip was not changed."
-                )
-            else:
-                print("Upgrading this environment's pip for editable pyproject builds.")
-                bootstrap = [sys.executable, "-m", "pip", "install", "--upgrade",
-                             "--no-input", "--disable-pip-version-check"]
-                if user:
-                    bootstrap.append("--user")
-                _install(bootstrap + ["pip>=21.3"], Path(sys.prefix))
-    if pip_usable:
-        command = [sys.executable, "-m", "pip", "install", "--upgrade", "--no-input",
-                   "--disable-pip-version-check"]
-        if user:
-            command.append("--user")
-        command += ["--editable", spec] if editable else ["--force-reinstall", "--no-cache-dir", spec]
-        return command
-    if user:
-        raise UpdateError(
-            "Updating this pip --user installation requires pip in the running interpreter. "
-            "Install pip for this Python, then retry; uv cannot preserve this user install scheme."
-        )
-    uv = shutil.which("uv")
-    if uv:
-        command = [uv, "pip", "install", "--python", sys.executable, "--upgrade"]
-        command += ["--editable", spec] if editable else ["--reinstall-package", _DISTRIBUTION, "--no-cache", spec]
-        return command
-    raise UpdateError(
-        "This Conch interpreter has neither pip nor an available uv installer. "
-        "Install pip in this environment or put uv on PATH, then retry."
-    )
+class _ReleaseRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urlsplit(newurl)
+        if parsed.scheme != "https" or parsed.netloc not in {
+            "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"
+        }:
+            raise UpdateError("Refusing untrusted release checksum redirect.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _install(command: List[str], cwd: Path) -> None:
-    env = os.environ.copy()
-    # An environment/configured --target, --prefix, or --user must not redirect
-    # installation into a different Conch copy. Ignore installer config files.
-    for key in tuple(env):
-        if (key.startswith("PIP_") or key.startswith("UV_")
-                or key in ("PYTHONPATH", "PYTHONHOME", "GIT_DIR", "GIT_WORK_TREE",
-                           "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
-                           "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_CONFIG")):
-            env.pop(key, None)
-    env.update(PIP_CONFIG_FILE=os.devnull, PIP_USER="0", UV_NO_CONFIG="1", GIT_TERMINAL_PROMPT="0")
-    _run(command, cwd=cwd, env=env, timeout=_INSTALL_TIMEOUT,
-         operation="Installing Conch and dependencies in the running Python environment")
+def _resolve_archive(pkg, spec):
+    url = spec.split(" @ ", 1)[1]
+    match = re.fullmatch(re.escape(_OFFICIAL_REPOSITORY) + r"/archive/refs/heads/(edge|main)\.tar\.gz", url)
+    if not match:
+        return spec, ""
+    ref = "refs/heads/" + match[1]
+    commit = _remote_refs(pkg, _OFFICIAL_REPOSITORY, ref).get(ref)
+    if not commit:
+        raise UpdateError("Cannot resolve the official branch; check connectivity and retry.")
+    print(f"Target: {match[1]} {commit[:12]} (commit pinned; no published release checksum).")
+    return _source_spec(f"{_OFFICIAL_REPOSITORY}/archive/{commit}.tar.gz"), commit
 
 
-def _refresh_source_record(spec: str) -> None:
-    """Do not attribute the website installer's old hash/commit to new code."""
-    state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "conch"
-    record = state / "install-source"
-    if not record.exists():
-        return
-    temporary = None
+def _verified_spec(spec: str) -> str:
+    """Pin official release bytes before the installer executes a build backend."""
+    url = spec.split(" @ ", 1)[1]
+    if not re.fullmatch(re.escape(_OFFICIAL_REPOSITORY) + r"/releases/download/v[\w.+-]+/conch_shell-[\w.+-]+\.tar\.gz", url):
+        return spec
     try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=state,
-                                         prefix=".install-source-", delete=False) as stream:
-            temporary = Path(stream.name)
-            stamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-            stream.write(f"installed_at={stamp}\nsource={spec.split(' @ ', 1)[1]}\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, record)
-    except OSError as exc:
-        raise UpdateError(
-            "The package update completed, but refreshing its install-source record failed: "
-            f"{_safe_text(str(exc))}. Remove the old commit/sha256/verified fields from "
-            f"{record} before trusting its provenance, then start a fresh Conch process."
-        ) from None
-    finally:
-        if temporary is not None and temporary.exists():
-            temporary.unlink()
+        with build_opener(_ReleaseRedirectHandler()).open(url + ".sha256", timeout=15) as response:
+            data = response.read(512)
+        checksum = data.split(maxsplit=1)[0].decode("ascii") if data.strip() else ""
+    except (OSError, HTTPException, UnicodeError):
+        raise UpdateError("Release checksum unavailable. No installation attempted; retry when online.") from None
+    if not re.fullmatch("[a-fA-F0-9]{64}", checksum):
+        raise UpdateError("Invalid release checksum. No installation attempted.")
+    return spec + "#sha256=" + checksum
+
+
+def _release_archive(spec, directory):
+    """Validate bytes ourselves before handing anything to a build backend."""
+    url, separator, expected = spec.split(" @ ", 1)[1].partition("#sha256=")
+    if not separator or not url.startswith(_OFFICIAL_REPOSITORY + "/releases/download/"):
+        return spec
+    name = url.rsplit("/", 1)[-1]
+    if not re.fullmatch(r"conch_shell-[\w.+-]+\.tar\.gz", name):
+        raise UpdateError("Unsupported release archive name.")
+    archive = directory / name
+    digest = hashlib.sha256()
+    try:
+        with build_opener(_ReleaseRedirectHandler()).open(url, timeout=30) as response, archive.open("xb") as out:
+            for block in iter(lambda: response.read(128 * 1024), b""):
+                digest.update(block)
+                out.write(block)
+    except (OSError, HTTPException):
+        raise UpdateError("Release download failed. Check network and free space; no installation attempted.") from None
+    if digest.hexdigest() != expected.lower():
+        raise UpdateError("Release checksum mismatch. No installation attempted.")
+    return _source_spec(archive.as_uri())
 
 
 def update_checkout_installation(root: Path, *, strategy: str = "merge",
-                                 check: bool = False) -> bool:
-    """Update a checkout using the Python interpreter running this function.
+                                 check: bool = False, expected_commit: Optional[str] = None) -> bool:
+    """This entry point also serves the website's downloaded checkout updater."""
+    from . import checkout_recovery, installation, readiness, recovery
 
-    The website installer can load this module from a verified download while
-    retaining an older checkout's interpreter and installation destination.
-    """
     root = Path(root).resolve()
+    # The website bootstrap runs under isolated system Python, never under
+    # an interpreter or site customization from an unverified old checkout.
+    website = expected_commit is not None
+    target = root / ".venv" if website else Path(sys.prefix)
+    if not website and _running_distribution((root / "conch").resolve()) is None:
+        raise UpdateError("Checkout is not registered in this environment. Run ./install.sh first.")
+    directory = installation.preflight(target, root / "bin/conch", root=root, fresh=website)
     if check:
-        return update_checkout(root, strategy=strategy, check=True)
-    pkg = (root / "conch").resolve()
-    dist = _running_distribution(pkg)
-    command = _installer_command(str(root), editable=True,
-                                 user=_user_install(pkg, dist, checkout=True))
-    changed = update_checkout(root, strategy=strategy)
-    print("Refreshing the editable package and dependencies in this interpreter.")
-    try:
-        _install(command, root)
-    except (UpdateError, OSError, ValueError, KeyboardInterrupt) as exc:
-        state = ("Git changes were applied and local work restored, but "
-                 if changed else "Git is unchanged, but ")
-        raise UpdateError(
-            state + "package/dependency installation failed: " + _safe_text(str(exc))
-            + "\nFix the installer problem, rerun `conch update`, then start a fresh "
-            "Conch process. Do not continue an old Conch process after updating its files."
-        ) from None
+        branch, remote, upstream, head = _checkout_state(root)
+        tip = _remote_refs(root, remote, upstream).get(upstream)
+        if not tip:
+            raise UpdateError("Upstream ref unavailable. Check the configured branch and remote.")
+        print(f"Check only: {branch} {head[:12]}, upstream {tip[:12]}; no fetch or installation.")
+        return False
+    with recovery.locked(directory):
+        snapshot = readiness.fingerprint()
+        helper_code = Path(recovery.__file__).read_bytes()
+        with checkout_recovery.checkout(root, strategy=strategy, check=False, expected_commit=expected_commit) as changed:
+            helper = checkout_recovery.helper_path(root) if changed else None
+            installation.deploy(target, directory, root, root=root, checkout=helper, snapshot=snapshot,
+                                launcher=root / "bin/conch", helper_code=helper_code, rebuild=website)
     return changed
+
+
+def _update_package(pkg, launcher, check):
+    from . import installation, readiness, recovery
+
+    dist = _running_distribution(pkg)
+    if dist is None:
+        raise UpdateError("Cannot identify the running conch-shell distribution. Use its original installer.")
+    if Path(dist.locate_file("")).resolve() not in {
+        Path(sysconfig.get_path(key)).resolve() for key in ("purelib", "platlib")
+    }:
+        raise UpdateError("Shared, --user and custom prefix installs require their original installer.")
+    spec, description = _installed_source(dist)
+    print(f"Update source: {description}.")
+    target = Path(sys.prefix)
+    directory = installation.preflight(target, launcher)
+    resolved, commit = _resolve_archive(pkg, spec)
+    if check:
+        print("Check only: would stage from this source; no package installed.")
+        return
+    with recovery.locked(directory):
+        snapshot = readiness.fingerprint()
+        verified = _verified_spec(resolved)
+        stamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        record = f"installed_at={stamp}\nsource={spec.split(' @ ', 1)[1]}\n"
+        if commit:
+            record += f"commit={commit}\nresolved={resolved.split(' @ ', 1)[1]}\n"
+        if "#sha256=" in verified:
+            record += "verified=yes\nsha256=" + verified.split("#sha256=")[1] + "\n"
+        with tempfile.TemporaryDirectory(dir=directory) as temp:
+            artifact = _release_archive(verified, Path(temp))
+            installation.deploy(target, directory, artifact, source=record, snapshot=snapshot, launcher=launcher)
 
 
 def main(argv=None, *, prog: str = "conch update") -> int:
@@ -802,6 +808,15 @@ def main(argv=None, *, prog: str = "conch update") -> int:
         root = identity.checkout_root(pkg)
         shape = identity.install_shape(pkg)
         print(f"Running Conch: {pkg} ({shape})\nPython: {sys.executable}")
+        if args.rollback:
+            from . import installation, recovery
+            target = Path(sys.prefix)
+            directory = installation.recovery_dir(target, root)
+            if not directory.is_dir():
+                raise UpdateError("No prior environment for this installation.")
+            with recovery.locked(directory):
+                recovery.restore(directory, expected=target)
+            return 0
         if root is not None:
             root = Path(root).resolve()
             if not (root / ".git").exists():
@@ -810,43 +825,17 @@ def main(argv=None, *, prog: str = "conch update") -> int:
                     "Reinstall this copy from its original source or run Conch from a real clone."
                 )
             update_checkout_installation(root, strategy=args.strategy, check=args.check)
-            if args.check:
-                return 0
         else:
-            dist = _running_distribution(pkg)
-            if dist is None:
-                raise UpdateError("Cannot identify the running conch-shell distribution; reinstall this copy from its original source.")
-            spec, description = _installed_source(dist)
-            print(f"Update source: {description}. Only this Python environment will be updated.")
-            if args.check:
-                print("Check only: would reinstall from this source; remote package versions are not compared. No packages installed.")
-                return 0
-            command = _installer_command(spec, user=_user_install(pkg, dist))
-            _install(command, Path(sys.prefix))
-            _refresh_source_record(spec)
-        invoked = shutil.which(sys.argv[0]) or sys.argv[0]
-        launcher = Path(invoked).absolute()
-        if launcher.name != "conch" or not launcher.is_file():
-            launcher = root / "bin/conch" if root else Path(sysconfig.get_path("scripts")) / "conch"
-        environment = {key: value for key, value in os.environ.items()
-                       if key not in ("PYTHONPATH", "PYTHONHOME")}
-        # Load the freshly installed repair code, not modules from this process.
-        repair = _run(
-            [sys.executable, "-m", "conch.launchers", "--launcher", str(launcher)],
-            cwd=Path.home(), env=environment, timeout=60,
-            operation="Reconciling shell startup launchers", allow_failure=True,
-        )
-        print(repair.stdout, end="")
-        if repair.returncode:
-            raise UpdateError(
-                "Package updated, but launcher selection still needs attention. "
-                + _safe_text(repair.stderr)
-                + "\nResolve the reported startup conflicts before opening a new terminal."
-            )
+            launcher = Path(shutil.which(sys.argv[0]) or sys.argv[0]).absolute()
+            if launcher.name != "conch" or not launcher.is_file():
+                launcher = Path(sysconfig.get_path("scripts")) / "conch"
+            _update_package(pkg, launcher, args.check)
+        if args.check:
+            return 0
         print("Conch and dependencies updated. No modules were hot-reloaded. Exit this process and start `conch` again "
               "(using the same launcher/environment); restart any long-running Conch services separately.")
         return 0
-    except (UpdateError, OSError, ValueError, KeyboardInterrupt) as exc:
+    except (RuntimeError, OSError, ValueError, KeyboardInterrupt) as exc:
         detail = _safe_text(str(exc)) or "Update interrupted. Inspect the installation before retrying."
         print(f"{prog}: {detail}", file=sys.stderr)
         return 1

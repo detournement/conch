@@ -17,7 +17,7 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Mapping, Optional, Set, Tuple
+from typing import Callable, Dict, List, Mapping, Optional, Set, Tuple
 
 _START = "# >>> conch launcher (managed) >>>"
 _END = "# <<< conch launcher (managed) <<<"
@@ -41,6 +41,7 @@ class RepairReport:
     backups: List[Path] = field(default_factory=list)
     conflicts: List[str] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
+    before_write: Optional[Callable] = field(default=None, repr=False)
 
     @property
     def usable(self) -> bool:
@@ -456,6 +457,10 @@ def _save(path: Path, text: str, original: Optional[str], home: Path, report: Re
         report.conflicts.append(f"{path}: startup file is not owned by you; not modified")
         return
     target.parent.mkdir(parents=True, exist_ok=True)
+    backup = None
+    if original is None and (target.exists() or path.is_symlink()):
+        report.conflicts.append(f"{path}: changed during inspection; rerun repair")
+        return
     if original is not None:
         # Refuse to race an editor or another installer.
         if _read(target) != original:
@@ -472,6 +477,8 @@ def _save(path: Path, text: str, original: Optional[str], home: Path, report: Re
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
             stream.write(text)
         os.chmod(name, mode)
+        if report.before_write:
+            report.before_write(target, Path(name), backup, mode)
         os.replace(name, target)
         report.changed.append(path)
     finally:
@@ -540,7 +547,7 @@ def _forward_helpers(launcher: Path, home: Path, report: RepairReport, check: bo
 
 
 def repair_launcher(launcher: Path, *, check: bool = False, home: Optional[Path] = None,
-                    environ: Optional[Mapping[str, str]] = None) -> RepairReport:
+                    environ: Optional[Mapping[str, str]] = None, before_write=None) -> RepairReport:
     """Prefer a selected public launcher in fresh user shells; inspect only on check.
 
     Existing source integrations and their env files remain in place. No binaries,
@@ -550,7 +557,7 @@ def repair_launcher(launcher: Path, *, check: bool = False, home: Optional[Path]
     env = dict(os.environ if environ is None else environ)
     home = Path(home or env.get("HOME", str(Path.home()))).absolute()
     launcher = Path(launcher)
-    report = RepairReport(launcher)
+    report = RepairReport(launcher, before_write=before_write)
     if launcher.name != "conch" or not launcher.is_absolute() or not _verified(launcher):
         report.conflicts.append("selected launcher must be an absolute, executable Conch entry point")
         return report
@@ -582,6 +589,8 @@ def repair_launcher(launcher: Path, *, check: bool = False, home: Optional[Path]
                 report.pending.append(destination)
             elif _inside(directory, home):
                 directory.mkdir(parents=True, exist_ok=True)
+                if before_write:
+                    before_write(destination, source, None, None)
                 destination.symlink_to(source)
                 report.changed.append(destination)
             else:

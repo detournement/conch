@@ -11,16 +11,19 @@ import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import getpass
+import http.client
+import json
 import os
 import shutil
 import stat
 import sys
 import textwrap
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from . import auth, seats
+from . import auth, modelcheck, providers, readiness, seats
 from .config import (
     display_path,
     find_project_rc,
@@ -641,6 +644,211 @@ def verify_configured_model() -> ModelCheckOutcome:
     return outcome
 
 
+@dataclass
+class _AccessCheck:
+    """Independent evidence. A public catalog need not authenticate its caller."""
+
+    authenticated: str = "unverified"
+    entitled: str = "unverified"
+    tools: str = "no (not tested)"
+    error: str = ""
+
+    def fail(self, reason, action):
+        self.error = f"{reason}: {action}"
+
+    def seat(self, provider, model, settings, probe):
+        if not auth.cli_installed(provider):
+            self.fail("cli_missing", f"{auth.install_hint(provider)[0]}; then conch auth status {provider}")
+            return
+        if probe:
+            # This provider's existing probe checks native login first and
+            # requires a structured response, not a merely successful exit.
+            result = probe_model(provider, model, settings)
+            if result.ok:
+                self.authenticated = self.entitled = self.tools = "yes"
+                return
+            if result.status == modelcheck.TIMEOUT:
+                self.fail("timeout", f"retry conch auth status {provider}")
+                return
+            if result.status != modelcheck.AUTH_FAILED:
+                if result.status == modelcheck.CONFORMANCE_FAILED:
+                    self.authenticated = "yes (native login)"
+                    self.tools = "no (tool call failed)"
+                self.fail(result.status, f"check seat model access and limits; run conch auth status {provider}")
+                return
+            detail = result.detail
+        else:
+            ok, detail = seats.status(provider, timeout=modelcheck.model_check_timeout(settings))
+            if ok:
+                self.authenticated = "yes (native login only)"
+                return
+        if "timed out" in detail:
+            self.fail("timeout", f"retry conch auth status {provider}")
+        else:
+            self.authenticated = "no"
+            self.fail("seat_login", f"missing, expired or wrong subscription; run conch auth login {provider}")
+
+    def endpoint(self, provider, model, settings, probe):
+        from .capabilities import _NoRedirect, probe_request, probe_result
+
+        name = providers.api_key_env_for(provider, settings)
+        if name and not readiness.safe_env_name(name):
+            self.fail("misconfigured", "correct api_key_env; it must name an environment variable")
+            return
+        key = os.environ.get(name, "").strip() if name else ""
+        if name and not key:
+            self.authenticated = "no"
+            self.fail("no_key", f"missing {name}; run conch keys set {name}")
+            return
+        if not name:
+            self.authenticated = "not applicable (keyless)"
+        if provider == "custom":
+            base = providers.get_custom_base_url(settings)
+            headers = providers._custom_headers(settings)
+            url = base + "/models"
+        elif provider == "ollama":
+            base = providers.get_ollama_base_url(settings)
+            headers = {}
+            url = base + "/api/show"
+        else:
+            base = modelcheck.cloud_base_url(provider, settings)
+            url, _, headers = modelcheck._cloud_endpoints(provider, settings, key)
+        timeout = modelcheck.model_check_timeout(settings)
+        # Neither keys nor a local-only request may follow a redirect.
+        handlers = [_NoRedirect()]
+        if providers.is_local_inference_url(base):
+            handlers.append(urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(*handlers)
+
+        def request(target, body=None):
+            data = json.dumps(body).encode() if body else None
+            req = urllib.request.Request(target, data=data, headers=headers)
+            if data:
+                req.add_header("Content-Type", "application/json")
+            try:
+                response = opener.open(req, timeout=timeout)
+            except urllib.error.HTTPError as exc:
+                response = exc
+            with response:
+                raw = response.read(4 << 20)
+                try:
+                    payload = json.loads(raw)
+                except (ValueError, RecursionError):
+                    payload = {}
+                if response.status != 200:
+                    self.reject(response.status, payload, model, name)
+                    return None
+            return payload
+
+        if provider == "ollama":
+            info = request(url, {"model": model, "name": model})
+            if self.error:
+                return
+            if not isinstance(info, dict) or info.get("remote_model") or info.get("remote_host"):
+                self.fail("misconfigured", "choose an installed local model with conch setup")
+                return
+            capabilities = info.get("capabilities")
+            if not isinstance(capabilities, list) or "tools" not in capabilities:
+                self.tools = "no (not advertised)"
+                self.fail("conformance_failed", "select a tool-capable Ollama model with conch setup")
+                return
+            if not probe:
+                self.tools = "no (advertised only)"
+                return
+        elif not probe:
+            payload = request(url)
+            if self.error:
+                return
+            ids = modelcheck._model_ids(payload)
+            if not (model in ids if provider == "custom" else modelcheck._listed(model, ids)):
+                self.fail("model_not_found", "not listed; check model retirement, account and region; "
+                          "use conch setup --check --probe for an alias (may incur charges)")
+                return
+            self.entitled = "unverified (listed only)"
+            return
+
+        if provider in ("custom", "ollama"):
+            # Both accept the same tools schema, but not OpenAI's request limits.
+            path, body = probe_request("openai", model, {"openai_api": "chat"})
+            body.pop("max_completion_tokens", None)
+            if provider == "ollama":
+                path = "/api/chat"
+                body = dict(model=model, messages=body["messages"], tools=body["tools"],
+                            stream=False, options={"num_predict": 512})
+            else:
+                body["max_tokens"] = 512
+        else:
+            path, body = probe_request(provider, model, settings)
+        payload = request(base + path, body)
+        if self.error:
+            return
+        if provider == "ollama" and isinstance(payload, dict) and payload.get("done") is True:
+            payload = {"choices": [{"message": payload.get("message")}]}
+        if not probe_result(path, payload)[0]:
+            self.tools = "no (tool call failed)"
+            self.fail("conformance_failed", "no valid native tool call; select a tool-capable model with conch setup")
+            return
+        if name:
+            self.authenticated = "yes (model request accepted)"
+        self.entitled = self.tools = "yes"
+
+    def reject(self, status, payload, model, name):
+        reason, _ = modelcheck._classify_http(status, payload, model)
+        if status == 403:
+            reason = "forbidden"
+            action = "access denied; check account, permissions and region"
+        elif reason == modelcheck.AUTH_FAILED:
+            self.authenticated = "no"
+            action = f"invalid or expired key; run conch keys set {name}" if name else "configure credentials with conch setup"
+        elif reason == modelcheck.MODEL_NOT_FOUND:
+            action = "check model retirement, endpoint, account and region; run conch setup"
+        elif reason == modelcheck.RATE_LIMITED:
+            action = "rate limited; wait before retrying"
+        elif reason == modelcheck.QUOTA:
+            action = "check provider quota and billing"
+        elif reason == modelcheck.SERVER_ERROR:
+            action = "provider unavailable; retry later"
+        else:
+            reason = "request_rejected"
+            action = "check model and endpoint compatibility with conch setup"
+        self.fail(f"{reason} (HTTP {status})", action)
+
+
+def _check_access(probe: bool) -> int:
+    """Noninteractive primary-only check. Do not cache results or discover alternatives."""
+    check = _AccessCheck()
+    try:
+        settings = load_config()
+        provider = settings["provider"]
+        model = settings.get("chat_model") or settings.get("model") or ""
+        print(f"Primary: {readiness.route_label(provider, model)}")
+        problem = readiness.route_problem(settings, provider, model)
+        if not modelcheck.model_check_enabled(settings):
+            check.fail("disabled", "model_check=off; enable model_check to verify this route")
+        elif problem:
+            check.fail("misconfigured", problem)
+        elif provider in seats.PROVIDERS:
+            check.seat(provider, model, settings, probe)
+        else:
+            check.endpoint(provider, model, settings, probe)
+    except (OSError, http.client.HTTPException) as exc:
+        if modelcheck._is_timeout(exc):
+            check.fail("timeout", "check connectivity or increase model_check_timeout")
+        else:
+            check.fail("unreachable", "check the configured endpoint, network and file permissions")
+    except ValueError:
+        check.fail("misconfigured", "check the provider endpoint and configuration; run conch setup")
+    print(f"Authenticated: {check.authenticated}")
+    print(f"Model entitled: {check.entitled}")
+    print(f"Native tools verified: {check.tools}")
+    if check.error:
+        print(f"conch: {check.error}", file=sys.stderr)
+        return MODEL_CHECK_EXIT_CODE
+    if not probe:
+        print("Metadata only. For a live tool call: conch setup --check --probe (may incur charges).")
+    return 0
+
+
 def maybe_run_first_run_wizard() -> Optional[ModelCheckOutcome]:
     """Return the first-run check, skip configured users, or exit cancelled setup."""
     try:
@@ -663,15 +871,21 @@ def maybe_run_first_run_wizard() -> Optional[ModelCheckOutcome]:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
-        prog="conch setup", description="Verify or reconnect your primary provider."
+        prog="conch setup", description="Verify or reconnect your primary provider.", allow_abbrev=False
     )
     parser.add_argument("--check", action="store_true",
-                        help="verify the effective primary without prompting or changing files")
+                        help="check primary login or model metadata without generating tokens")
+    parser.add_argument("--probe", action="store_true",
+                        help="with --check, request a native tool call (may incur charges)")
     args = parser.parse_args(argv)
+    if args.probe and not args.check:
+        parser.error("--probe requires --check")
     from .bootstrap import StartupError
 
     try:
-        if not args.check and should_offer_wizard():
+        if args.check:
+            return _check_access(args.probe)
+        if should_offer_wizard():
             run_first_run_wizard()
             return 0
         try:
@@ -679,7 +893,7 @@ def main(argv=None) -> int:
             return 0
         except StartupError as exc:
             print(str(exc), file=sys.stderr)
-            if args.check or not _interactive_terminal() or os.environ.get("CONCH_NO_WIZARD", "").strip():
+            if not _interactive_terminal() or os.environ.get("CONCH_NO_WIZARD", "").strip():
                 return exc.code
         run_first_run_wizard()
         return 0

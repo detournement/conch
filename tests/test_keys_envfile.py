@@ -55,6 +55,37 @@ class TestAtomicWrite(EnvFileCase):
         self.assertEqual(self.mode(self.env_path), 0o600)
         self.assertFalse(list(self.config_dir.glob(".env.*.tmp")), "temp file left behind")
 
+    def test_failed_rotation_keeps_key_source_and_previous_bytes(self):
+        config_mod.set_env_values({"ALPHA_KEY": "previous"})
+        manifest = self.config_dir / "env.manifest.json"
+        before = self.env_path.read_bytes(), manifest.read_bytes()
+        write = config_mod._write_private_file
+        for failed in (self.env_path, manifest):
+            def replace(path, *args, **kwargs):
+                if path == failed:
+                    raise OSError("no space")
+                return write(path, *args, **kwargs)
+            with patch.object(config_mod, "_write_private_file", replace), self.assertRaises(OSError):
+                config_mod.set_env_values({"ALPHA_KEY": "new-value"})
+            self.assertEqual(before, (self.env_path.read_bytes(), manifest.read_bytes()))
+            self.assertEqual(os.environ["ALPHA_KEY"], "previous")
+
+    def test_unsafe_or_corrupt_credential_store_is_not_replaced(self):
+        manifest = self.config_dir / "env.manifest.json"
+        manifest.write_text("{broken")
+        with self.assertRaises(OSError):
+            config_mod.set_env_values({"ALPHA_KEY": "new"})
+        self.assertEqual(manifest.read_text(), "{broken")
+        self.assertFalse(self.env_path.exists())
+        manifest.unlink()
+        other = self.home / "other"
+        other.write_text("keep")
+        self.env_path.symlink_to(other)
+        with self.assertRaises(OSError):
+            config_mod.set_env_values({"ALPHA_KEY": "new"})
+        self.assertTrue(self.env_path.is_symlink())
+        self.assertEqual(other.read_text(), "keep")
+
     def test_new_file_gets_header_and_0600(self):
         config_mod.set_env_values({"ALPHA_KEY": "v"})
         text = self.env_path.read_text()

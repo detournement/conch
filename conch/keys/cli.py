@@ -497,9 +497,12 @@ def cmd_set(ctx: Context, args) -> int:
         out.say(out.c("2", f"  verifying {name} against {credential.service or 'its service'} …"))
         status, detail = _verify_value(ctx, inventory, credential, value)
         out.say(f"  {out.status(status)}: {detail}")
-        if status == REJECTED and not args.force:
-            out.say(out.c("31", f"  not saved: the service rejected this value for {name}")
-                    + " (--force saves it anyway)")
+        if status in (REJECTED, ERROR, UNREACHABLE, MISSING) and not args.force:
+            why = "the service rejected this value" if status == REJECTED else "verification did not succeed"
+            out.say(out.c("31", f"  not saved: {why} for {name}") + " (--force saves it anyway)")
+            return EXIT_PROBLEMS
+        if status == SKIPPED and credential.file_fp and not args.force:
+            out.say(f"  not saved: cannot verify a replacement for {name}. Use --no-verify to replace it explicitly.")
             return EXIT_PROBLEMS
     elif credential is None:
         status, detail = SKIPPED, "no consumer in the active config to verify against"
@@ -582,8 +585,8 @@ def cmd_import(ctx: Context, args) -> int:
         status, detail = (SKIPPED, "verification skipped (--no-verify)")
         if not args.no_verify:
             status, detail = _verify_value(ctx, inventory, c, value)
-        if status == REJECTED and not args.force:
-            out.say(f"  {out.status(status)} {c.env_name}: {detail} — not imported (your shell's value is stale too)")
+        if not args.force and not args.no_verify and status != OK and (status != SKIPPED or c.file_fp):
+            out.say(f"  {out.status(status)} {c.env_name}: {detail} — not imported; no verified replacement")
             failed += 1
             continue
         _save(ctx, c.env_name, value, set_by="conch keys import",
@@ -713,7 +716,7 @@ def cmd_rotate(ctx: Context, args) -> int:
             if c.status in (REJECTED, MISSING) and c.required:
                 human.append(f"{c.name}: {c.detail}" + (f" — {c.stale}" if c.stale else ""))
             continue
-        needs = c.status in (REJECTED, MISSING, ERROR) or (c.status == UNREACHABLE and c.required and False)
+        needs = c.status in (REJECTED, MISSING, ERROR)
         daemon_blind = c.daemon.startswith("missing (daemon-blind)") or (
             view.get("state") == "disabled" and c.effective.startswith("shell env") and c.required
         )
@@ -749,7 +752,7 @@ def cmd_rotate(ctx: Context, args) -> int:
                     continue
                 status, detail = _verify_value(ctx, inventory, c, value)
                 out.say(f"    {out.status(status)}: {detail}")
-                if status == REJECTED:
+                if status != OK:
                     continue
                 candidate, source = value, "prompt"
                 break
@@ -766,11 +769,9 @@ def cmd_rotate(ctx: Context, args) -> int:
         if source != "prompt":
             status, detail = _verify_value(ctx, inventory, c, candidate)
             out.say(f"  {out.c('1', name)} from {source}: {out.status(status)} — {detail}")
-            if status == REJECTED:
-                human.append(f"{name}: the value from {source} is rejected too ({detail})")
+            if status != OK:
+                human.append(f"{name}: no verified replacement from {source} ({detail})")
                 continue
-        else:
-            status = OK
         _save(ctx, name, candidate, set_by="conch keys rotate", verified=status if status in (OK, REJECTED) else "")
         out.say(out.c("1;32", f"    ✓ saved {name} ({key_fingerprint(candidate)}) — conch-managed"))
         changed.append(name)
@@ -959,6 +960,9 @@ def main(argv: Optional[List[str]] = None, *, prog: str = "conch keys",
         except OSError:
             pass
         return 0
+    except (OSError, ValueError) as exc:
+        print(f"Credential operation stopped ({type(exc).__name__}). Check config permissions and env.manifest.json; run conch keys doctor.", file=sys.stderr)
+        return EXIT_PROBLEMS
 
 
 # ---------------------------------------------------------------------------

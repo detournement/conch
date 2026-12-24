@@ -621,6 +621,23 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
         if notice:
             startup_check = None
             print(notice)
+    from .routing import Router, RoutingError, routing_label
+
+    session_usage = {"input_tokens": 0, "output_tokens": 0, "cost": 0.0, "turns": 0}
+    router = Router(config, session_usage)
+    if not interactive:
+        config["routing_mode"] = "off"
+    elif router.mode == "private":
+        # Fail before even a background startup probe could leave the LAN.
+        try:
+            router.command("private")
+        except RoutingError as exc:
+            print(f"Routing blocked: {exc} Check routing_mode in your config.", file=sys.stderr)
+            sys.exit(2)
+    elif ((os.environ.get("CONCH_MODEL") or os.environ.get("CONCH_CHAT_MODEL"))
+          and not os.environ.get("CONCH_ROUTING_MODE")):
+        config["routing_mode"] = "off"
+
     # Repository awareness: the repo and branch now, the GitHub snapshot in
     # the background (it joins the system prompt before the first turn that
     # finds it ready, and the status bar as soon as it lands).
@@ -705,7 +722,6 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
         pause_controller=session._pause_controller,
     )
 
-    session_usage = {"input_tokens": 0, "output_tokens": 0, "cost": 0.0, "turns": 0}
 
     conv_mgr = ConversationManager()
     current_conv, messages = _startup_conversation(
@@ -780,6 +796,9 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
         nonlocal provider, model_name, raw_fn, base_prompt, system_prompt
         old_provider = provider
         provider, model_name, raw_fn = session.provider, session.model, session.raw_fn()
+        if router.mode != "off":
+            router.command("off")
+            print("  Explicit model selection restored manual routing.")
         if normalize_history and provider != old_provider:
             from .runtime import normalize_messages_on_switch
             normalize_messages_on_switch(messages, provider)
@@ -1154,6 +1173,7 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
             _ui.set_context(
                 provider=provider, model=model_name,
                 tuning=describe_tuning(config, provider, model_name),
+                routing=routing_label(config) if router.mode != "off" else "",
                 permission=session.permissions.get_permission_mode(),
                 conversation=current_conv.title, cwd=os.getcwd(),
                 repo=_repo_ctx.indicator() if _repo_ctx is not None else "",
@@ -1219,6 +1239,18 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
             print("  Choose 1 or 2, or press Enter to cancel.")
 
     def _apply_session_control(kind, argument):
+        if kind == "routing":
+            if not interactive:
+                print("  /routing requires an interactive terminal.")
+                return
+            try:
+                notice = router.command(argument, _ui)
+            except RoutingError as exc:
+                notice = f"Routing unchanged: {exc}"
+            if notice:
+                print(f"  {notice}")
+            _sync_ui_context()
+            return
         if kind == "ebrake":
             action = argument.strip().lower()
             if action in ("", "on"):
@@ -1530,6 +1562,8 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
                 # message: show its PR and check state without waiting.
                 _repo_ctx.on_ready(lambda: _ui.set_context(repo=_repo_ctx.indicator()))
         _print_banner()
+        if interactive and router.mode != "off":
+            print("  " + router.status())
         if _ui:
             def _check_for_update():
                 from .update import check_for_update
@@ -1789,7 +1823,7 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
                         run_eval_command(result[1], config, provider, model_name,
                                          input_fn=_safe_input)
                     continue
-                if isinstance(result, tuple) and result[0] in ("ebrake", "colorscheme", "infobar", "notifications"):
+                if isinstance(result, tuple) and result[0] in ("ebrake", "colorscheme", "infobar", "notifications", "routing"):
                     _apply_session_control(*result)
                     continue
                 # User-defined slash command: the rendered template becomes
@@ -1886,10 +1920,18 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
                         _ui.set_busy(True)
                     try:
                         with session.agent_scope(), Spinner("Compacting history"):
+                            _compact_route = router.plan("", messages, None, compact=True) if interactive else None
+                            if _compact_route:
+                                print(f"  Routing: {_compact_route.note}")
+                            _compact_usage = dict(session_usage)
                             _compacted = auto_compact(
                                 messages, chat_state.tools, provider, config, raw_fn,
-                                force=True, focus=result[1],
+                                force=True, focus=result[1], route=_compact_route,
                             )
+                            add_usage(current_conv.usage, session_usage, since=_compact_usage)
+                    except RoutingError as exc:
+                        print(f"  Compaction blocked: {exc}")
+                        continue
                     except KeyboardInterrupt:
                         _compacted = False
                     finally:
@@ -2053,7 +2095,7 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
 
             # Preflight after a failed turn (plan 3.3): don't burn the message
             # against a dead server — check first and offer a clean retry.
-            if _backend_failed and provider == "ollama":
+            if _backend_failed and provider == "ollama" and (not interactive or router.mode == "off"):
                 from .providers import check_ollama_health, get_ollama_base_url
                 with Spinner("Checking Ollama server"):
                     healthy = check_ollama_health(config)
@@ -2086,6 +2128,7 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
             # hands the text back to the composer, and anything else typed
             # there is a new message.
             _replay, _replay_message = _replay_message, None
+            _saved_images = list(_pending_images) if _pending_images and router.mode != "off" else ()
             if _replay is not None:
                 from .conversations import prompt_text
 
@@ -2152,13 +2195,43 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
             # Foreground usage only; asynchronous jobs are drained on save.
             _usage_mark = dict(session_usage)
             _turn_started = time.monotonic()
+            _route = None
             try:
+                if interactive and router.mode != "off":
+                    # Never classify expanded @sources, recalled memory, command
+                    # templates, image data, shell output or a replayed request.
+                    typed = submission.text if _ui else (user_input if _image_input is None else _image_input)
+                    if _slash or _literal_block or _replay is not None:
+                        typed = ""
+                    with session.agent_scope():
+                        _route = router.plan(typed, messages, chat_state.tools)
+                    print(f"  Routing: {_route.note}")
+                    selected = _route.choice
+                    if (selected.provider, selected.model) != (provider, model_name):
+                        _base = config.get("chat_system_prompt") or get_chat_prompt(
+                            selected.provider, selected.model, _route.config)
+                        _route.system_prompt = _build_system_prompt(
+                            _base, _location_result[0], selected.provider, selected.model, _route.config)
+                        for name in ("conch_config", "conch_introspect"):
+                            builtin_clients[name].update(selected.provider, selected.model)
                 reply, turn_usage = session.run_turn(
                     messages,
                     on_token=_printer.feed if _printer else None,
                     input_fn=_safe_input,
                     steering_fn=_ui.take_steering if _ui else None,
+                    route=_route,
                 )
+                if _route:
+                    router.finish(_route, turn_usage, time.monotonic() - _turn_started)
+            except RoutingError as exc:
+                messages.pop()
+                _pending_images.extend(_saved_images)
+                _replay_message = _replay
+                add_usage(current_conv.usage, session_usage, since=_usage_mark)
+                print(f"  Routing blocked: {exc} Message not sent to a chat model.")
+                if _ui:
+                    _ui.prefill(submission if submission.shell_context else user_input)
+                continue
             except KeyboardInterrupt:
                 builtin_clients["fan_out"].stop()
                 if _printer:
@@ -2181,6 +2254,9 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
                     _printer.flush()
                 raise
             finally:
+                if _route:
+                    for name in ("conch_config", "conch_introspect"):
+                        builtin_clients[name].update(provider, model_name)
                 if _ui:
                     _ui.set_busy(False)
 
@@ -2216,7 +2292,9 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
             # the stats line itself is gated (show_token_stats / /tks).
             in_tok = turn_usage.get("input_tokens", 0)
             out_tok = turn_usage.get("output_tokens", 0)
-            used_model = turn_usage.get("model", model_name)
+            used_config = _route.config if _route else config
+            used_provider = _route.choice.provider if _route else provider
+            used_model = turn_usage.get("model") or (_route.choice.model if _route else model_name)
             if not (in_tok or out_tok) and reply:
                 # The backend reported no usage (an OpenAI-compatible
                 # server ignoring stream_options): fall back to the
@@ -2224,7 +2302,7 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
                 # ~-labeled throughout (counts and tok/s alike).
                 from .runtime import calibration_key, estimate_tokens
 
-                _est_key = calibration_key(provider, config)
+                _est_key = calibration_key(used_provider, used_config)
                 out_tok = estimate_tokens(
                     [{"role": "assistant", "content": reply}], key=_est_key
                 )
@@ -2246,7 +2324,7 @@ def chat_loop(new_conversation=False, interactive=True, startup_check=None,
                     get_context_limit,
                 )
                 cost_str = record_session_usage(
-                    session_usage, provider, used_model, in_tok, out_tok, config,
+                    session_usage, used_provider, used_model, in_tok, out_tok, used_config,
                     cache_read_tokens=turn_usage.get("cache_read_input_tokens", 0),
                     cache_write_tokens=turn_usage.get("cache_creation_input_tokens", 0),
                 )
@@ -2421,8 +2499,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
               "       conch convos\n"
               "       conch auth [login|status|logout] [claude-code|codex]\n"
               "       conch keys [list|check|set NAME|rotate|doctor|...]\n"
-              "       conch setup [--check]\n"
-              "       conch update [--check] [--merge | --rebase]",
+              "       conch setup [--check [--probe]]\n"
+              "       conch update [--check | --rollback] [--merge | --rebase]",
         description=(
             "The LLM-assisted shell. With no arguments, resumes your most"
             " recent\nconversation; any other arguments are sent as a"

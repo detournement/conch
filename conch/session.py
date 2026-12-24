@@ -156,6 +156,7 @@ class AgentSession:
         input_fn=None,
         steering_fn=None,
         evaluation=None,
+        route=None,
     ) -> tuple:
         """Run one agent turn through ``runtime.chat_turn``.
 
@@ -165,7 +166,18 @@ class AgentSession:
         ``steering_fn``, when supplied, atomically consumes pending user
         guidance at safe boundaries without interrupting inference or tools.
         """
-        raw_fn = self.raw_fn()
+        config = self.config
+        provider = self.provider
+        if route is not None:
+            if not self.interactive or evaluation is not None or not self._owns_clients:
+                raise ValueError("Routing requires the foreground terminal session")
+            from .providers import RAW_FNS
+
+            config = route.config
+            provider = route.choice.provider
+            raw_fn = RAW_FNS.get(provider)
+        else:
+            raw_fn = self.raw_fn()
         if raw_fn is None:
             if evaluation is not None:
                 from .eval_policy import EvaluationError
@@ -175,7 +187,6 @@ class AgentSession:
             tools = getattr(self.chat_state, "tools", None)
         if tool_map is _UNSET:
             tool_map = getattr(self.chat_state, "tool_map", {}) or {}
-        config = self.config
         if self.budgets.turn_token_budget is not None:
             config = dict(config)
             config["turn_token_budget"] = self.budgets.turn_token_budget
@@ -185,7 +196,7 @@ class AgentSession:
             with self.agent_scope():
                 return chat_turn(
                     config,
-                    self.provider,
+                    provider,
                     raw_fn,
                     messages,
                     tools,
@@ -201,6 +212,7 @@ class AgentSession:
                     input_fn=input_fn,
                     steering_fn=steering_fn,
                     evaluation=evaluation,
+                    route=route,
                 )
         finally:
             # A skill can raise a finite session budget, never cap an

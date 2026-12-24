@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass, field
 
 
-MODELS = ("openai/gpt-4.1-nano", "google/gemini-2.5-flash-lite")
+MODELS = ("openai/gpt-4.1-nano", "google/gemini-2.5-flash-lite", "qwen/qwen4-35b-a3b")
 AGENTS = ("conch", "pi", "omp")
 MAX_REQUEST_BYTES = 65536
 MAX_PRICE = {"prompt": 0.1, "completion": 0.4, "request": 0}  # USD per million tokens

@@ -2,7 +2,7 @@ import io
 import unittest
 from unittest.mock import patch
 
-from conch.providers import error_response
+from conch.providers import PROVIDER_TOOL_LIMITS, error_response
 from conch.runtime import chat_turn, compress_context
 
 
@@ -83,7 +83,9 @@ class TestExactRequestAuthorization(unittest.TestCase):
                 return error_response("connection timed out")
             return {"content": "ok", "tool_calls": None, "_usage": {}}
 
-        tools = [_tool(f"tool_{index}") for index in range(20)]
+        limit = PROVIDER_TOOL_LIMITS["custom"]
+        tools = [_tool(f"tool_{index}") for index in range(limit)]
+        tools.append(_tool("lookup_invoice"))
         with patch("sys.stderr", io.StringIO()), patch(
             "conch.runtime.time.sleep"
         ):
@@ -91,16 +93,15 @@ class TestExactRequestAuthorization(unittest.TestCase):
                 {"provider": "custom"},
                 "custom",
                 raw_fn,
-                [{"role": "user", "content": "use tool_19"}],
+                [{"role": "user", "content": "use lookup_invoice"}],
                 tools,
                 {},
                 {},
                 max_tool_rounds=2,
             )
         self.assertEqual(seen[0], seen[1])
-        from conch.providers import PROVIDER_TOOL_LIMITS
-
-        self.assertLessEqual(len(seen[0]), PROVIDER_TOOL_LIMITS["custom"])
+        self.assertIn("lookup_invoice", seen[0])
+        self.assertLessEqual(len(seen[0]), limit)
         self.assertLess(len(seen[0]), len(tools))
 
 

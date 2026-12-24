@@ -767,7 +767,18 @@ def cmd_rotate(ctx: Context, args) -> int:
             human.append(f"{name}: value from {source} looks wrong — {problem}")
             continue
         if source != "prompt":
-            status, detail = _verify_value(ctx, inventory, c, candidate)
+            # MCP references have no standalone verifier. Only the exact
+            # value consumed by every successful handshake in step 2 is
+            # verified; a different stdin or shell value cannot inherit it.
+            if c.service == "mcp-ref" and c.status == OK and candidate == inventory.values.get(c.name):
+                consumers = [row for row in checked if row.service == "mcp-server"
+                             and c.name in row.extra.get("refs", ())]
+                if not consumers or any(row.status != OK for row in consumers):
+                    human.append(f"{name}: not saved; not all MCP consumers verified")
+                    continue
+                status, detail = c.status, c.detail
+            else:
+                status, detail = _verify_value(ctx, inventory, c, candidate)
             out.say(f"  {out.c('1', name)} from {source}: {out.status(status)} — {detail}")
             if status != OK:
                 human.append(f"{name}: no verified replacement from {source} ({detail})")

@@ -403,6 +403,18 @@ class TestSetImportRotate(KeysCase):
             self.assertEqual(config_mod.read_env_manifest()["keys"]["OPENROUTER_API_KEY"]["set_by"],
                              "conch keys rotate")
 
+    def test_rotation_does_not_transfer_a_server_verdict_to_different_stdin(self):
+        self.write_env(f"OPENROUTER_API_KEY={GOOD_OR}\n")
+        self.write_mcp({"hosted": {"type": "http", "url": self.services.mcp_url,
+                                   "headers": {"Authorization": "Bearer ${MCP_HOSTED_TOKEN}"}}})
+        env = {"MCP_HOSTED_TOKEN": MCP_TOKEN}
+        _, data = self.run_json(["rotate", "--stdin", "--yes"], env, stdin="MCP_HOSTED_TOKEN=unverified-value\n")
+        self.assertNotIn("MCP_HOSTED_TOKEN", data["changed"])
+        self.assertNotIn("MCP_HOSTED_TOKEN", self.env_path.read_text())
+        code, data = self.run_json(["rotate", "--from-env", "--yes"], env)
+        self.assertEqual(code, 0, data["problems"])
+        self.assertIn("MCP_HOSTED_TOKEN", data["changed"])
+
     def test_rotate_stdin_dotenv(self):
         code, data = self.run_json(["rotate", "--stdin", "--yes"],
                                    stdin=f"# rotated\nOPENROUTER_API_KEY={GOOD_OR}\n")

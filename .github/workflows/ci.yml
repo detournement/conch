@@ -86,7 +86,8 @@ jobs:
           if ($LASTEXITCODE) { throw 'Cannot select WSL2' }
           wsl --install --web-download --no-launch -d Ubuntu-24.04
           if ($LASTEXITCODE) { throw 'WSL2 distribution installation failed' }
-          git archive -o source.tar HEAD conch bin shell install.sh pyproject.toml README.md LICENSE CHANGELOG.md MANIFEST.in tools/check_install.py
+          # Git for Windows also applies autocrlf when exporting a tar archive.
+          git -c core.autocrlf=false -c core.eol=lf archive -o source.tar HEAD conch bin shell install.sh pyproject.toml README.md LICENSE CHANGELOG.md MANIFEST.in tools/check_install.py
           if ($LASTEXITCODE) { throw 'Cannot archive candidate' }
           $script = @'
           set -eu

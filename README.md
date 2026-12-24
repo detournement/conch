@@ -182,6 +182,49 @@ cost when available. The [baseline](tools/benchmark-baseline.json) measures
 the **released** Conch in the image, not the uncommitted working tree.
 Two focused tasks are a reproducibility check, not a leaderboard.
 
+### Check the routing comparison (unreleased)
+
+`tools/benchmark_routing.py` compares manual OpenRouter selection with
+balanced routing using local rules, Jev or OpenAI Decisions. All arms get
+the same file tools. The explicit coding assignment is Qwen4 35B A3B;
+the manual model is GPT-4.1 nano. This tests a specific assignment and
+**only the coding role**, not general routing quality.
+
+For the offline check, use a source checkout containing the original
+baseline commit. Build from tracked package files only. Clone
+[QuixBugs](https://github.com/jkoppel/QuixBugs) and
+[Exercism Python](https://github.com/exercism/python) into `quix` and
+`exercism` under a scratch directory. The loader reads the exact Git
+objects pinned in `tools/routing_cases.py`, not the working copies.
+
+```sh
+scratch=$(mktemp -d)
+git clone -q https://github.com/jkoppel/QuixBugs "$scratch/quix"
+git clone -q https://github.com/exercism/python "$scratch/exercism"
+mkdir "$scratch/image"
+git archive HEAD conch pyproject.toml README.md LICENSE MANIFEST.in CHANGELOG.md |
+  tar -xf - -C "$scratch/image"
+image=$(docker build -q -f - "$scratch/image" <<'EOF'
+FROM python:3.12-slim-bookworm
+COPY . /src/
+RUN pip install --no-cache-dir /src && rm -rf /src
+ENV HOME=/tmp/home
+USER 65534:65534
+WORKDIR /tmp
+EOF
+)
+python3 tools/benchmark_routing.py --image "$image" --corpus "$scratch" --output "$scratch/offline.json"
+```
+
+This runs the failing original and passing reference for each task in
+separate networkless containers, then plans manual and local routes without
+calling a model. **`--live-usd` spends money.** It requires all three API
+keys and sets the aggregate limit for one invocation, including decisions
+and failures. Unknown metering stops new admissions; a reservation is not
+a bill. Never start another run to bypass a stop. See the
+[interrupted pilot](tools/benchmark-routing-pilot.json) for the control
+hashes, local timings and unavailable hosted results.
+
 ### Intelligent routing (unreleased, opt-in)
 
 **Manual selection stays the default.** In interactive chat, `/routing` opens

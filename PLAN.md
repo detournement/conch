@@ -57,6 +57,18 @@ fraction of turns pinned or downgraded. Require zero unauthorized routes,
 credential disclosures or permission changes. No measured advantage or
 live classifier entitlement is implied by the offline protocol tests.
 
+[Candidate evidence](tools/benchmark-routing-pilot.json): all 50 originals
+failed and all 50 references passed held-out checks. These are **single-file**
+tasks: two Conch regressions, 24 QuixBugs repairs and 24 Exercism Python
+implementations. Multi-file, permission and broader role comparisons are
+still open. The first local pass misclassified a coding prompt because a
+reference URL contained `/docs/`. After excluding URLs from local intent,
+50/50 planned the coding role. This is a regression check, not an unseen
+accuracy estimate. OpenAI Decisions rejected the pilot without usage and
+Jev fell back locally at 67% confidence. The spend guard stopped all new
+requests before any coding inference. No completion, end-to-end speed or
+total cost comparison is available. Manual selection remains the default.
+
 ### Install and upgrade reliability — release gate for 1.2
 
 **Target: 100% recoverable installs and upgrades in the supported matrix.**
@@ -67,9 +79,13 @@ This is a release criterion, not a guarantee about published installers.
 The checkout installer and self-updater share preflight, staged activation
 and standalone recovery. `tools/check_install.py` exercises real installs
 in a disposable home. `--matrix` adds editable upgrades from 1.0.9 and 1.1.0
-and `uv tool` / `pipx` recovery. Keep the gate open pending the separately
-hosted bootstrap, native WSL2, live daemon and conversation continuity,
-and published matrix results.
+and `uv tool` / `pipx` recovery. A foreground daemon must answer with the
+same managed key during a version-changing Git upgrade and rollback;
+after restarts the same saved conversation must reopen and export intact.
+The matching website bootstrap is staged separately. Deploy it only after
+the public archive contains `conch.website`; older archives are rejected.
+Keep the gate open for any missing platform, authentication, security or
+live routing proof.
 
 1. **One read-only preflight.** Have the website installer, checkout
    `install.sh`, `conch update --check` and `/update` use the same inventory

@@ -14,6 +14,12 @@ Releases before 0.6.0 predate this changelog.
 - Read-only install preflight, staged self-updates, `conch update --rollback`
   and a standalone recovery command for broken launchers. Checkout updates
   preserve local work and stop on conflicting later edits.
+- Support for the new website installer to stage private venv, uv and pipx
+  updates, verify both commands and restore launchers and source records
+  on rollback. The website must deploy its matching installer separately.
+- A 50-task routing comparison with independent grading controls, explicit
+  spend limits and a stop on missing usage. The first live pilot stopped
+  before coding inference; no completion or cost advantage is established.
 - `conch setup --check` now checks login or model metadata without generation.
   Use `--check --probe` for a potentially billable native tool check. Failed
   credential verification no longer silently replaces a saved key.

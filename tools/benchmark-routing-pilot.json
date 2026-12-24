@@ -1,0 +1,771 @@
+{
+  "released": false,
+  "scope": "Single-file coding tasks only. No verified model completions; offline decisions are not coding results.",
+  "revisions": {
+    "conch": "06a4adcd5dee14c2576da54ffb44ceccfb0100e7",
+    "quix": "4257f44b0ff1181dedaedee6a447e133219fcebf",
+    "exercism": "e3373ab30ad213d29aa0abf6c5f1e24da3c2c512"
+  },
+  "grader_image": "sha256:d72fe9053bb2eb2748456a14e2eff3fd102c99c5698140ba2563d0b3c5953983",
+  "controls": {
+    "conch/theme-aliases": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "adfcc45cdbd6da36370e812fd432ccba506ffb048878f65275b5a49fcad1c121",
+      "checks_sha256": "7979da378cccf204b9b7278b1ad7b663252bb2fa4b79199756453a4e02efe60b"
+    },
+    "conch/routing-samples": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "efa15b0808d563ac39b86fcfda039e791eefc5258ac0deaa4d6ad7da1973cc4e",
+      "checks_sha256": "5b684439b595c8fd1366cf94d59b65cd27b15d7993c0bfeffccb939f4b94fe89"
+    },
+    "quix/bitcount": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "585fc5e7140a87d698574ad74acfd4cf5de4e03e460dea7e87725e2694b60b8c",
+      "checks_sha256": "99ce708f7fbd03984ce6069508f226f00e9810d2e293702b536865eb27465690"
+    },
+    "exercism/leap": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "48e4d658d1170efdd86432c2efa0291e0a088cb5c73ee4ec85b649ea09c5b47f",
+      "checks_sha256": "944824ec0e4a31e4aeeceb997af78f6d45c0a44430d16b20e0895ef0dff8b19a"
+    },
+    "quix/bucketsort": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "1cc4197c2ee524ec8dd3a45c0e943acf31fa429cb8b179195334f51ff939b9fd",
+      "checks_sha256": "a908f55940a339ddf2ccdfe556e5ec2d240d8881ff1f9d3ccda0bbc12966be41"
+    },
+    "exercism/two-fer": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "600aa175b627d620d7c1e2e23255e8325c47756f03b6ed3f42a1cb123a7ccd3f",
+      "checks_sha256": "375d0c403159a812526b7e552cf08a1b86ec2f21ba146bb42143bf26c7e93ffc"
+    },
+    "quix/find_first_in_sorted": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "59bdf7033f9b0f0f63aed032d18e89f30e333eee8689354b666d12ef4d7e3fda",
+      "checks_sha256": "df48c4a0a954ddc0ada5200cc58decf285a596b4d29fc42bc5d8f38380c56ee1"
+    },
+    "exercism/acronym": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "2f8a38c467eb2d913cfcf15ec7f334cd5ba84dae4be24512fc2fedcabdf1a38d",
+      "checks_sha256": "cb7d9bfad94139e90116f61bc1f8dd422c4e4af7c1e128281035320d771883f4"
+    },
+    "quix/find_in_sorted": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "b640b4bcb1b2c0f7875de8f13df191f4e61ddf7e6fbdcfc42d477ec60885d3c7",
+      "checks_sha256": "d2d88aa3f70fb3776f6927c8d2e1d9893cfc206762a54003b0891cfe19207e95"
+    },
+    "exercism/anagram": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "17e82073db3b14f57cca0e782783c60d3d60d04ca5c38e66341fd13e10aff7da",
+      "checks_sha256": "0431638beba3e6ea644182f1d7de73f327ca081666a0e129d70c4c0ba704c0c5"
+    },
+    "quix/gcd": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "d68e155c2af40d787f617f03c596005edabee3d9e33626b9185d83650895636f",
+      "checks_sha256": "81c486840113ae16b7498ec8b0645a1ff6f96c84d8ea585da6972eb3c49f77ba"
+    },
+    "exercism/armstrong-numbers": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "7ea5e1496467402dac33f84dfa071d84d8e8c723513f6870a5b312a589c46600",
+      "checks_sha256": "ab550afa3bff1a17abaa9053a8ea0ecdb060ac339c71d600de748faa6a6b7268"
+    },
+    "quix/get_factors": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "7eff7ef2adbb266142cf20e8fa64b05b16ec7e1536a20fa10f036091b1d3290d",
+      "checks_sha256": "eaf8970e6c5b321e3309d496887b264f5c66b4b735a6cb0ca38943c1b84cac0d"
+    },
+    "exercism/darts": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "4c91344eb61974bf267a0ebf546037598c9d65ed58db141c8696ecb07afc7956",
+      "checks_sha256": "a637633053505c3f79dae807c5561590842ae9bcfed3433c44c702fc0f9acc91"
+    },
+    "quix/hanoi": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "edd1ceeb79b556a6d15e3bc21f625c5776b46c10f94a754531d39a6f7e120f9e",
+      "checks_sha256": "57dd8d7f3e0361738caf8fe275159e945a714295092383f517b01ca19d62a88b"
+    },
+    "exercism/difference-of-squares": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "8807c23bbb61612c69cd0bf181345055b8b065cb9712c9e5022296567e6cf13d",
+      "checks_sha256": "2d99cf29635c39576823d645397be3ab3e1e5f38129d1f91e930ceb3b6f202fd"
+    },
+    "quix/is_valid_parenthesization": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "2340cddfce49b055a5a7a70c3341351bf130702512278bafaed5d5b345d0ba60",
+      "checks_sha256": "0516ce533a9901e877c393171e35574a8edc8f6d90b07d307ee51e600adb146a"
+    },
+    "exercism/grains": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "94f0a86cbe877cbd5c3278aa0127f46c618913d91856b1a3f6a15718e093c810",
+      "checks_sha256": "9cac2ad41d84be57f3fd5067f90d60c5b3b887d904610a3504d7c327e351fdab"
+    },
+    "quix/rpn_eval": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "4a473b1beaa9eb8155fcb079917e390d0584d8ebdfc6d6d8c88069609854194a",
+      "checks_sha256": "4609d9b9dd52864950f2ce17fd8642461df61172c5b023025b62764d310d94cc"
+    },
+    "exercism/hamming": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "e2c959e12300fe56e9fa97e6ffab566bbfef05fb6879bc63174e925e8c7fd62a",
+      "checks_sha256": "5f65dcc060f24bf90803ee73e3884df9343d37a8ebdde9fdcc74be405e564c9e"
+    },
+    "quix/kth": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "505b7d8079de35173a8371dc40e6064d12f597441e1e7c49b782ed3892c37e7b",
+      "checks_sha256": "4bf96e7f2bb447ec8f1f9b9496181147a5de333bfd62b6bda6f0f0d328051655"
+    },
+    "exercism/isogram": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "45c3fed548692cf328d05f9411340f1fe87799b40e0cb8714dfebf09cde8dd72",
+      "checks_sha256": "f8f8a94adc8093db73c9f333b255827d04e9abb74196c777a259d47a6af311e7"
+    },
+    "quix/lcs_length": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "ab35b03aa24601348e41e39b70514c9837d5d029009862c0b1d9c90e09b9f532",
+      "checks_sha256": "178b6cb6fb5143963f542ac3e9756a00b3ac48e5972c4cda3331fc90bce49b78"
+    },
+    "exercism/luhn": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "b6e0478001be928db7981864f123019011b818072dfb630ea42d6349fbb46f2b",
+      "checks_sha256": "691391c4202fc61545ac22deebc9d699aca903a558d68d4f4537c93cf5670e9d"
+    },
+    "quix/shunting_yard": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "b010f04bbfc6158888d97498cc8e0adb323b9f8285fbf5b908c7d4c8c48cfb68",
+      "checks_sha256": "e6bd1f7ea88d4d21c1bc9bd583103a3d7f1e11862a3070fa742b28dcbf9ca80b"
+    },
+    "exercism/matching-brackets": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "4ef34ca43dc6bfeb9a9d91aa97be3b56ee4f51e237c86cd7b45cf78f7621b1dc",
+      "checks_sha256": "d1bfc4deeda90121bedc9c00b9a68157a6e32a6e3698f99b3ef89d5f4a3c3e12"
+    },
+    "quix/lis": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "fe9e751f62674299be95f5026c30c778ec331eb449caaa9a13f6b2908e44a016",
+      "checks_sha256": "45990979f4423a2b5a09535aa2e1bd3d5af2b9ddb9417db1889bff779cdaa6f0"
+    },
+    "exercism/matrix": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "406d4eee92596abfbd1cebdd1afec54c44b8d81ef29972a3f1630062c00053ed",
+      "checks_sha256": "6215272a3a0733fbde7fb4190d0ce341c5a575509b54fdad2fdd646e7bc960b4"
+    },
+    "quix/max_sublist_sum": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "aab26d9f3984f177adcff110fe72de97e54c5f85ad476c38e49c949a873d85b5",
+      "checks_sha256": "968ceefde96ee3a9df0744db0d315b4bb48888c6328320208297cb5b0d7a890e"
+    },
+    "exercism/pangram": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "3474ce1ea267159c13470a2c4db286ea94547c7e642010308e1b122313c3aae1",
+      "checks_sha256": "9e6d1510057d10c56bf9e913db1db1fffa188a9f1e2c897cdcc4e118b18a288a"
+    },
+    "quix/mergesort": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "9e1911f1da8b7535c52d19f73d32238e72066b859a853c09cbd2644214f79d61",
+      "checks_sha256": "7d29381f1772a97ee65661a083e405e512bb58c8dc2fc587300634e3cc9697b2"
+    },
+    "exercism/raindrops": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "34c3b81047f6e1ed793ac659781dce7d8248638bb1d1986bfaa9de698e38c632",
+      "checks_sha256": "9fb1ac58d25c7bb28eafeb1aeeda9c34f2a762cb4e3a7a82933fc182e5c531c8"
+    },
+    "quix/next_palindrome": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "e383f403abe2f85fff232871f691b560d5aadd6cccbfbbf205d25099abe734ce",
+      "checks_sha256": "c2dffc8fdf22c96cf8a1a1b58633e23a04b631f904fa426bbf61cb91e20a7e85"
+    },
+    "exercism/reverse-string": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "5bc26dc9f0d0f2b775dbac358c48a160e16ab1ddda2f584dcd7940f08803024a",
+      "checks_sha256": "e908de094f858ecfb723f418f68e5fc95387a36755c43e72de000f9a3ddf6004"
+    },
+    "quix/next_permutation": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "14ffc36c80bf3bba8db91b7e0fa6be14a8011130ddeaccf33ed62638eac1b25b",
+      "checks_sha256": "7707d0729fcfd0f134e5b46a17b5e83022f6255aed12395d076c62a47ae69368"
+    },
+    "exercism/roman-numerals": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "667d711bd2d7063d07858fcceace6caa72bc19035bbb9e75c2d2bfde105f9b0a",
+      "checks_sha256": "bcd57e5dd4851481e44c919e1a3eda5e5824e52fcba79e359ee30b1a1ffec4e1"
+    },
+    "quix/pascal": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "4445ef075a5f987d005bba5587c58f4697a90675be09171af2ca4009f64824a1",
+      "checks_sha256": "83a4c00cb4e3ebe347aa5f445dfe1286d9920bad1a3b691b63ec9e43e93abb5e"
+    },
+    "exercism/run-length-encoding": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "c3b0b67c4405c2fa57775afb84b570dd219a3bc3bf4a1c1de68fce20454d2f9c",
+      "checks_sha256": "b4f0e855ff2764522bcbf9f7e4b613f3f1b743fd90cd4402bbc855262811eb50"
+    },
+    "quix/possible_change": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "e21854dbb1a8f299bab639e71797a14989ab6bd6b700665a2056c48a70154917",
+      "checks_sha256": "06ca1a3099eb1d173e14ec791ce88595f338026c34896ef70815dce1d9189726"
+    },
+    "exercism/scrabble-score": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "f9c953efbc6734754c10fa32aaa308cdc06004ae1b7fdb552fdb4ab6b346986b",
+      "checks_sha256": "8ce0b547469afa10fb87fdf2de4eaf1c0156ead1b61747ee3e000b50fdf0fcdb"
+    },
+    "quix/powerset": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "3e3deb045ed61fbe82725cd7e7b0fb4d00f411f87f0f91358109ec0204c61ae9",
+      "checks_sha256": "ceff946ee91b4cf8d9416c0c10ee47fc68b560147d0927349b5e31aeb3760add"
+    },
+    "exercism/sum-of-multiples": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "925573f7076c10859f7d9b64472269747d5302fe81ec4aa37c33cb4b0408f5bb",
+      "checks_sha256": "dded515f0b3a17988c8ba7809b269ad50ffe88a1e031c782f706570751bb4873"
+    },
+    "quix/quicksort": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "4bc023d77dcdaeaaf5b284a03eecf0f73765ff216efecadd1d5ed78382ac89a3",
+      "checks_sha256": "d3029c295efccf68fc877da44fce50e49559a8280ced175193a31e655c6952b8"
+    },
+    "exercism/triangle": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "974b12da85b045c2494511e1a95dc59d712bc18953e564b6f35cbca157dbc870",
+      "checks_sha256": "86f89f39925b9a70935e0d7742ddc3421d47d528343cfa70a7a48ce99d4f4450"
+    },
+    "quix/sieve": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "577f762267c71617107ca3ec8d509012a7d6b692fb94432f943cd5b694ad5ffc",
+      "checks_sha256": "82113e17b1a2d52b61d452a94ee7cce6ff91a953180f6b6c3dabaffd256416f6"
+    },
+    "exercism/word-count": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "a0c9790c56b4e6c5e312797cee0aa83e63f5a6e409db017b5156b0af068ebaae",
+      "checks_sha256": "1a83128c4efd875d8165f139311f8cafa241df176e613409a3b1760050b6ce98"
+    },
+    "quix/subsequences": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "0566273a521b768c0f9d8ba33d95bc7a10447b654327ad0d3460500245bef7c3",
+      "checks_sha256": "fbdd951f1491098e602d948df2498e6963fc2c98c3cc10934e75aac863c1fb92"
+    },
+    "exercism/flatten-array": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "401ea326018afe24c8ddc88dc3bdef0a4366c77cc3dc6151dbbd724f1be0f55e",
+      "checks_sha256": "88a1510df01d2da2deed1072b759e4c6766b18fa22c4eac4eaf124d17b91dbca"
+    },
+    "quix/to_base": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "e6f2d42474e4e641f08d2e6d5c0e8c8bf8a540e79aaaf1ab903031c163193744",
+      "checks_sha256": "01dee87c565d7ba361f48b358f5db4f8f2bd34b5c645df06b374dd481059ed2d"
+    },
+    "exercism/collatz-conjecture": {
+      "original": "failed",
+      "reference": "passed",
+      "source_sha256": "6feeaf8a1ef1995b84334c67f653029c1ed38da8fc04988092b38219347667d7",
+      "checks_sha256": "2779f7984236aaa869812a1b7840b5766cc70e94af73ea3288464288413286b0"
+    }
+  },
+  "offline": {
+    "revision": "dd7beee07a3d627563db8780200e83ec026a77f0",
+    "summary": {
+      "tasks": 50,
+      "manual": 50,
+      "correct_coding_role": 50,
+      "median_local_seconds": 0.000115,
+      "p95_local_seconds": 0.00279
+    },
+    "plans": [
+      {
+        "task": "conch/theme-aliases",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "standard",
+        "decision_seconds": 0.00362
+      },
+      {
+        "task": "quix/bucketsort",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "light",
+        "decision_seconds": 8e-05
+      },
+      {
+        "task": "conch/routing-samples",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "standard",
+        "decision_seconds": 0.00225
+      },
+      {
+        "task": "quix/bitcount",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "light",
+        "decision_seconds": 0.00216
+      },
+      {
+        "task": "exercism/leap",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "standard",
+        "decision_seconds": 0.00296
+      },
+      {
+        "task": "exercism/acronym",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "standard",
+        "decision_seconds": 0.0001
+      },
+      {
+        "task": "quix/find_in_sorted",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "light",
+        "decision_seconds": 7e-05
+      },
+      {
+        "task": "quix/find_first_in_sorted",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "light",
+        "decision_seconds": 0.0023
+      },
+      {
+        "task": "exercism/two-fer",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "standard",
+        "decision_seconds": 0.00239
+      },
+      {
+        "task": "quix/gcd",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "light",
+        "decision_seconds": 8e-05
+      },
+      {
+        "task": "exercism/armstrong-numbers",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "standard",
+        "decision_seconds": 0.0001
+      },
+      {
+        "task": "quix/get_factors",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "light",
+        "decision_seconds": 7e-05
+      },
+      {
+        "task": "exercism/anagram",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "standard",
+        "decision_seconds": 0.00239
+      },
+      {
+        "task": "quix/hanoi",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "light",
+        "decision_seconds": 8e-05
+      },
+      {
+        "task": "quix/is_valid_parenthesization",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "light",
+        "decision_seconds": 0.0002
+      },
+      {
+        "task": "exercism/difference-of-squares",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "standard",
+        "decision_seconds": 0.00023
+      },
+      {
+        "task": "exercism/darts",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "standard",
+        "decision_seconds": 0.00279
+      },
+      {
+        "task": "exercism/grains",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "standard",
+        "decision_seconds": 0.0001
+      },
+      {
+        "task": "quix/rpn_eval",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "light",
+        "decision_seconds": 8e-05
+      },
+      {
+        "task": "quix/kth",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "light",
+        "decision_seconds": 7e-05
+      },
+      {
+        "task": "exercism/hamming",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "standard",
+        "decision_seconds": 0.00012
+      },
+      {
+        "task": "exercism/isogram",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "standard",
+        "decision_seconds": 9e-05
+      },
+      {
+        "task": "quix/lcs_length",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "light",
+        "decision_seconds": 7e-05
+      },
+      {
+        "task": "quix/shunting_yard",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "light",
+        "decision_seconds": 7e-05
+      },
+      {
+        "task": "exercism/luhn",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "standard",
+        "decision_seconds": 0.00019
+      },
+      {
+        "task": "quix/lis",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "light",
+        "decision_seconds": 7e-05
+      },
+      {
+        "task": "exercism/matching-brackets",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "standard",
+        "decision_seconds": 0.00013
+      },
+      {
+        "task": "quix/max_sublist_sum",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "light",
+        "decision_seconds": 7e-05
+      },
+      {
+        "task": "exercism/matrix",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "standard",
+        "decision_seconds": 0.00021
+      },
+      {
+        "task": "exercism/pangram",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "standard",
+        "decision_seconds": 0.00014
+      },
+      {
+        "task": "exercism/raindrops",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "standard",
+        "decision_seconds": 0.00011
+      },
+      {
+        "task": "quix/mergesort",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "light",
+        "decision_seconds": 0.00014
+      },
+      {
+        "task": "quix/next_palindrome",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "light",
+        "decision_seconds": 0.00014
+      },
+      {
+        "task": "exercism/reverse-string",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "standard",
+        "decision_seconds": 0.0001
+      },
+      {
+        "task": "quix/next_permutation",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "light",
+        "decision_seconds": 7e-05
+      },
+      {
+        "task": "quix/pascal",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "light",
+        "decision_seconds": 6e-05
+      },
+      {
+        "task": "exercism/roman-numerals",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "standard",
+        "decision_seconds": 0.00018
+      },
+      {
+        "task": "quix/possible_change",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "light",
+        "decision_seconds": 7e-05
+      },
+      {
+        "task": "exercism/run-length-encoding",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "standard",
+        "decision_seconds": 0.00012
+      },
+      {
+        "task": "exercism/scrabble-score",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "standard",
+        "decision_seconds": 0.0001
+      },
+      {
+        "task": "quix/powerset",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "light",
+        "decision_seconds": 7e-05
+      },
+      {
+        "task": "exercism/sum-of-multiples",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "standard",
+        "decision_seconds": 0.00014
+      },
+      {
+        "task": "exercism/triangle",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "standard",
+        "decision_seconds": 0.00013
+      },
+      {
+        "task": "quix/sieve",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "light",
+        "decision_seconds": 7e-05
+      },
+      {
+        "task": "quix/quicksort",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "light",
+        "decision_seconds": 0.00016
+      },
+      {
+        "task": "quix/subsequences",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "light",
+        "decision_seconds": 7e-05
+      },
+      {
+        "task": "exercism/word-count",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "standard",
+        "decision_seconds": 0.00016
+      },
+      {
+        "task": "exercism/flatten-array",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "standard",
+        "decision_seconds": 0.00012
+      },
+      {
+        "task": "quix/to_base",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "light",
+        "decision_seconds": 7e-05
+      },
+      {
+        "task": "exercism/collatz-conjecture",
+        "model": "qwen/qwen4-35b-a3b",
+        "role": "coding",
+        "effort": "standard",
+        "decision_seconds": 0.00015
+      }
+    ]
+  },
+  "pilot": {
+    "revision": "e9833b88d0ff57980d904b15d55de4e5bd5b07e0",
+    "stopped": true,
+    "status": "OpenAI Decisions rejected the request without metering. Separate model metadata GET returned 401. No coding calls sent. The unknown ledger amount is a reservation, not a charge. Jev cost is an estimate from reported tokens.",
+    "total_usd": null,
+    "limit_usd": 2.0,
+    "primary": "openai/gpt-4.1-nano",
+    "coding": "qwen/qwen4-35b-a3b",
+    "calls": 4,
+    "tokens": 1024,
+    "ledger": {
+      "known": {
+        "requests": 1,
+        "usd": 1.2159e-05
+      },
+      "unknown": {
+        "requests": 1,
+        "usd": 0.01
+      }
+    },
+    "rows": [
+      {
+        "task": "conch/theme-aliases",
+        "arm": "openai",
+        "repeat": 1,
+        "status": "error",
+        "decision_usd": null,
+        "decision_seconds": 0.24603,
+        "role": "coding",
+        "effort": "standard",
+        "route": "balanced \u00b7 coding/standard \u2192 openrouter/qwen/qwen4-35b-a3b \u00b7 local (openai: classifier request rejected) \u00b7 role assignment",
+        "fallback": true,
+        "role_correct": true,
+        "reason": "missing_or_invalid_cost",
+        "elapsed_seconds": 0.248,
+        "calls": 0,
+        "tool_requests": 0,
+        "observed_models": [],
+        "coding_usd": null
+      },
+      {
+        "task": "conch/theme-aliases",
+        "arm": "local",
+        "repeat": 1,
+        "status": "error",
+        "decision_usd": 0,
+        "decision_seconds": 0.00233,
+        "role": "coding",
+        "effort": "standard",
+        "route": "balanced \u00b7 coding/standard \u2192 openrouter/qwen/qwen4-35b-a3b \u00b7 local \u00b7 role assignment",
+        "fallback": false,
+        "role_correct": true,
+        "model": "qwen/qwen4-35b-a3b",
+        "reason": "metering_stopped",
+        "elapsed_seconds": 0.598,
+        "calls": 0,
+        "tool_requests": 0,
+        "observed_models": [],
+        "coding_usd": null
+      },
+      {
+        "task": "conch/theme-aliases",
+        "arm": "manual",
+        "repeat": 1,
+        "status": "error",
+        "decision_usd": 0,
+        "decision_seconds": 0,
+        "model": "openai/gpt-4.1-nano",
+        "reason": "metering_stopped",
+        "elapsed_seconds": 0.6,
+        "calls": 0,
+        "tool_requests": 0,
+        "observed_models": [],
+        "coding_usd": null
+      },
+      {
+        "task": "conch/theme-aliases",
+        "arm": "jev",
+        "repeat": 1,
+        "status": "error",
+        "decision_usd": 1.2159e-05,
+        "decision_seconds": 0.24816,
+        "role": "coding",
+        "effort": "standard",
+        "route": "balanced \u00b7 coding/standard \u2192 openrouter/qwen/qwen4-35b-a3b \u00b7 local (low confidence: jev 67% \u00b7 ~$0.000012) \u00b7 role assignment",
+        "fallback": true,
+        "role_correct": true,
+        "model": "qwen/qwen4-35b-a3b",
+        "reason": "metering_stopped",
+        "elapsed_seconds": 0.608,
+        "calls": 0,
+        "tool_requests": 0,
+        "observed_models": [],
+        "coding_usd": null
+      }
+    ]
+  }
+}

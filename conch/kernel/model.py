@@ -118,10 +118,10 @@ MISSION_TRANSITIONS = {
     }),
     MissionState.WAITING_APPROVAL: frozenset({
         MissionState.READY, MissionState.PAUSED, MissionState.CANCELLED,
-        MissionState.FAILED,
+        MissionState.FAILED, MissionState.WAITING_INPUT, MissionState.SUCCEEDED,
     }),
     MissionState.PAUSED: frozenset({
-        MissionState.READY, MissionState.CANCELLED,
+        MissionState.READY, MissionState.CANCELLED, MissionState.WAITING_APPROVAL,
     }),
     MissionState.SUCCEEDED: frozenset(),
     MissionState.FAILED: frozenset(),
@@ -718,11 +718,11 @@ def normalize_spec(spec: Dict[str, Any],
         "run_once", "misfire_policy", "catch_up_limit",
         "session_wall_seconds", "session_max_tool_rounds",
         "session_token_budget", "principal", "notify",
-        "review", "allow_model_completion", "fleet",
+        "review", "allow_model_completion", "fleet", "autonomy",
     }
     extra = {}
     unknown = set(spec) - known
-    if unknown:
+    if unknown and "autonomy" not in spec:
         from ..plugins import extensions, load_builtin_plugins
 
         load_builtin_plugins()
@@ -900,6 +900,10 @@ def normalize_spec(spec: Dict[str, Any],
         if raw < 1:
             raise KernelError(f"mission spec {key} must be positive")
         normalized[key] = min(raw, SESSION_CEILINGS[key])
+    if "autonomy" in spec:
+        from .autonomy import normalize_autonomy
+
+        normalize_autonomy(spec, normalized)
     if "allow_model_completion" in spec:
         if not isinstance(spec["allow_model_completion"], bool):
             raise KernelError(

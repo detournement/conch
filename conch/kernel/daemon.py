@@ -52,6 +52,7 @@ from .model import (
     ApprovalError,
     KernelError,
     MissionKind,
+    MissionState,
     StaleGenerationError,
 )
 from .store import MissionStore, default_kernel_dir, default_state_dir
@@ -628,6 +629,12 @@ class EdgeDaemon:
         from ..channels import ChannelManager
 
         manager = ChannelManager(self.config)
+        if payload.get("approval_id"):
+            target = manager.get(channel)
+            if not target or not target.sender_allowed(payload["sender"]):
+                return False, "", "approval destination unavailable or not allowlisted"
+            ok, detail = manager.notify(text, channel=channel, thread_id=payload["thread_id"])
+            return ok, channel if ok else "", "" if ok else str(detail)
         target = channel or (self.config.get("notify_channel") or "")
         pushed, _push_detail = manager.push_interrupt(
             text, title=str(payload.get("title") or "conch"),
@@ -670,6 +677,17 @@ class EdgeDaemon:
                     item["outbox_id"], "malformed payload", permanent=True
                 )
                 continue
+            if payload.get("approval_id"):
+                request = self.store.get_approval(payload["approval_id"])
+                if (not request or request["status"] != "pending"
+                        or request["expires_at"] <= self.store.clock()):
+                    self.store.mark_outbox_failed(item["outbox_id"], "approval closed", permanent=True)
+                    continue
+                mission = self.store.get_mission(request["mission_id"])
+                if mission["status"] != MissionState.WAITING_APPROVAL or mission["stop_requested"]:
+                    self.store.mark_outbox_failed(item["outbox_id"], "mission not awaiting approval",
+                                                  permanent=mission["status"] in MissionState.TERMINAL)
+                    continue
             try:
                 ok, transport, error = self._notify(payload)
             except Exception as exc:
@@ -871,6 +889,10 @@ class EdgeDaemon:
             return {"ok": True}
         if op == "mission.resume":
             self.engine.resume_mission(str(args.get("mission_id") or ""))
+            return {"ok": True}
+        if op == "mission.resolve":
+            self.engine.resolve_action(str(args.get("mission_id") or ""),
+                                       str(args.get("action_id") or ""), str(args.get("status") or ""))
             return {"ok": True}
         if op == "mission.abort":
             self.engine.abort_mission(str(args.get("mission_id") or ""))

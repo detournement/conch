@@ -297,9 +297,9 @@ def clamp_envelope(worker: Dict[str, Any], *,
     caller = caller or OWNER_AUTHORITY
     ceiling = worker_ceiling(worker)
     caller_tools = _names(caller.get("tools"))
-    caller_actions = _names(caller.get("actions")) or frozenset(
-        ActionClass.ALL
-    )
+    caller_actions = _names(caller.get("actions"))
+    if caller_actions is None:
+        caller_actions = ActionClass.ALL
     caller_data = str(caller.get("data") or DataClassification.RESTRICTED)
 
     allowed_tools = set(ceiling["tools"])
@@ -390,9 +390,7 @@ def mission_fleet_authority(fleet_spec: Dict[str, Any]) -> Dict[str, Any]:
             list(spec["tools"]) if isinstance(spec.get("tools"), list)
             else None
         ),
-        "actions": frozenset(
-            spec.get("actions") or DEFAULT_WORKER_ACTIONS
-        ),
+        "actions": frozenset(spec.get("actions", DEFAULT_WORKER_ACTIONS)),
         "data": str(spec.get("data") or DataClassification.INTERNAL),
         "token_budget": int(spec.get("token_budget") or 200000),
     }

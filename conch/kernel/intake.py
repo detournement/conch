@@ -38,7 +38,7 @@ from __future__ import annotations
 import time
 from typing import Callable, Optional
 
-from .model import KernelError
+from .model import ApprovalStatus, KernelError, MissionState, parse_kernel_id
 
 INTAKE_LEASE_KIND = "channel_intake"
 INTAKE_LEASE_RESOURCE = "channels"
@@ -182,6 +182,7 @@ class ChannelIntake:
             self.config,
             turn_session_factory=self._turn_session,
             mission_input=self._mission_input,
+            mission_decision=self._mission_decision,
         )
 
     def _turn_session(self):
@@ -192,6 +193,31 @@ class ChannelIntake:
             self.config, interactive=False,
             permissions=default_permissions(),
         )
+
+    def _mission_decision(self, approval_id: str, verb: str, message) -> str:
+        """Resolve the one-use nonce only for the exact bound remote origin."""
+        rejected = "Mission decision not accepted."
+        try:
+            if message.channel == "local" or parse_kernel_id(approval_id) != "apr":
+                return rejected
+            request = self.store.get_approval(approval_id)
+            if (not request or request["action_kind"] != "mission_completion"
+                    or request["status"] != ApprovalStatus.PENDING
+                    or request["origin_channel"] != message.channel
+                    or request["origin_thread"] != message.thread_id
+                    or request["origin_sender"] != message.sender):
+                return rejected
+            mission = self.store.get_mission(request["mission_id"])
+            if not mission or mission["status"] != MissionState.WAITING_APPROVAL:
+                return rejected
+            result = self.engine.decide_approval(
+                approval_id, verb, nonce=request["nonce"],
+                origin_channel=message.channel, origin_thread=message.thread_id,
+                origin_sender=message.sender, decided_by=message.sender,
+            )
+        except (KernelError, PermissionError):
+            return rejected
+        return f"Mission completion {result['status']}."
 
     def _mission_input(self, mission_id: str, text: str, message) -> str:
         """Bridge for `input msn-… <text>`: kernel inbox + immediate wake."""

@@ -797,7 +797,10 @@ class ControllerDaemon:
             return {"ok": True, "ceiling": _ceiling_json(ceiling)}
         if op == "mission.adhoc":
             return {"mission_id": ensure_adhoc_mission(self.store)}
-        if op == "task.submit":
+        if op in ("task.submit", "task.submit_scoped"):
+            allowed_workers = args.get("allowed_workers")
+            if op == "task.submit_scoped" and not isinstance(allowed_workers, list):
+                raise KernelError("scoped tasks need an allowed worker list")
             envelope = args.get("envelope")
             if not isinstance(envelope, dict):
                 raise KernelError("task.submit needs an envelope object")
@@ -808,6 +811,9 @@ class ControllerDaemon:
             worker_ref = str(args.get("worker") or "")
             if worker_ref and worker_ref != "auto":
                 worker = self._worker_by_ref(worker_ref)
+                if allowed_workers is not None and worker["name"] not in allowed_workers:
+                    raise KernelError("worker outside allowed workers")
+                allowed_workers = [worker["name"]]
                 clamped = authority.clamp_envelope(
                     worker, tools=validated.tools,
                     actions=validated.action_classes,
@@ -830,7 +836,7 @@ class ControllerDaemon:
                 })
                 validated = TaskEnvelope.from_dict(payload)
             task_id = self.plane.submit(
-                validated,
+                validated, allowed_workers=allowed_workers,
                 required_trust=args.get("required_trust"),
             )
             return {"task_id": task_id}

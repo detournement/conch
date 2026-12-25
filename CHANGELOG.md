@@ -9,6 +9,26 @@ Releases before 0.6.0 predate this changelog.
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-24
+
+### Added
+
+- Opt-in `/mission auto` goals with durable plans, scoped workspaces, checked
+  outcomes, trusted fleet steps and local or origin-bound remote completion
+  review. `/mission reuse` previews a verified plan before making a dry-run copy.
+- Operator-defined file checks and isolated Docker checks gate completion.
+  Review [workspace permissions](docs/SAFETY.md#autonomous-missions) before
+  enabling writes. Upgrade and restart Edge and update Fleet workers before
+  starting [autonomous goals](docs/AUTOMATION.md#autonomous-goals-and-reconnects).
+
+### Fixed
+
+- Interrupted provider calls now schedule short, durable retries, including
+  one-shot missions and restarts while offline. Pending input and the last
+  checkpoint survive. Uncertain effects require inspection rather than replay.
+- Offline attempts no longer spend a session slot. Reported tokens still count.
+  `/missions` shows the next retry. Paused and cancelled work stays stopped.
+
 ## [1.5.0] - 2026-12-24
 
 ### Changed
@@ -1024,6 +1044,7 @@ Releases before 0.6.0 predate this changelog.
   values in place of private deployment identifiers, and the live-test org
   id is now supplied by the environment rather than a hardcoded default.
 
+[1.6.0]: https://github.com/detournement/conch/releases/tag/v1.6.0
 [1.5.0]: https://github.com/detournement/conch/releases/tag/v1.5.0
 [1.1.1]: https://github.com/detournement/conch/releases/tag/v1.1.1
 [1.1.0]: https://github.com/detournement/conch/releases/tag/v1.1.0

@@ -21,7 +21,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from conch.bootstrap import _ShellIntakeGate, start_remote_loop
-from conch.channels import ChannelManager, FakeChannel
+from conch.channels import ChannelManager, FakeChannel, InboundMessage
 from conch.kernel import control
 from conch.kernel.daemon import EdgeDaemon
 from conch.kernel.intake import (
@@ -315,6 +315,123 @@ class TestMissionAddressedInput(IntakeCase):
         self.assertEqual(called, [])
         replies = self.outbound()
         self.assertIn("Mission input failed", replies[0]["text"])
+
+
+class TestMissionDecisions(IntakeCase):
+    def setUp(self):
+        super().setUp()
+        self.daemon = self.make_daemon(self.base_config(fake_allowed_senders="alice,bob"))
+        self.store = self.daemon.store
+        turn = patch.object(RemoteLoop, "_run_turn", return_value="unexpected")
+        self.turn = turn.start()
+        self.addCleanup(turn.stop)
+        self.addCleanup(self.turn.assert_not_called)
+
+    def request(self, kind="mission_completion", channel="fake"):
+        mid = self.daemon.engine.create_mission({"goal": "finish"}, activate=True)
+        self.store.transition_mission(mid, MissionState.ACTIVE)
+        request = self.store.request_approval(
+            mid, kind, {"summary": "private payload"}, origin_channel=channel,
+            origin_sender="alice", origin_thread="t1", ttl_seconds=30,
+        )
+        self.store.transition_mission(mid, MissionState.WAITING_APPROVAL)
+        return mid, request["approval_id"]
+
+    def test_actual_session_requests_review_only_in_bound_thread(self):
+        from tests.test_kernel_engine import ScriptedFactory
+
+        self.daemon.engine._session_factory = ScriptedFactory(script=[
+            {"op": "update_plan", "steps": ["Inspect result"]},
+            {"op": "complete_mission", "text": "Report complete"},
+        ])
+        mid = self.daemon.engine.create_mission({
+            "goal": "Review report", "success_criteria": ["Report complete"],
+            "autonomy": {"approval": {"channel": "fake", "sender": "alice", "thread": "t1"}},
+        })
+        self.daemon.tick()
+        grant, = self.store.pending_approvals()
+        sent, = self.outbound()
+        self.assertEqual(sent["thread_id"], "t1")
+        self.assertIn("Report complete", sent["text"])
+        self.assertIn("approve " + grant["approval_id"], sent["text"])
+        self.assertNotIn(grant["nonce"], sent["text"])
+        self.send_inbound("approve " + grant["approval_id"])
+        self.clock.advance(2)
+        self.daemon.tick()
+        self.assertEqual(self.store.get_mission(mid)["status"], MissionState.SUCCEEDED)
+        self.assertEqual(len(self.daemon.engine._session_factory.calls), 1)
+        self.assertTrue(self.store.replay_matches_live()[0])
+
+    def test_both_decisions_and_replay(self):
+        for verb, status in (("approve", "approved"), ("deny", "denied")):
+            mid, aid = self.request()
+            self.send_inbound(f"{verb} {aid}")
+            self.send_inbound(f"deny {aid}")
+            self.clock.advance(2)
+            self.assertEqual(self.daemon.intake.tick(), 2)
+            self.assertEqual(self.store.get_approval(aid)["status"], status)
+            reply, replay = self.outbound()[-2:]
+            self.assertEqual(reply["thread_id"], "t1")
+            self.assertEqual(reply["text"], f"Mission completion {status}.")
+            self.assertEqual(replay["text"], "Mission decision not accepted.")
+            with self.subTest(verb=verb):
+                expected = (MissionState.SUCCEEDED if verb == "approve"
+                            else MissionState.WAITING_INPUT)
+                self.assertEqual(self.store.get_mission(mid)["status"], expected)
+
+    def test_wrong_origin_action_and_malformed_commands(self):
+        _, aid = self.request()
+        _, local = self.request(channel="local")
+        _, other = self.request(kind="shell")
+        self.send_inbound(f"approve {aid}", sender="mallory")
+        self.send_inbound(f"approve {aid}", sender="bob")
+        self.send_inbound(f"approve {aid}", thread="t2")
+        for text in (f"approve {local}", f"deny {other}", f"approve {aid[:-1]}",
+                     f"approve {aid} now", f"deny #{aid}", "deny", "approve apr-",
+                     f"please approve {aid}"):
+            self.send_inbound(text)
+        self.assertEqual(self.daemon.intake.tick(), 10)
+        self.assertEqual([r["text"] for r in self.outbound()],
+                         ["Mission decision not accepted."] * 10)
+        for key in (aid, local, other):
+            self.assertEqual(self.store.get_approval(key)["status"], "pending")
+
+    def test_local_impersonation_and_shell_without_bridge(self):
+        _, aid = self.request()
+        for loop, channel in (
+            (self.daemon.intake._ensure_loop(), "local"),
+            (RemoteLoop(self.base_config()), "fake"),
+        ):
+            msg = InboundMessage(channel, "alice", f"approve {aid}", "t1")
+            self.assertEqual(loop.handle_inbound(msg), "Mission decision not accepted.")
+        self.assertEqual(self.store.get_approval(aid)["status"], "pending")
+
+    def test_permission_error_and_expiration(self):
+        mid, aid = self.request()
+        self.send_inbound(f"approve {aid}")
+        with patch.object(self.daemon.engine, "decide_approval",
+                          side_effect=PermissionError("private payload")):
+            self.daemon.intake.tick()
+        self.assertEqual(self.store.get_approval(aid)["status"], "pending")
+        self.clock.advance(31)
+        self.send_inbound(f"approve {aid}")
+        self.daemon.intake.tick()
+        self.assertEqual(self.store.get_approval(aid)["status"], "expired")
+        self.assertEqual([r["text"] for r in self.outbound()],
+                         ["Mission decision not accepted."] * 2)
+        self.assertEqual(self.store.get_mission(mid)["status"], MissionState.WAITING_INPUT)
+
+    def test_stopped_missions(self):
+        for state in (MissionState.PAUSED, MissionState.CANCELLED):
+            mid, aid = self.request()
+            self.store.transition_mission(mid, state)
+            self.send_inbound(f"approve {aid}")
+            self.clock.advance(2)
+            self.daemon.intake.tick()
+            self.assertEqual(self.store.get_mission(mid)["status"], state)
+            self.assertNotEqual(self.store.get_approval(aid)["status"], "approved")
+        self.assertEqual([r["text"] for r in self.outbound()],
+                         ["Mission decision not accepted."] * 2)
 
 
 class TestSingleConsumer(IntakeCase):

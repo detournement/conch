@@ -2,17 +2,17 @@
 
 A local-first AI shell for getting a command, working through a code change, or coordinating a team of agents. Use a local model or connect your own provider.
 
-[Website](https://conch-site-gamma.vercel.app/) · [Current release: v1.5.0](https://github.com/detournement/conch/releases/tag/v1.5.0) · [Plugin directory](https://github.com/detournement/conch-plugins) · [Changelog](CHANGELOG.md)
+[Website](https://conch-site-gamma.vercel.app/) · [Current release: v1.6.0](https://github.com/detournement/conch/releases/tag/v1.6.0) · [Plugin directory](https://github.com/detournement/conch-plugins) · [Changelog](CHANGELOG.md)
 
 ## Install
 
 **macOS, Linux or WSL2 · Python 3.9+ · no sudo**
 
 ```sh
-curl -fsSL https://conch-site-gamma.vercel.app/install | CONCH_INSTALL_REF=v1.5.0 sh
+curl -fsSL https://conch-site-gamma.vercel.app/install | CONCH_INSTALL_REF=v1.6.0 sh
 ```
 
-The [installer](https://conch-site-gamma.vercel.app/install) verifies the release checksum, uses `uv`, `pipx` or a private virtual environment, and asks before upgrading an existing installation. Omit `CONCH_INSTALL_REF` for the latest `edge` commit. `conch-shell` v1.5.0 is distributed on GitHub, not PyPI.
+The [installer](https://conch-site-gamma.vercel.app/install) verifies the release checksum, uses `uv`, `pipx` or a private virtual environment, and asks before upgrading an existing installation. Omit `CONCH_INSTALL_REF` for the latest `edge` commit. `conch-shell` v1.6.0 is distributed on GitHub, not PyPI.
 
 [Install from source, update or roll back →](docs/INSTALL.md)
 
@@ -38,13 +38,15 @@ Start in your project directory. Conch asks before running shell commands by def
 | Branch a conversation or find a past decision | `/fork`, `/tree`, `/search --semantic QUERY` |
 | Review remembered facts or correct a procedure | `/memory`, `/feedback` |
 | Delegate work and inspect the result | `/agents`, `/agents help` |
+| Start a [durable goal](docs/AUTOMATION.md#autonomous-goals-and-reconnects) with Edge | `/mission auto Draft a rollback checklist`, `/missions` |
 | See which optional components are active | `/install` |
 
-## How Conch 1.5 fits together
+## How Conch 1.6 fits together
 
 - **Shell.** The terminal, one-shot requests and `conch-ask` share provider settings. The interactive runtime manages tools, approvals, conversation history, scoped memory and specialist teams. No daemon or plugin is required.
 - **Editors.** `conch acp` and `conch rpc` serve ACP v1 over JSON-RPC on stdio. They use a built-in HTTP provider and offer workspace file operations, not shell access. Edits require permission.
-- **Optional components.** Edge runs durable missions beyond a terminal session. Fleet delegates bounded tasks to trusted SSH workers. Capture collects local evidence only when enabled. These ship with Conch; configure them separately.
+- **Edge.** Opt-in missions keep their plans and pending input across terminal exits, daemon restarts and provider disconnects. `/mission auto` starts in dry-run mode with human sign-off. [How recovery works](docs/AUTOMATION.md#when-connectivity-drops).
+- **Fleet and Capture.** Delegate bounded tasks to trusted SSH workers or collect local evidence of repeated work. Enable each component separately.
 - **Plugins.** API v1 supports providers, themes, context strategies and workflow integrations. Works and eBay are separate downloads, not part of the base distribution. eBay requires Works.
 
 ## Plugins

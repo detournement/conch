@@ -17,9 +17,10 @@ import urllib.parse
 import urllib.request
 from collections import ChainMap
 from copy import deepcopy
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, NamedTuple, Optional
 
 from . import gateway_models, http_transport, openai_responses, plugins
+from .connectivity import is_outage
 from .render import emit_generation_detail
 from .images import IMAGE_TOKENS, to_provider as _wire_images, without_payloads
 from .seats import PROVIDERS as SEAT_PROVIDERS, complete as seat_complete
@@ -278,6 +279,21 @@ _ollama_ps_cache: Dict[str, tuple] = {}  # base_url -> (checked_at, payload-or-N
 _local_model_cache_lock = threading.RLock()
 
 
+class _Offline(NamedTuple):
+    """Negative cache entry with transport provenance, still (time, None)."""
+
+    checked_at: float
+    value: None = None
+
+
+def _discovery_value(entry: tuple, report_outage: bool):
+    # Listing and context sizing are best effort. Validation needs to tell
+    # even a cached outage apart from malformed metadata or an HTTP error.
+    if report_outage and isinstance(entry, _Offline):
+        raise ConnectionError("endpoint unreachable")
+    return entry[1]
+
+
 def is_local_inference_url(url: str) -> bool:
     """Conservative local/LAN URL check used by local_only mode."""
     try:
@@ -352,6 +368,7 @@ def _ollama_model_records(
     *,
     timeout: float = OLLAMA_TAGS_TIMEOUT,
     force_refresh: bool = False,
+    report_outage: bool = False,
 ) -> Optional[List[dict]]:
     base_url = get_ollama_base_url(config)
     if local_endpoint_policy_error("ollama", base_url, config):
@@ -367,7 +384,7 @@ def _ollama_model_records(
                 else _OLLAMA_TAGS_TTL_FAIL
             )
             if now - fetched_at < ttl:
-                return records
+                return _discovery_value(cached, report_outage)
     try:
         with http_transport.urlopen(
             f"{base_url}/api/tags", timeout=timeout, config=config
@@ -388,11 +405,12 @@ def _ollama_model_records(
                     "modified_at": item.get("modified_at"),
                 }
             )
-    except Exception:
-        records = None
+        entry = (now, records)
+    except Exception as exc:
+        entry = _Offline(now) if is_outage(exc) else (now, None)
     with _local_model_cache_lock:
-        _ollama_tags_cache[base_url] = (now, records)
-    return records
+        _ollama_tags_cache[base_url] = entry
+    return _discovery_value(entry, report_outage)
 
 
 def _resolve_ollama_record(model: str, records: List[dict]) -> Optional[dict]:
@@ -411,8 +429,9 @@ def _ollama_show_cached(
     config: Optional[dict] = None,
     *,
     timeout: float = OLLAMA_TAGS_TIMEOUT,
+    report_outage: bool = False,
 ) -> tuple:
-    records = _ollama_model_records(config, timeout=timeout)
+    records = _ollama_model_records(config, timeout=timeout, report_outage=report_outage)
     if records is None:
         return None, None
     record = _resolve_ollama_record(model, records)
@@ -432,16 +451,15 @@ def _ollama_show_cached(
                 else _OLLAMA_TAGS_TTL_FAIL
             )
             if now - checked_at < ttl:
-                return payload, record
+                return _discovery_value(cached, report_outage), record
     try:
         payload = _ollama_show(record["name"], base_url, timeout)
-        if not isinstance(payload, dict):
-            payload = None
-    except Exception:
-        payload = None
+        entry = (now, payload if isinstance(payload, dict) else None)
+    except Exception as exc:
+        entry = _Offline(now) if is_outage(exc) else (now, None)
     with _local_model_cache_lock:
-        _ollama_show_cache[key] = (now, payload)
-    return payload, record
+        _ollama_show_cache[key] = entry
+    return _discovery_value(entry, report_outage), record
 
 
 def ollama_model_supports_tools(
@@ -449,6 +467,7 @@ def ollama_model_supports_tools(
     config: Optional[dict] = None,
     *,
     timeout: float = OLLAMA_TAGS_TIMEOUT,
+    report_outage: bool = False,
 ) -> Optional[bool]:
     """Check via POST /api/show whether *model* advertises the "tools" capability.
 
@@ -457,7 +476,7 @@ def ollama_model_supports_tools(
     configured server positively identifies as native tool callers.
     """
     base_url = get_ollama_base_url(config)
-    data, record = _ollama_show_cached(model, config, timeout=timeout)
+    data, record = _ollama_show_cached(model, config, timeout=timeout, report_outage=report_outage)
     if record is None:
         return None
     key = (base_url, record.get("digest") or record["name"])
@@ -862,15 +881,16 @@ def validate_ollama_model(model: str, config: Optional[dict] = None) -> tuple:
     )
     if policy_error:
         return False, policy_error
-    installed = list_ollama_models(config, tool_capable_only=False)
-    if installed is None:
-        return None, f"Ollama server unreachable at {get_ollama_base_url(config)}"
-    if not ollama_model_matches(model, installed):
-        return False, f"model '{model}' is not installed on the Ollama server"
-    resolved = model if model in installed else next(
-        (name for name in installed if name.split(":", 1)[0] == model), model
-    )
-    support = ollama_model_supports_tools(resolved, config)
+    try:
+        records = _ollama_model_records(config, report_outage=True)
+        if records is None:
+            return False, "Ollama model discovery failed"
+        record = _resolve_ollama_record(model, records)
+        if record is None:
+            return False, f"model '{model}' is not installed on the Ollama server"
+        support = ollama_model_supports_tools(record["name"], config, report_outage=True)
+    except ConnectionError:
+        return None, "Ollama server unreachable"
     if support is not True:
         if support is None:
             return (
@@ -977,6 +997,40 @@ def error_response(message: str) -> dict:
         "tool_calls": None,
         "_error": True,
     }
+
+
+class _StreamInterrupted(ConnectionError):
+    """Valid streamed events stopped before the protocol's terminal event."""
+
+
+def _request_error(exc: BaseException, usage: Optional[dict] = None) -> dict:
+    """Attach transport evidence at the HTTP boundary, not from provider prose."""
+    if isinstance(exc, urllib.error.HTTPError):
+        _close_quietly(exc)
+    if not isinstance(exc, (OSError, http.client.HTTPException)) or not is_outage(exc):
+        return error_response(str(exc))
+
+    # An exception can contain the URL, credentials, or part of a response.
+    # Retain the existing retry decision without storing that text.
+    from .runtime import is_transient_error
+
+    if isinstance(exc, _StreamInterrupted):
+        detail = "Provider stream ended without a terminal response"
+    elif is_transient_error(str(exc)):
+        detail = "Provider unreachable"
+    else:
+        detail = "Provider connection interrupted"
+    response = error_response(detail)
+    response["network_error"] = True
+    if usage:
+        response["_usage"] = usage
+    return response
+
+
+def _validation_error(reason: str, ok: Optional[bool]) -> dict:
+    response = error_response(reason)
+    response["network_error"] = ok is None
+    return response
 
 
 def format_http_api_error(exc: BaseException) -> str:
@@ -1653,7 +1707,7 @@ def raw_cerebras(config: dict, messages: List[dict], tools: Optional[List[dict]]
     except urllib.error.HTTPError as exc:
         return http_error_response("cerebras", config, exc)
     except Exception as exc:
-        return error_response(str(exc))
+        return _request_error(exc)
     message = (data.get("choices") or [{}])[0].get("message", {})
     content = strip_think_blocks((message.get("content") or "").strip())
     return {
@@ -1726,14 +1780,14 @@ def _openai(config: dict, messages: list, tools, *, stream=False, on_token=None,
                 display = _ReasoningStreamFilter(
                     on_token, lambda text: emit_generation_detail(on_token, "reasoning", text)
                 )
-                data = openai_responses.read_stream(_iter_sse(response), on_token, display.feed)
+                data = openai_responses.read_stream(_iter_sse(response, responses=True), on_token, display.feed)
                 display.finish()
             else:
                 data = json.loads(response.read().decode())
     except urllib.error.HTTPError as exc:
         return http_error_response("openai", config, exc)
     except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError, AttributeError) as exc:
-        return error_response(str(exc))
+        return _request_error(exc)
     if not isinstance(data, dict) or not isinstance(data.get("usage") or {}, dict):
         return error_response("Malformed OpenAI response")
     if responses:
@@ -1813,7 +1867,7 @@ def raw_anthropic(config: dict, messages: List[dict], tools: Optional[List[dict]
     except urllib.error.HTTPError as exc:
         return http_error_response("anthropic", config, exc)
     except Exception as exc:
-        return error_response(str(exc))
+        return _request_error(exc)
 
     text_parts: List[str] = []
     tool_calls: List[dict] = []
@@ -1914,7 +1968,7 @@ def raw_ollama(config: dict, messages: List[dict], tools: Optional[List[dict]] =
     if config.get("_evaluation_policy") is None:
         ok, reason = validate_ollama_model(model, config)
         if ok is not True:
-            return error_response(reason or f"Ollama model '{model}' is not verified")
+            return _validation_error(reason or f"Ollama model '{model}' is not verified", ok)
     else:
         policy_error = local_endpoint_policy_error("ollama", base_url, config)
         if policy_error:
@@ -1949,7 +2003,7 @@ def raw_ollama(config: dict, messages: List[dict], tools: Optional[List[dict]] =
         ) as response:
             data = json.loads(response.read().decode())
     except Exception as exc:
-        return error_response(str(exc))
+        return _request_error(exc)
     with _local_model_cache_lock:
         _ollama_ps_cache.pop(base_url, None)
     message = data.get("message", {})
@@ -2024,7 +2078,7 @@ def raw_bedrock(config: dict, messages: List[dict], tools: Optional[List[dict]] 
     except urllib.error.HTTPError as exc:
         return http_error_response("bedrock", config, exc)
     except Exception as exc:
-        return error_response(str(exc))
+        return _request_error(exc)
     if isinstance(data, dict) and data.get("error"):
         err = data["error"]
         msg = err.get("message", json.dumps(err)) if isinstance(err, dict) else str(err)
@@ -2160,7 +2214,7 @@ def raw_openrouter(config: dict, messages: List[dict], tools: Optional[List[dict
     except urllib.error.HTTPError as exc:
         return http_error_response("openrouter", config, exc)
     except Exception as exc:
-        return error_response(str(exc))
+        return _request_error(exc)
     if isinstance(data, dict) and data.get("error"):
         err = data["error"]
         msg = err.get("message", json.dumps(err)) if isinstance(err, dict) else str(err)
@@ -2265,6 +2319,7 @@ def _custom_model_records(
     *,
     timeout: float = CUSTOM_DISCOVERY_TIMEOUT,
     force_refresh: bool = False,
+    report_outage: bool = False,
 ) -> Optional[List[dict]]:
     config = config or {}
     base_url = get_custom_base_url(config)
@@ -2282,7 +2337,7 @@ def _custom_model_records(
                 else _CUSTOM_CACHE_TTL_FAIL
             )
             if now - cached[0] < ttl:
-                return cached[1]
+                return _discovery_value(cached, report_outage)
     req = urllib.request.Request(
         f"{base_url}/models",
         headers=_custom_headers(config),
@@ -2321,11 +2376,12 @@ def _custom_model_records(
                     or item.get("max_model_len"),
                 }
             )
-    except Exception:
-        records = None
+        entry = (now, records)
+    except Exception as exc:
+        entry = _Offline(now) if is_outage(exc) else (now, None)
     with _local_model_cache_lock:
-        _custom_models_cache[base_url] = (now, records)
-    return records
+        _custom_models_cache[base_url] = entry
+    return _discovery_value(entry, report_outage)
 
 
 def _custom_probe_key(
@@ -2342,7 +2398,7 @@ def probe_custom_model(
     identity: str = "",
     force_refresh: bool = False,
 ) -> tuple:
-    """Require a valid forced native tool call from one custom model."""
+    """Require a valid forced native tool call; None denotes transport failure."""
     config = config or {}
     base_url = get_custom_base_url(config)
     if not base_url:
@@ -2449,7 +2505,11 @@ def probe_custom_model(
         else:
             result = (False, format_http_api_error(exc))
     except Exception as exc:
-        result = (False, f"endpoint unreachable at {base_url}: {exc}")
+        if is_outage(exc):
+            reason = "endpoint timed out" if "timed out" in str(exc).lower() else "endpoint unreachable"
+            result = (None, reason)
+        else:
+            result = (False, "invalid native tool-call probe response")
     with _local_model_cache_lock:
         _custom_probe_cache[key] = (now, result)
     return result
@@ -2582,12 +2642,12 @@ def validate_custom_model(
     )
     if policy_error:
         return False, policy_error
-    records = _custom_model_records(config)
+    try:
+        records = _custom_model_records(config, report_outage=True)
+    except ConnectionError:
+        return None, "custom endpoint unreachable"
     if records is None:
-        return (
-            None,
-            f"custom endpoint unreachable at {get_custom_base_url(config)}",
-        )
+        return False, "custom model discovery failed"
     record = next((item for item in records if item["id"] == model), None)
     if record is None:
         return False, f"model '{model}' is not exposed by /v1/models"
@@ -2649,9 +2709,7 @@ def raw_custom(config: dict, messages: List[dict], tools: Optional[List[dict]] =
     if config.get("_evaluation_policy") is None:
         ok, reason = validate_custom_model(body["model"], config)
         if ok is not True:
-            return error_response(
-                reason or f"custom model '{body['model']}' is not verified"
-            )
+            return _validation_error(reason or f"custom model '{body['model']}' is not verified", ok)
     req = urllib.request.Request(
         f"{base_url}/chat/completions",
         data=json.dumps(body).encode(),
@@ -2666,7 +2724,7 @@ def raw_custom(config: dict, messages: List[dict], tools: Optional[List[dict]] =
     except urllib.error.HTTPError as exc:
         return http_error_response("custom", config, exc)
     except Exception as exc:
-        return error_response(str(exc))
+        return _request_error(exc)
     message = (data.get("choices") or [{}])[0].get("message", {})
     content = strip_think_blocks((message.get("content") or "").strip())
     return {
@@ -2689,9 +2747,7 @@ def stream_custom(config: dict, messages: list, tools=None, on_token=None) -> di
     body = _custom_body(config, messages, tools)
     ok, reason = validate_custom_model(body["model"], config)
     if ok is not True:
-        return error_response(
-            reason or f"custom model '{body['model']}' is not verified"
-        )
+        return _validation_error(reason or f"custom model '{body['model']}' is not verified", ok)
     return _stream_openai_compat(
         f"{base_url}/chat/completions",
         _custom_headers(config),
@@ -2851,21 +2907,45 @@ RAW_FNS = ChainMap({
 # Streaming provider functions
 # ---------------------------------------------------------------------------
 
-def _iter_sse(response):
-    """Yield parsed JSON payloads from an SSE response stream."""
-    for raw_line in response:
-        line = raw_line.decode("utf-8", errors="replace").strip()
-        if not line or line.startswith(":"):
-            continue
+def _stream_lines(response):
+    # HTTPResponse.read() detects a short Content-Length, but readline()
+    # can yield the final broken JSON fragment and silently stop at EOF.
+    for raw in response:
+        if not raw.endswith(b"\n") and getattr(response, "length", None):
+            raise _StreamInterrupted()
+        yield raw.decode().strip()
+    if getattr(response, "length", None):
+        raise _StreamInterrupted()
+
+
+def _iter_sse(response, *, responses=False):
+    """Reject a partial tool batch, even if its last argument was valid JSON.
+
+    Responses consumes its own terminal event before advancing this iterator.
+    Chat gateways can finish with [DONE] or a final finish_reason.
+    """
+    started = finished = False
+    for line in _stream_lines(response):
         if not line.startswith("data:"):
             continue
         payload = line[5:].lstrip()
-        if payload.strip() == "[DONE]":
-            return
-        try:
-            yield json.loads(payload)
-        except json.JSONDecodeError:
-            continue
+        if payload == "[DONE]":
+            if not responses:
+                return
+            break
+        event = json.loads(payload)
+        if responses:
+            started |= event.get("type", "").startswith("response.")
+        elif event.get("choices"):
+            choice = event["choices"][0]
+            started |= isinstance(choice.get("delta"), dict)
+            finished = bool(choice.get("finish_reason"))
+        yield event
+    if finished:
+        return
+    if started:
+        raise _StreamInterrupted()
+    raise ValueError("Malformed provider stream")
 
 
 def _reasoning_text(value):
@@ -3023,7 +3103,7 @@ def _stream_openai_compat(
     except urllib.error.HTTPError as exc:
         return http_error_response(provider, config, exc)
     except Exception as exc:
-        return error_response(str(exc))
+        return _request_error(exc, usage)
 
     reasoning_filter.finish()
     full_text = strip_think_blocks("".join(content_parts).strip())
@@ -3153,21 +3233,19 @@ def stream_anthropic(
     cur_text: list[str] = []
     cur_json = ""
     usage = {"input_tokens": 0, "output_tokens": 0}
+    started = False
 
     try:
         with http_transport.urlopen(req, timeout=120, config=config) as response:
-            for raw_line in response:
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line or line.startswith(":"):
+            for line in _stream_lines(response):
+                if not line.startswith("data:"):
                     continue
-                if not line.startswith("data: "):
-                    continue
-                try:
-                    data = json.loads(line[6:])
-                except json.JSONDecodeError:
-                    continue
-
+                data = json.loads(line[5:])
                 etype = data.get("type")
+                if etype == "message_stop":
+                    break
+                if etype in ("message_start", "content_block_start", "content_block_delta", "message_delta"):
+                    started = True
 
                 if etype == "error":
                     err = data.get("error", {})
@@ -3279,10 +3357,14 @@ def stream_anthropic(
                         stop_details = delta["stop_details"]
                     mu = data.get("usage", {})
                     usage["output_tokens"] = mu.get("output_tokens", 0)
+            else:
+                if started:
+                    raise _StreamInterrupted()
+                return error_response("Malformed Anthropic stream")
     except urllib.error.HTTPError as exc:
         return http_error_response("anthropic", config, exc)
     except Exception as exc:
-        return error_response(str(exc))
+        return _request_error(exc, usage)
 
     full_text = "".join(text_parts).strip()
     if not anthropic_content and full_text:
@@ -3366,7 +3448,7 @@ def stream_ollama(
     model = config.get("chat_model", config.get("model", "llama3.3"))
     ok, reason = validate_ollama_model(model, config)
     if ok is not True:
-        return error_response(reason or f"Ollama model '{model}' is not verified")
+        return _validation_error(reason or f"Ollama model '{model}' is not verified", ok)
     body: Dict[str, Any] = {
         "model": model,
         "messages": _wire_images("ollama", messages),
@@ -3394,6 +3476,7 @@ def stream_ollama(
     raw_tool_calls: list = []
     seen_tool_calls: set[str] = set()
     final_data: dict = {}
+    started = False
     # Route display through the gate so malformed textual JSON/XML calls are
     # withheld from the terminal. The full content is returned to chat_turn,
     # which rejects textual calls without executing them. The gate affects
@@ -3408,19 +3491,15 @@ def stream_ollama(
         with http_transport.urlopen(
             req, timeout=_config_float(config, "ollama_timeout", 120.0), config=config
         ) as response:
-            for raw_line in response:
-                line = raw_line.decode("utf-8", errors="replace").strip()
+            for line in _stream_lines(response):
                 if not line:
                     continue
-                try:
-                    data = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-
+                data = json.loads(line)
                 if data.get("error"):
                     return error_response(str(data['error']))
 
                 msg = data.get("message", {})
+                started |= isinstance(data.get("message"), dict)
                 # Tool calls arrive in intermediate chunks (done:false), NOT in
                 # the final done chunk — accumulate them across the stream.
                 for tool_call in msg.get("tool_calls") or []:
@@ -3440,11 +3519,15 @@ def stream_ollama(
                     content_parts.append(msg["content"])
                     reasoning_filter.feed(msg["content"])
 
-                if data.get("done"):
+                if data.get("done") is True:
                     final_data = data
                     break
+            else:
+                if started:
+                    raise _StreamInterrupted()
+                return error_response("Malformed Ollama stream")
     except Exception as exc:
-        return error_response(str(exc))
+        return _request_error(exc)
 
     reasoning_filter.finish()
     if gate:

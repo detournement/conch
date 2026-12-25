@@ -53,6 +53,7 @@ DEFAULT_TOOL_ROUNDS = 10
 
 
 def build_task_envelope(*, task: str, mission_id: str,
+                        task_id: str = "", idempotency_key: str = "",
                         worker: Optional[Dict[str, Any]] = None,
                         skill: str = "", role: str = "",
                         tools: Optional[List[str]] = None,
@@ -125,11 +126,11 @@ def build_task_envelope(*, task: str, mission_id: str,
                              not authority.DEFAULT_WORKER_ACTIONS.issubset(clamped["actions"])):
         raise KernelError("coding requires local_shell, compute and write_local authority")
     return TaskEnvelope(
-        task_id=new_id("task"),
+        task_id=task_id or new_id("task"),
         mission_id=mission_id,
         principal=str(principal or "user"),
         task=task,
-        idempotency_key=new_id("task"),
+        idempotency_key=idempotency_key or new_id("task"),
         issued_at=time.time(),
         role=role,
         context=str(context or ""),
@@ -151,6 +152,10 @@ class SocketFleetClient:
 
     def __init__(self, socket_path: Optional[Path] = None):
         self._socket_path = socket_path or fleet_socket_path()
+
+    @property
+    def kernel_dir(self) -> Path:
+        return Path(self.status()["kernel"]).parent
 
     def _call(self, op: str, args: Optional[Dict[str, Any]] = None) -> Any:
         try:
@@ -195,6 +200,7 @@ class SocketFleetClient:
         return self._call("worker.revoke_grants", {"worker": worker})
 
     def submit(self, envelope: TaskEnvelope, *, worker: str = "auto",
+               allowed_workers: Optional[List[str]] = None,
                required_trust: Optional[int] = None,
                caller: Optional[Dict[str, Any]] = None) -> str:
         args: Dict[str, Any] = {
@@ -204,6 +210,10 @@ class SocketFleetClient:
             args["required_trust"] = int(required_trust)
         if caller is not None:
             args["caller"] = _caller_json(caller)
+        if allowed_workers is not None:
+            args["allowed_workers"] = allowed_workers
+            # An old daemon would ignore a new argument and place unrestricted.
+            return self._call("task.submit_scoped", args)["task_id"]
         return self._call("task.submit", args)["task_id"]
 
     def get_task(self, task_id: str) -> Dict[str, Any]:
@@ -360,10 +370,14 @@ class DirectFleetClient:
         return ensure_adhoc_mission(self.store)
 
     def submit(self, envelope: TaskEnvelope, *, worker: str = "auto",
+               allowed_workers: Optional[List[str]] = None,
                required_trust: Optional[int] = None,
                caller: Optional[Dict[str, Any]] = None) -> str:
         if worker and worker != "auto":
             record = self._worker_by_ref(worker)
+            if allowed_workers is not None and record["name"] not in allowed_workers:
+                raise KernelError("worker outside allowed workers")
+            allowed_workers = [record["name"]]
             clamped = authority.clamp_envelope(
                 record, tools=envelope.tools,
                 actions=envelope.action_classes,
@@ -383,7 +397,8 @@ class DirectFleetClient:
                 "token_budget": clamped["token_budget"],
             })
             envelope = TaskEnvelope.from_dict(payload)
-        return self.plane.submit(envelope, required_trust=required_trust)
+        return self.plane.submit(envelope, required_trust=required_trust,
+                                 allowed_workers=allowed_workers)
 
     def get_task(self, task_id: str) -> Dict[str, Any]:
         dispatch = self.store.get_dispatch(task_id)
@@ -454,6 +469,7 @@ def attach_fleet(config: dict, *, socket_path: Optional[Path] = None,
 
 
 def run_fleet_task(client, *, task: str, worker: str = "auto",
+                   allowed_workers: Optional[List[str]] = None,
                    skill: str = "", role: str = "", tools: Optional[List[str]] = None,
                    actions: Optional[List[str]] = None, model: str = "",
                    data: str = "", token_budget: int = 0,
@@ -488,7 +504,7 @@ def run_fleet_task(client, *, task: str, worker: str = "auto",
     )
     task_id = client.submit(
         envelope, worker=worker or "auto", required_trust=required_trust,
-        caller=caller,
+        caller=caller, allowed_workers=allowed_workers,
     )
     wall = int(wall_clock_seconds or DEFAULT_WALL_SECONDS)
     return client.wait(task_id, timeout=timeout or (wall + 30.0))

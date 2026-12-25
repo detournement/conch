@@ -62,7 +62,7 @@ network sandbox for tools you explicitly enable or approve.
 | `local_only` | `auto` | Prevent cloud fallback for local-provider sessions |
 | `model_check` | `on` | Verify the configured model at start (a pass is remembered for 24h; the shell checks in the background); `off` skips it |
 | `model_check_timeout` | `60` seats; `4` otherwise | Seconds per startup probe (0.5–60) |
-| `fallback_models` | unset | Ordered `provider/model` list a non-interactive run may switch to |
+| `fallback_models` | unset | Ordered `provider/model` alternatives for non-interactive startup; not used for `/mission auto` |
 | `tool_profile` | automatic | Built-in or custom tool profile |
 | `show_token_stats` | `true` | Show the info bar, or detailed per-reply stats in plain sessions |
 | `infobar` | `detail` | Info bar style: `detail` for full turn metrics, `progress` for context utilization |
@@ -208,6 +208,9 @@ plain sessions. This table groups the shipped commands.
 | `/update [--check\|--merge\|--rebase]` | Update this installation; saves and closes chat before an actual update |
 | `/keys [check\|set NAME\|rotate\|doctor\|import\|required\|reload\|migrate-mcp]` | See, verify, and rotate every credential; hot-reloads the session |
 | `/missions`, `/mission ...` | List and manage durable missions |
+| `/mission auto <goal or JSON>` | Start a [bounded autonomous goal](AUTOMATION.md#autonomous-goals-and-reconnects); dry run and local review by default |
+| `/mission reuse <id> [review-code]` | Preview or confirm a dry-run copy of a verified workflow |
+| `/mission resolve <id> <action-id> committed\|failed` | Record the inspected outcome of an uncertain action on a parked mission |
 | `/approvals`, `/approve`, `/deny` | Decide pending mission actions |
 | `/todo`, `/list <space>` | Local personal items and custom spaces |
 | `/notes`, `/note` | Editor-backed local notes |

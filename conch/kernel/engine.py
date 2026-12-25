@@ -24,6 +24,7 @@ resumes the mission without duplicating any committed effect.
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 from pathlib import Path
@@ -165,6 +166,9 @@ class MissionControlClient:
         self._store = store
         self._mission_id = mission_id
         self._session_id = session_id
+        self.deadline = None
+        self.input_keys = []
+        self.autonomous = False
         self.staged: Dict[str, Any] = {
             "next_wake_seconds": None,
             "outcome": None,
@@ -185,6 +189,11 @@ class MissionControlClient:
     def _dispatch(self, arguments: dict) -> Dict[str, Any]:
         op = str(arguments.get("op") or "").strip()
         store, mission_id = self._store, self._mission_id
+        if self.autonomous:
+            from ..secretguard import credential_findings
+
+            if credential_findings(json.dumps(arguments)):
+                raise KernelError("credentials cannot be recorded in mission state")
         if op == "set_next_wake":
             try:
                 seconds = int(arguments.get("seconds", 0))
@@ -201,6 +210,13 @@ class MissionControlClient:
                 isinstance(step, str) for step in steps
             ):
                 return self._text("update_plan needs a list of step strings")
+            if self.autonomous:
+                from .autonomy import validate_plan
+
+                validate_plan(steps)
+                current = store.latest_plan(mission_id)
+                if current and current["content"]["steps"] == steps:
+                    return self._text(f"Current plan already recorded ({current['plan_id']}).")
             plan_id = store.record_plan(mission_id, {"steps": steps})
             return self._text(f"Plan recorded ({plan_id}).")
         if op == "note":
@@ -213,13 +229,17 @@ class MissionControlClient:
             title = str(arguments.get("text") or "").strip()
             if not title:
                 return self._text("add_task needs text (the task title)")
+            if self.autonomous:
+                for task in store.open_tasks(mission_id):
+                    if task["title"] == title:
+                        return self._text(f"Already open: {task['task_id']}")
             task_id = store.create_task(mission_id, title)
             return self._text(f"Task created: {task_id}")
         if op == "complete_task":
             task_id = str(arguments.get("task_id") or "").strip()
             if not task_id:
                 return self._text("complete_task needs task_id")
-            store.transition_task(task_id, "done")
+            store.transition_task(task_id, "done", owner=mission_id)
             return self._text(f"Task {task_id} marked done.")
         if op == "request_input":
             question = str(arguments.get("text") or "").strip()
@@ -250,6 +270,8 @@ class MissionControlClient:
                     "set_next_wake to adjust cadence or request_input to "
                     "park it for the user."
                 )
+            if self.autonomous and not str(arguments.get("text") or "").strip():
+                return self._text("complete_mission needs a summary of evidence in text")
             self.staged["outcome"] = MissionState.SUCCEEDED
             self.staged["summary"] = str(arguments.get("text") or "")
             return self._text("Mission completion staged.")
@@ -276,7 +298,7 @@ def checked_session_factory(config: dict,
     replaced only by a pre-approved ``fallback_models`` entry (announced
     in the daemon log); otherwise the session raises StartupError, which
     :meth:`MissionEngine.run_session` records as the session error — the
-    mission parks on the engine's existing error backoff (>= 5 minutes)
+    mission parks on the connectivity or ordinary error backoff
     instead of crash-looping or calling a model that is known to be down.
     Each session probes the *configured* model again (a resolved copy of
     the config is used per session), so a recovered primary is picked up
@@ -288,7 +310,12 @@ def checked_session_factory(config: dict,
             control: MissionControlClient, caps: Dict[str, int]):
         from ..modelcheck import ensure_working_model
 
-        resolved = dict(config)
+        if mission["spec"].get("autonomy"):
+            from .autonomy import isolated_config
+
+            resolved = isolated_config(config)
+        else:
+            resolved = dict(config)
         outcome = ensure_working_model(
             resolved, interactive=False, announce=say, discover=False,
         )
@@ -307,6 +334,10 @@ def _default_session_factory(config: dict) -> Callable:
 
     def run(mission: Dict[str, Any], messages: List[dict],
             control: MissionControlClient, caps: Dict[str, int]):
+        if mission["spec"].get("autonomy"):
+            from .autonomy import run_isolated
+
+            return run_isolated(config, mission, messages, control, caps, MISSION_CONTROL_TOOL)
         from ..bootstrap import build_agent_session
         from ..session import SessionBudgets
         from ..tooling import default_permissions
@@ -428,6 +459,16 @@ class MissionEngine:
         mission = self.store.get_mission(mission_id)
         if mission is None:
             raise KernelError(f"unknown mission {mission_id!r}")
+        if self.store.uncertain_actions(mission_id):
+            raise KernelError("reconcile uncertain actions before resuming")
+        if mission["spec"].get("autonomy"):
+            pending = any(a["mission_id"] == mission_id and a["action_kind"] == "mission_completion"
+                          for a in self.store.pending_approvals())
+            if pending:
+                if mission["status"] == MissionState.PAUSED:
+                    self.store.transition_mission(mission_id, MissionState.WAITING_APPROVAL,
+                                                  reason="resume pending completion review")
+                return
         if mission["stop_requested"]:
             self.store.set_stop(mission_id, False)
         if mission["status"] in (MissionState.READY, MissionState.ACTIVE):
@@ -435,6 +476,18 @@ class MissionEngine:
         self.store.transition_mission(
             mission_id, MissionState.READY, reason="operator resume"
         )
+
+    def resolve_action(self, mission_id, action_id, status):
+        from .model import ActionStatus
+
+        mission = self.store.get_mission(mission_id)
+        if (not mission or mission["status"] not in (MissionState.PAUSED, MissionState.WAITING_INPUT)
+                or action_id not in self.store.uncertain_actions(mission_id)
+                or status not in (ActionStatus.COMMITTED, ActionStatus.FAILED)):
+            raise KernelError("inspect an uncertain action on a parked mission before resolving")
+        action = self.store.get_action(action_id)
+        detail = json.loads(action["detail"])
+        self.store.resolve_action(action_id, status, {**detail, "resolved_by": "operator"})
 
     def abort_mission(self, mission_id: str) -> None:
         mission = self.store.get_mission(mission_id)
@@ -453,13 +506,35 @@ class MissionEngine:
                         origin_thread: str = "", origin_sender: str = "",
                         decided_by: str = "") -> Dict[str, Any]:
         """Decide an approval and wake the mission if it was parked on it."""
+        request = self.store.get_approval(approval_id)
+        if request and request["action_kind"] == "mission_completion" and verb == "approve":
+            from .model import ApprovalError
+
+            mission = self.store.get_mission(request["mission_id"])
+            if self.global_stop() or mission["stop_requested"] or mission["status"] == MissionState.PAUSED:
+                raise ApprovalError("mission is stopped")
+            if (mission["spec"].get("autonomy") and request["status"] == "pending"
+                    and request["expires_at"] >= self.store.clock()):
+                from .autonomy import completion_evidence
+
+                origin = (origin_channel, origin_thread, origin_sender)
+                bound = tuple(request[f"origin_{k}"] for k in ("channel", "thread", "sender"))
+                if nonce != request["nonce"] or (origin_channel != "local" and origin != bound):
+                    raise ApprovalError("invalid approval origin or nonce")
+                evidence = completion_evidence(self.store, mission, self.config, 60)
+                checkpoint = self.store.latest_checkpoint(mission["mission_id"])
+                candidate = json.loads(request["action_args"])
+                if (not checkpoint or candidate != {**evidence, "checkpoint_id": checkpoint["checkpoint_id"],
+                                                     "summary": checkpoint["summary"]}):
+                    raise ApprovalError("completion evidence changed; deny and replan")
         result = self.store.decide_approval(
             approval_id, verb, nonce=nonce, origin_channel=origin_channel,
             origin_thread=origin_thread, origin_sender=origin_sender,
             decided_by=decided_by,
         )
         mission = self.store.get_mission(result["mission_id"])
-        if mission and mission["status"] == MissionState.WAITING_APPROVAL:
+        if (mission and mission["status"] == MissionState.WAITING_APPROVAL
+                and not mission["spec"].get("autonomy")):
             self.store.transition_mission(
                 result["mission_id"], MissionState.READY,
                 reason=f"approval {approval_id} {result['status']}",
@@ -518,6 +593,11 @@ class MissionEngine:
             MissionState.WAITING_INPUT, MissionState.WAITING_TIMER,
         ):
             return False
+        if mission["status"] == MissionState.WAITING_INPUT:
+            # Unattended events cannot clear an uncertain tool result.
+            checkpoint = self.store.latest_checkpoint(mission_id)
+            if checkpoint and checkpoint["state"].get("inspect_effects"):
+                return False
         try:
             self.store.transition_mission(
                 mission_id, MissionState.READY, reason=reason
@@ -528,7 +608,7 @@ class MissionEngine:
 
     # -- bounded rehydration ---------------------------------------------------
 
-    def build_context(self, mission: Dict[str, Any]) -> str:
+    def build_context(self, mission: Dict[str, Any], *, inputs=None) -> str:
         """Fresh, bounded session context — size-capped per section and
         overall, no matter how large the journal has grown."""
         mission_id = mission["mission_id"]
@@ -551,6 +631,23 @@ class MissionEngine:
                              " effects" if spec.get("dry_run", True) else "no")
         )
         parts.append(_clip("\n".join(spec_lines), _SECTION_CAPS["spec"]))
+        if inputs is None:
+            inputs = self._pending_inputs(mission_id)
+        if inputs:
+            parts.append("New input and events:\n" + "\n".join(f"  - {text}" for _, text in inputs))
+        if spec.get("autonomy"):
+            from .autonomy import dispatches
+
+            parts.append(_clip("Operator checks: " + json.dumps(spec["autonomy"]["checks"]), 1800))
+            jobs = dispatches(self.store, mission)
+            if jobs:
+                parts.append(_clip("Worker receipts: " + json.dumps(jobs), 1600))
+            receipts = self.store._read_conn().execute(
+                "SELECT status, detail FROM external_actions WHERE mission_id=?"
+                " ORDER BY rowid DESC LIMIT 10", (mission_id,),
+            ).fetchall()
+            if receipts:
+                parts.append(_clip("Prior actions: " + str([tuple(row) for row in receipts]), 1200))
 
         plan = self.store.latest_plan(mission_id)
         if plan:
@@ -566,7 +663,7 @@ class MissionEngine:
         try:
             from . import consolidate as _consolidate
 
-            lessons = _consolidate.lessons_block(
+            lessons = "" if spec.get("autonomy") else _consolidate.lessons_block(
                 mission,
                 plan["content"].get("steps", []) if plan else [],
                 [task["title"] for task in tasks],
@@ -618,27 +715,18 @@ class MissionEngine:
                 "Remaining budgets:\n" + "\n".join(budget_lines),
                 _SECTION_CAPS["budgets"],
             ))
-        inputs = [
-            row for row in self._pending_inputs(mission_id)
-        ]
-        if inputs:
-            parts.append(_clip(
-                "New input and events:\n"
-                + "\n".join(f"  - {t}" for t in inputs),
-                _SECTION_CAPS["events"],
-            ))
         context = "\n\n".join(part for part in parts if part)
         return _clip(context, MAX_CONTEXT_CHARS)
 
-    def _pending_inputs(self, mission_id: str) -> List[str]:
+    def _pending_inputs(self, mission_id: str) -> list:
         rows = self.store._read_conn().execute(
             "SELECT idempotency_key, payload FROM inbox WHERE mission_id=?"
             " AND status='pending' ORDER BY inbox_id LIMIT 10",
             (mission_id,),
         ).fetchall()
         texts = []
+        remaining = _SECTION_CAPS["events"]
         for row in rows:
-            import json
             try:
                 payload = json.loads(row[1])
             except ValueError:
@@ -651,20 +739,11 @@ class MissionEngine:
             text = str(payload.get("text") or "")
             if not text:
                 text = json.dumps(payload, sort_keys=True)[:200]
-            texts.append(text)
+            if texts and len(text) + 5 > remaining:
+                break
+            texts.append((row[0], _clip(text, remaining)))
+            remaining -= len(text) + 5
         return texts
-
-    def _consume_inputs(self, mission_id: str) -> None:
-        rows = self.store._read_conn().execute(
-            "SELECT idempotency_key FROM inbox WHERE mission_id=? AND"
-            " status='pending' ORDER BY inbox_id LIMIT 10",
-            (mission_id,),
-        ).fetchall()
-        for (key,) in rows:
-            try:
-                self.store.mark_inbox_processed(key, ok=True)
-            except KernelError:
-                pass
 
     # -- session execution -----------------------------------------------------
 
@@ -703,11 +782,14 @@ class MissionEngine:
         from . import review as _review
 
         policy = _review.resolve_policy(mission["spec"], self.config)
-        if _review.review_due(
-            self.store, mission, policy, float(self.store.clock())
-        ):
+        if (not mission["spec"].get("autonomy") and not self.store.network_attempt(mission_id)
+                and _review.review_due(self.store, mission, policy, float(self.store.clock()))):
             return self.run_review_session(mission, policy)
         spec = mission["spec"]
+        if self.store.uncertain_actions(mission_id):
+            self.pause_mission(mission_id)
+            return {"mission_id": mission_id, "outcome": "paused",
+                    "error": "operator reconciliation required"}
         session_id = kernel_id("ses")
         scope = mission["root_scope_id"]
         lines = self.store.budget_status(scope)
@@ -717,7 +799,7 @@ class MissionEngine:
         if "tokens" in lines:
             reserves["tokens"] = min(
                 int(spec["session_token_budget"]),
-                max(lines["tokens"]["available"], 0),
+                max(lines["tokens"]["available"], 1),
             )
         wall_seconds = int(spec["session_wall_seconds"])
         try:
@@ -735,20 +817,12 @@ class MissionEngine:
             return {"mission_id": mission_id, "outcome": "failed",
                     "error": f"budget exhausted: {exc}"}
         control = MissionControlClient(self.store, mission_id, session_id)
-        # Only registered providers may attach mission-scoped controls.
-        from ..plugins import load_builtin_plugins, mission_tool_providers
-
-        load_builtin_plugins()
-        for _tool_name, provider in mission_tool_providers():
-            provider.attach_mission_control(
-                control, self.store, mission, session_id, self.config
-            )
+        control.autonomous = bool(spec.get("autonomy"))
         caps = {
             "max_tool_rounds": int(spec["session_max_tool_rounds"]),
-            "token_budget": int(spec["session_token_budget"]),
+            "token_budget": reserves.get("tokens", int(spec["session_token_budget"])),
         }
-        messages = self._build_messages(mission)
-        deadline = float(self.store.clock()) + wall_seconds
+        deadline = control.deadline = float(self.store.clock()) + wall_seconds
         check_name = f"mission-stop:{session_id}"
         db_path = str(self.store.path)
         clock = self.store.clock
@@ -771,22 +845,41 @@ class MissionEngine:
             return PolicyDecision.allow()
 
         from ..policy import register_required_policy, unregister_required_policy
+        from ..connectivity import is_outage
+        from ..secretguard import redact_credentials
+
         register_required_policy(check_name, stop_check)
         error = ""
         reply, usage = "", {}
+        offline = False
         try:
-            factory = self._session_factory or _default_session_factory(
-                self.config
-            )
+            if not control.autonomous:
+                from ..plugins import load_builtin_plugins, mission_tool_providers
+
+                load_builtin_plugins()
+                for _, provider in mission_tool_providers():
+                    provider.attach_mission_control(control, self.store, mission, session_id, self.config)
+            inputs = self._pending_inputs(mission_id)
+            messages = self._build_messages(mission, inputs)
+            control.input_keys = [key for key, _ in inputs]
+            factory = self._session_factory or _default_session_factory(self.config)
             reply, usage = factory(mission, messages, control, caps)
+            offline = is_outage(usage)
             if isinstance(usage, dict) and usage.get("error"):
                 error = str(usage["error"])
         except Exception as exc:
+            offline = is_outage(exc)
             error = f"{type(exc).__name__}: {exc}"
         finally:
             unregister_required_policy(check_name)
+        if offline:
+            error = "Provider connection interrupted"
+        elif error:
+            error = redact_credentials(error, "[redacted]")[0]
+        elif control.autonomous and self.store.clock() >= deadline:
+            error = "Mission session wall budget exhausted"
         return self._finish_session(
-            mission, session_id, control, reply, usage, error
+            mission, session_id, control, reply, usage, error, offline
         )
 
     def run_review_session(self, mission: Dict[str, Any],
@@ -944,7 +1037,7 @@ class MissionEngine:
             "error": "", "tokens": self._tokens_used(usage),
         }
 
-    def _build_messages(self, mission: Dict[str, Any]) -> List[dict]:
+    def _build_messages(self, mission: Dict[str, Any], inputs) -> List[dict]:
         spec = mission["spec"]
         if spec.get("kind") == MissionKind.SCHEDULED_PROMPT:
             from ..prompts import get_chat_prompt
@@ -955,11 +1048,18 @@ class MissionEngine:
             return [
                 {"role": "system",
                  "content": get_chat_prompt(provider, model, self.config)},
-                {"role": "user", "content": spec["prompt"]},
+                {"role": "user", "content": spec["prompt"] + "".join(
+                    f"\nInput: {text}" for _, text in inputs
+                )},
             ]
-        context = self.build_context(mission)
+        context = self.build_context(mission, inputs=inputs)
+        system = MISSION_SYSTEM_PROMPT
+        if spec.get("autonomy"):
+            from .autonomy import GUIDANCE
+
+            system += GUIDANCE
         return [
-            {"role": "system", "content": MISSION_SYSTEM_PROMPT},
+            {"role": "system", "content": system},
             {"role": "user", "content": (
                 context
                 + "\n\nRun this work session now. End with mission_control "
@@ -988,52 +1088,77 @@ class MissionEngine:
 
     def _finish_session(self, mission: Dict[str, Any], session_id: str,
                         control: MissionControlClient, reply: str,
-                        usage: Dict[str, Any], error: str) -> Dict[str, Any]:
+                        usage: Dict[str, Any], error: str, offline: bool) -> Dict[str, Any]:
         mission_id = mission["mission_id"]
         spec = mission["spec"]
-        now = float(self.store.clock())
+        autonomy = spec.get("autonomy")
         cadence = int(spec.get("cadence_seconds") or 0)
-        staged = control.staged
-        outcome = staged["outcome"] or MissionState.WAITING_TIMER
-        if error and staged["outcome"] is None:
-            outcome = MissionState.WAITING_TIMER
-        if spec.get("kind") == MissionKind.SCHEDULED_PROMPT:
-            if spec.get("run_once") and not error:
-                outcome = MissionState.SUCCEEDED
+        staged = control.staged if not error else {}
+        outcome = staged.get("outcome") or MissionState.WAITING_TIMER
+        if spec.get("kind") == MissionKind.SCHEDULED_PROMPT and spec.get("run_once") and not error:
+            outcome = MissionState.SUCCEEDED
+        summary = _clip(staged.get("summary") or reply or "(no output)", 4000)
+        if staged.get("question"):
+            summary += f"\n\nWaiting on user input: {staged['question']}"
+        verification = review = None
+        retry = 0
+        inspect_effects = bool(self.store.uncertain_actions(mission_id) or (
+            offline and not autonomy and usage.get("tools_executed")
+        ))
+        if inspect_effects:
+            outcome = MissionState.WAITING_INPUT
+            error = "Interrupted after tool activity; inspect effects before resuming."
+        elif offline:
+            retry = self.store.network_attempt(mission_id) + 1
+        elif autonomy and not error:
+            from ..secretguard import redact_credentials
+            from .autonomy import completion_evidence
+
+            reply = redact_credentials(reply, "[redacted]")[0]
+            summary = redact_credentials(summary, "[redacted]")[0]
+            if outcome == MissionState.SUCCEEDED:
+                try:
+                    if self.global_stop() or _read_stop_state(str(self.store.path), mission_id)[0]:
+                        raise KernelError("mission stopped")
+                    verification = completion_evidence(
+                        self.store, mission, self.config, control.deadline - self.store.clock(),
+                    )
+                except KernelError as exc:
+                    reason = _clip(str(exc), 1500)
+                    self.store.record_completion_denied(mission_id, reason, author=session_id)
+                    summary = f"Completion blocked; revise the plan: {reason}\n{summary}"
+                    outcome = MissionState.WAITING_TIMER
+                else:
+                    if autonomy["approval"]:
+                        review = {"origin": autonomy["approval"], "evidence": verification}
+                        outcome = MissionState.WAITING_APPROVAL
+            elif outcome == MissionState.WAITING_TIMER and not self.store.latest_plan(mission_id):
+                summary = "No plan recorded. Use mission_control update_plan before acting.\n" + summary
+        if error:
+            reply = ""
+            summary = f"[session error: {_clip(error, 500)}]"
         next_wake: Optional[float] = None
         if outcome == MissionState.WAITING_TIMER:
-            if staged["next_wake_seconds"] is not None:
-                next_wake = now + float(staged["next_wake_seconds"])
+            if retry:
+                delay = (2, 5, 10, 15)[min(retry - 1, 3)]
             elif error:
-                next_wake = now + max(300.0, min(float(cadence or 300), 3600.0))
-            elif cadence > 0:
-                next_wake = now + cadence
+                delay = max(300, min(cadence or 300, 3600))
             else:
-                next_wake = now + 86400.0
-        summary = staged["summary"] or _clip(reply or "(no output)", 4000)
-        if staged["question"]:
-            summary += f"\n\nWaiting on user input: {staged['question']}"
-        if error:
-            summary = f"[session error: {_clip(error, 500)}]\n\n" + summary
+                delay = staged.get("next_wake_seconds") or cadence or (2 if autonomy else 86400)
+            next_wake = float(self.store.clock()) + delay
         scope = mission["root_scope_id"]
         lines = self.store.budget_status(scope)
         actuals: Dict[str, int] = {}
         if "sessions" in lines:
-            actuals["sessions"] = 1
+            actuals["sessions"] = 0 if retry else 1
         if "tokens" in lines:
-            reserved = 0
-            reservation = [
-                row for row in self.store._read_conn().execute(
-                    "SELECT line, amount FROM budget_reservations WHERE"
-                    " reservation_id=? AND scope_id=? AND status='active'",
-                    (session_id, scope),
-                ).fetchall()
-            ]
-            for line, amount in reservation:
-                if line == "tokens":
-                    reserved = int(amount)
-            actuals["tokens"] = min(self._tokens_used(usage), reserved)
-        notify_payload = self._notification(
+            reserved = self.store._read_conn().execute(
+                "SELECT amount FROM budget_reservations WHERE reservation_id=?"
+                " AND scope_id=? AND line='tokens' AND status='active'", (session_id, scope),
+            ).fetchone()
+            if reserved:
+                actuals["tokens"] = min(self._tokens_used(usage), int(reserved[0]))
+        notify_payload = None if retry or review else self._notification(
             mission, outcome, summary, error
         )
         try:
@@ -1043,8 +1168,11 @@ class MissionEngine:
                     "reply_clip": _clip(reply or "", 2000),
                     "error": _clip(error, 500),
                     "tokens_used": self._tokens_used(usage),
+                    "verification": verification,
+                    "inspect_effects": inspect_effects,
                 },
-                actuals=actuals,
+                actuals=actuals, network_retry=retry, completion_review=review,
+                consumed_inputs=() if error else control.input_keys,
                 next_wake_at=next_wake,
                 notify_payload=notify_payload,
                 notify_dedupe_key=f"session:{session_id}",
@@ -1060,13 +1188,15 @@ class MissionEngine:
             )
             return {"mission_id": mission_id, "session_id": session_id,
                     "outcome": "abandoned", "error": str(exc)}
-        self._consume_inputs(mission_id)
-        if staged["question"]:
+        if staged.get("question"):
             # journal the question so shell attach can show it
             self.store.record_note(
                 mission_id, f"input requested: {staged['question']}",
                 author=session_id,
             )
+        if error or autonomy:
+            return {"mission_id": mission_id, "session_id": session_id, "error": error,
+                    "outcome": result["outcome"], "tokens": self._tokens_used(usage)}
         # Cross-mission memory consolidation: a post-checkpoint side task
         # (the checkpoint above already committed). Bounded by its own
         # timeout; any failure is a logged skip — it can never block or

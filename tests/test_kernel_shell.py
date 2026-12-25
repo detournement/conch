@@ -219,6 +219,39 @@ class TestMissionCommands(ShellCase):
         mission = sched.client().list_missions()[0]
         self.assertEqual(mission["goal"], "hourly summaries")
 
+    def test_review_before_reusing_an_autonomous_goal(self):
+        from tests.test_kernel_engine import ScriptedFactory
+
+        sched = self.kernel_sched()
+        client = sched.client()
+        self.run_command("/mission auto Review the report", sched=sched)
+        source, = client.list_missions()
+        mid = source["mission_id"]
+        _, out = self.run_command(f"/mission reuse {mid}", sched=sched)
+        self.assertIn("verified successful", out)
+        client.engine._session_factory = ScriptedFactory(script=[
+            {"op": "update_plan", "steps": ["Inspect report"]},
+            {"op": "complete_mission", "text": "Report ready"},
+        ])
+        client.engine.run_session(mid)
+        grant, = client.list_approvals()
+        self.run_command("/approve " + grant["approval_id"], sched=sched)
+        _, preview = self.run_command(f"/mission reuse {mid}", sched=sched)
+        self.assertIn("Inspect report", preview)
+        self.assertNotIn(grant["nonce"], preview)
+        self.run_command(f"/mission reuse {mid} wrong", sched=sched)
+        self.assertEqual(len(client.list_missions()), 1)
+        command = preview.split("Confirm: ")[1].strip()
+        self.run_command(command, sched=sched)
+        clone, = [m for m in client.list_missions() if m["mission_id"] != mid]
+        detail = client.get_mission(clone["mission_id"])
+        self.assertTrue(detail["spec"]["dry_run"])
+        self.assertFalse(detail["spec"]["fleet"])
+        self.assertEqual(detail["spec"]["autonomy"]["approval"]["channel"], "local")
+        self.assertEqual(detail["plan"]["steps"], ["Inspect report"])
+        self.assertEqual(detail["budgets"]["sessions"]["committed"], 0)
+        self.assertEqual(client.list_approvals(), [])
+
     def test_mission_input_flow(self):
         sched = self.kernel_sched()
         self.run_command("/mission new needs guidance", sched=sched)

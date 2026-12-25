@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..swarm.protocol import FailureClass, TaskEnvelope, new_id
+from .mission import ISOLATED_TOOLS, MISSION_KEY
 
 #: Tools a worker never receives regardless of the envelope: the local
 #: self-management surface and interactive/credentialed tools. delegate_task
@@ -124,6 +125,8 @@ class TaskExecutor:
             (self.workspace / "task.json").read_text(encoding="utf-8")
         )
         self.envelope = TaskEnvelope.from_dict(dict(self._task["envelope"]))
+        self.autonomous = self.envelope.idempotency_key.startswith(MISSION_KEY)
+        self.workdir = self.workspace / "scratch" if self.autonomous else self.workspace
 
     # -- result / resume files --------------------------------------------------
 
@@ -185,15 +188,27 @@ class TaskExecutor:
         for skill in skills or []:
             if skill.get("tools") is not None:
                 requested &= set(skill["tools"])
+        if self.autonomous:
+            if requested - ISOLATED_TOOLS:
+                raise SkillUnavailable("tool is outside worker isolation")
+            # Bootstrap's interactive sandbox fallback is not appropriate
+            # here. Install the task-scoped backend ourselves before chat.
+            client_config = dict(config, exec_backend="local")
+        else:
+            client_config = config
         memory = MemoryStore()
         permissions = default_permissions()
         all_clients = make_builtin_clients(
-            memory, config, interactive=False, permissions=permissions,
+            memory, client_config, interactive=False, permissions=permissions,
         )
         clients: Dict[str, Any] = {
             name: client for name, client in all_clients.items()
             if name in requested and name not in WORKER_TOOL_DENYLIST
         }
+        if self.autonomous and "local_shell" in clients:
+            from .sandbox import TaskSandbox
+
+            clients["local_shell"].set_exec_backend(TaskSandbox(self.workdir, config, self.envelope))
         if "delegate_task" in requested:
             clients["delegate_task"] = BrokeredDelegateClient()
         defs: List[dict] = []
@@ -205,7 +220,7 @@ class TaskExecutor:
         ]
         for client in clients.values():
             if hasattr(client, "set_cwd"):
-                client.set_cwd(str(self.workspace))
+                client.set_cwd(str(self.workdir))
             if hasattr(client, "bind_permissions"):
                 client.bind_permissions(permissions)
         return clients, tools
@@ -290,13 +305,27 @@ class TaskExecutor:
         if not command:
             return {"status": "blocked", "error": "No fleet_coding_check on this worker"}
         if ("local_shell" not in clients or ActionClass.COMPUTE not in self.envelope.action_classes
-                or ActionClass.WRITE_LOCAL not in self.envelope.action_classes
-                or getattr(clients["local_shell"], "_exec_backend", None) is not None):
+                or ActionClass.WRITE_LOCAL not in self.envelope.action_classes):
             return {"status": "blocked", "error": "Host verification is outside task authority"}
+        from ..execbackend import SandboxError
+        from ..secretguard import redact_credentials
+        from .sandbox import TaskSandbox
+
+        backend = clients["local_shell"].exec_backend()
         try:
-            check, error = run_check(self.workspace, command, threading.Event(),
-                                     self.envelope.wall_clock_seconds, supervised=True)
-        except (OSError, ValueError) as exc:
+            if self.autonomous:
+                if type(backend) is not TaskSandbox or backend.root != self.workdir:
+                    return {"status": "blocked", "error": "Worker isolation unavailable"}
+                output, code = backend.run(command, self.envelope.wall_clock_seconds, verify=True)
+                check = {"command": redact_credentials(command, "[redacted]")[0], "exit_code": code,
+                         "output": output, "isolation": "docker"}
+                error = ""
+            elif backend is not None or config.get("exec_backend", "local") not in ("", "local"):
+                return {"status": "blocked", "error": "Host verification is outside task authority"}
+            else:
+                check, error = run_check(self.workspace, command, threading.Event(),
+                                         self.envelope.wall_clock_seconds, supervised=True)
+        except (OSError, ValueError, SandboxError) as exc:
             return {"status": "blocked", "error": str(exc)}
         if error or check["exit_code"]:
             return {"status": "failed", "checks": [check], "error": error or "Coding check failed"}
@@ -308,6 +337,8 @@ class TaskExecutor:
         from ..bootstrap import apply_agent_mode_from_config
         from ..fleet.worker import CHILD_EXIT_WAITING
         from ..runtime import chat_turn
+        from ..execbackend import SandboxError
+        from ..kernel.model import KernelError
 
         config = self._load_config()
         # A headless worker honors the configured permission mode so
@@ -318,8 +349,18 @@ class TaskExecutor:
         config = dict(config)
         config["provider"] = provider
         try:
+            if self.autonomous:
+                from ..kernel.autonomy import isolated_config
+
+                config = isolated_config(config)
+                raw_fn = self._bounded_model(raw_fn)
+            if self.envelope.token_budget:
+                current = int(config.get("turn_token_budget") or 0)
+                config["turn_token_budget"] = min(current or self.envelope.token_budget,
+                                                  self.envelope.token_budget)
             skills = self._resolve_skills()
-        except SkillUnavailable as exc:
+            clients, tools = self._build_tools(config, skills)
+        except (SkillUnavailable, SandboxError, KernelError) as exc:
             self.spool.emit(
                 "failed", {"error": str(exc)},
                 failure_class=FailureClass.POLICY,
@@ -329,7 +370,6 @@ class TaskExecutor:
                 error=str(exc),
             )
             return 1
-        clients, tools = self._build_tools(config, skills)
         if resume and self._resume_path().is_file():
             messages = self._resume_messages()
         else:
@@ -397,6 +437,28 @@ class TaskExecutor:
             pass
         return 0
 
+    def _bounded_model(self, raw_fn):
+        """Reject over-budget or unmetered responses before any tool call."""
+        remaining = self.envelope.token_budget
+
+        def bounded(config, messages, tools):
+            nonlocal remaining
+            if remaining <= 0:
+                raise RuntimeError("worker token budget exhausted")
+            limited = dict(config)
+            for key in ("max_output_tokens", "custom_max_tokens"):
+                limited[key] = min(int(config.get(key) or remaining), remaining)
+            reply = raw_fn(limited, messages, tools)
+            usage = reply.get("_usage") or {}
+            counts = [usage.get(key) for key in ("input_tokens", "output_tokens")]
+            if not all(type(n) is int and n >= 0 for n in counts) or not sum(counts):
+                raise RuntimeError("unmetered worker reply")
+            remaining -= sum(counts)
+            if remaining < 0:
+                raise RuntimeError("worker token budget exceeded")
+            return reply
+        return bounded
+
     def _publish_artifacts(self) -> List[Dict[str, Any]]:
         """Publish files the task left in ``<workspace>/out`` into the
         worker's content-addressed store; return their references.
@@ -407,7 +469,7 @@ class TaskExecutor:
         import hashlib
         import shutil
 
-        out_dir = self.workspace / ARTIFACT_OUT_DIR
+        out_dir = self.workdir / ARTIFACT_OUT_DIR
         if out_dir.is_symlink() or not out_dir.is_dir():
             return []
         store = self.home / "artifacts" / "sha256"
@@ -421,7 +483,10 @@ class TaskExecutor:
             return []
         for path in files[:ARTIFACT_MAX_FILES]:
             try:
-                size = path.stat().st_size
+                info = path.stat()
+                if info.st_nlink != 1:
+                    continue
+                size = info.st_size
                 if total + size > ARTIFACT_MAX_BYTES:
                     break
                 digest = hashlib.sha256(path.read_bytes()).hexdigest()

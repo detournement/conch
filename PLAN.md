@@ -319,10 +319,13 @@ and [editor protocol](docs/PLUGINS.md#editor-connections) for supported boundari
 - **1.5 — Developer platform.** Stabilize the public plugin SDK introduced
   before Show HN. Extend it to providers, themes and context strategies;
   add JSON-RPC and ACP editor connections. Keep one permission model.
-- **1.6 — Autonomous execution.** Unify durable missions, checkpoints, fleet
-  scheduling, remote approval and outage recovery. Isolate file access,
-  commands and worker checks together. Turn repeat successes into reviewed,
-  reusable workflows with explicit completion conditions.
+- **[1.6 — Autonomous execution](https://github.com/detournement/conch/releases/tag/v1.6.0).** Opt-in goal sessions,
+  durable reconnects, scoped file and Docker checks, trusted fleet receipts,
+  remote completion approval and reviewed plan reuse. See
+  [autonomous goals](docs/AUTOMATION.md#autonomous-goals-and-reconnects).
+  Local tests cover a provider socket closing after a file write, restart
+  while offline and recovery without a duplicate write. They do not measure
+  live multi-host reliability or remote channel delivery rates.
 - **2.0 — Unified experience.** Make the default path from task to verified
   result simple. Keep advanced controls discoverable and make model choice,
   cost, verification and rollback visible at every handoff.

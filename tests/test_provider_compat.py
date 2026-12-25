@@ -756,6 +756,7 @@ class TestAnthropicGen5RequestShape(unittest.TestCase):
             {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "done"}},
             {"type": "content_block_stop"},
             {"type": "message_delta", "usage": {"output_tokens": 4}},
+            {"type": "message_stop"},
         ]
         lines = [f"data: {json.dumps(event)}\n".encode() for event in events]
 
@@ -841,7 +842,7 @@ class TestGenerationDetails(unittest.TestCase):
     def test_reasoning_only_stays_out_of_result_and_plain_callbacks(self):
         received = []
         for callback in (None, received.append):
-            payload = b'data: {"choices":[{"delta":{"reasoning":"private plan"}}]}\n\n'
+            payload = b'data: {"choices":[{"delta":{"reasoning":"private plan"}}]}\n\ndata: [DONE]\n\n'
             with patch("urllib.request.urlopen", return_value=io.BytesIO(payload)):
                 result = providers._stream_openai_compat(
                     "https://example.test/chat/completions", {}, {}, "test", "openai", callback,
@@ -936,6 +937,7 @@ class TestGenerationDetails(unittest.TestCase):
             {"type": "content_block_start", "content_block": {"type": "text", "text": ""}},
             {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Answer"}},
             {"type": "content_block_stop"},
+            {"type": "message_stop"},
         ]
         wire = "".join("data: " + json.dumps(event) + "\n\n" for event in events).encode()
         with patch.dict("os.environ", {"ANTHROPIC_API_KEY": "test-key"}), \
@@ -990,6 +992,7 @@ class TestGenerationDetails(unittest.TestCase):
                 wire = (
                     b'data: {"choices":[{"delta":{"reasoning":"Native ","content":"<thi"}}]}\n\n'
                     b'data: {"choices":[{"delta":{"content":"nk>inline</think>Answer"}}]}\n\n'
+                    b'data: [DONE]\n\n'
                 )
                 with patch.dict("os.environ", {key: "test-key"}), \
                      patch("urllib.request.urlopen", return_value=io.BytesIO(wire)):

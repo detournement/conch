@@ -49,7 +49,8 @@ class SocketKernelClient:
     def _call(self, op: str, args: Optional[Dict[str, Any]] = None) -> Any:
         try:
             return control.request(
-                op, args, socket_path=self._socket_path
+                op, args, socket_path=self._socket_path,
+                timeout=75.0 if op == "approval.decide" else control.DEFAULT_TIMEOUT,
             )
         except control.ControlError as exc:
             raise KernelError(str(exc))
@@ -78,6 +79,9 @@ class SocketKernelClient:
 
     def abort(self, mission_id: str) -> None:
         self._call("mission.abort", {"mission_id": mission_id})
+
+    def resolve_action(self, mission_id, action_id, status):
+        self._call("mission.resolve", {"mission_id": mission_id, "action_id": action_id, "status": status})
 
     def verify(self, full: bool = False) -> Dict[str, Any]:
         return self._call("mission.verify", {"full": bool(full)})
@@ -200,6 +204,9 @@ class DirectKernelClient:
 
     def abort(self, mission_id: str) -> None:
         self.engine.abort_mission(mission_id)
+
+    def resolve_action(self, mission_id, action_id, status):
+        self.engine.resolve_action(mission_id, action_id, status)
 
     def verify(self, full: bool = False) -> Dict[str, Any]:
         return self.store.verify_journal(full=full)

@@ -60,6 +60,8 @@ from ..swarm.protocol import (
     new_id,
 )
 
+from .mission import MISSION_KEY
+
 #: Worker-side task states (controller truth is the dispatch table).
 OFFERED = "offered"
 RUNNING = "running"
@@ -355,6 +357,11 @@ class WorkerSupervisor:
         if row is not None:
             incoming = (epoch, fence)
             stored = (row["controller_epoch"], row["fence"])
+            if row["envelope"]["idempotency_key"].startswith(MISSION_KEY):
+                if row["envelope"] != envelope.to_dict():
+                    raise _RpcFailure("mission task payload changed", FailureClass.POLICY)
+                if incoming != stored or attempt != row["attempt"]:
+                    raise _RpcFailure("mission task already offered", FailureClass.POLICY)
             if incoming == stored and attempt == row["attempt"]:
                 # The duplicate contract: the recorded receipt, unchanged.
                 return self._offer_receipt(row, duplicate=True)
@@ -390,6 +397,8 @@ class WorkerSupervisor:
             "controller_epoch": epoch,
             "accepted_at": _now(),
         }
+        if envelope.idempotency_key.startswith(MISSION_KEY):
+            receipt["mission_isolation"] = 1
         # Persist (task, attempt, fence) + receipt BEFORE acknowledging.
         self._db.execute(
             "INSERT OR REPLACE INTO tasks(task_id, attempt, fence,"
@@ -433,6 +442,10 @@ class WorkerSupervisor:
                     "receipt": row["receipt"]}
         if row["state"] in (RUNNING, WAITING_CHILD):
             return {"state": row["state"], "duplicate": True}
+        env = row["envelope"]
+        if (env["idempotency_key"].startswith(MISSION_KEY)
+                and _now() >= env["issued_at"] + env["wall_clock_seconds"]):
+            raise _RpcFailure("mission dispatch expired", FailureClass.POLICY)
         self._require_slot()
         self._spawn(task_id, row)
         return {"state": RUNNING, "duplicate": False}
@@ -851,9 +864,10 @@ class WorkerSupervisor:
             envelope = row["envelope"]
             wall = float(envelope.get("wall_clock_seconds", 600))
             if alive:
-                if row["started_at"] and (
-                    _now() - row["started_at"] > wall + WALL_GRACE_SECONDS
-                ):
+                deadline = row["started_at"] + wall + WALL_GRACE_SECONDS
+                if envelope["idempotency_key"].startswith(MISSION_KEY):
+                    deadline = envelope["issued_at"] + wall
+                if row["started_at"] and _now() > deadline:
                     with self._lock:
                         self._kill_task(task_id, row, reason="wall clock")
                         self._finalize(

@@ -45,6 +45,10 @@ def _state_dir() -> Path:
 REMOTE_REPLY_MAX_CHARS = 3000
 REMOTE_APPROVAL_TTL_SECONDS = 600
 _APPROVE_RE = re.compile(r"^\s*(approve|deny)\s+#?(\d+)\s*$", re.IGNORECASE)
+# Never send malformed decisions or quoted mission approval IDs to a model
+# or plugin, even when this host has no kernel bridge.
+_DECISION_ATTEMPT = re.compile(r"^\s*/?(?:approve|deny)\b|\bapr-", re.IGNORECASE)
+_MISSION_DECISION = re.compile(r"(?i:approve|deny)[ \t]+apr-\S+")
 #: `input msn-<id> <text>` — a channel message addressed to a mission. The
 #: text routes straight into the kernel inbox (an addressed wake), never
 #: through a model turn; it is only honored when a kernel bridge is wired.
@@ -384,7 +388,7 @@ class RemoteLoop:
     def __init__(self, config: dict, conv_mgr=None, chat_state=None,
                  builtin_clients: Optional[Dict[str, Any]] = None,
                  session=None, turn_session_factory=None,
-                 mission_input=None, intake_gate=None):
+                 mission_input=None, intake_gate=None, mission_decision=None):
         # An AgentSession may be passed instead of loose config/state; the
         # explicit keyword arguments still win so tests and older callers
         # keep working unchanged.
@@ -401,6 +405,7 @@ class RemoteLoop:
         self._builtin_clients = builtin_clients or {}
         self._turn_session_factory = turn_session_factory
         self._mission_input = mission_input
+        self._mission_decision = mission_decision
         self._intake_gate = intake_gate
         self._sessions_path = _state_dir() / "remote_sessions.json"
         self._stop = threading.Event()
@@ -640,6 +645,16 @@ class RemoteLoop:
             match = _APPROVE_RE.match(message.text)
             if match:
                 reply = self._handle_approval(match, message)
+            elif _DECISION_ATTEMPT.search(message.text):
+                reply = "Mission decision not accepted."
+                text = message.text.strip()
+                if self._mission_decision and _MISSION_DECISION.fullmatch(text):
+                    channel = self.manager.get(message.channel)
+                    if (channel and channel.name == message.channel != "local"
+                            and message.thread_id.strip()
+                            and channel.sender_allowed(message.sender)):
+                        verb, approval_id = text.split()
+                        reply = self._mission_decision(approval_id, verb.lower(), message)
             else:
                 reply = self._maybe_mission_input(message)
                 if reply is None:

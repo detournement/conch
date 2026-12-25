@@ -17,6 +17,8 @@ Useful focused checks:
 .venv/bin/python -m unittest tests.test_introspect tests.test_repomap
 .venv/bin/python -m unittest tests.test_install_command tests.test_compile_capture
 .venv/bin/python -m unittest tests.test_compile_browser tests.test_browser_packaging
+.venv/bin/python -m unittest tests.test_connectivity tests.test_mission_autonomy
+.venv/bin/python -m unittest tests.test_mission_workspace tests.test_fleet_mission tests.test_daemon_intake
 ```
 
 Check for upstream IDs before releases. `--discover` only lists candidates;
@@ -53,8 +55,9 @@ conch/
 ├── editor.py, editor_workspace.py    ACP v1 over JSON-RPC on stdio
 ├── tooling.py, mcp.py, skills.py     tools, MCP, profiles, and skills
 ├── providers.py, llm.py              provider adapters and ask mode
-├── kernel/                           missions, capture, and the browser native host
-├── fleet/                            controller, workers, grants, artifacts
+├── connectivity.py                   transport failure classification
+├── kernel/                           mission recovery, approval, workspace checks, capture
+├── fleet/                            controller, workers, durable dispatch and isolated checks
 ├── capitol/, ebay/                   optional plugin sources, excluded from distributions
 ├── satellites/browser_capture/       Chrome extension package data
 ├── channels.py, remote.py            channels, allowlists, remote loop

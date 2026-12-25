@@ -857,9 +857,11 @@ def _apply_event(conn: sqlite3.Connection, mission_id: str, kind: str,
         conn.execute(
             "UPDATE timers SET generation=?, due_at=?, interval_seconds=?,"
             " version=version+1, updated_at=?, claimed_by=NULL,"
-            " claim_expires_at=NULL WHERE timer_id=?",
+            " claim_expires_at=NULL, payload=COALESCE(?,payload),"
+            " status=CASE WHEN ? THEN 'active' ELSE status END WHERE timer_id=?",
             (data["generation"], data["due_at"], data["interval_seconds"],
-             created_at, data["timer_id"]),
+             created_at, _canonical(data["payload"]) if "payload" in data else None,
+             data.get("rearm", False), data["timer_id"]),
         )
     elif kind == "timer_cancelled":
         conn.execute(
@@ -1447,6 +1449,14 @@ class MissionStore:
                 "UPDATE meta SET value=? WHERE key='controller_epoch'",
                 (str(epoch),),
             )
+            conn.execute("UPDATE timers SET claimed_by=NULL, claim_expires_at=NULL WHERE claimed_by IS NOT NULL")
+            # A successor holds the exclusive daemon lock. Prior daemon
+            # leases cannot checkpoint under this epoch; don't wait out
+            # their wall budgets after a power loss.
+            conn.execute(
+                "DELETE FROM leases WHERE kind='mission_session' AND epoch>0 AND epoch<?",
+                (epoch,),
+            )
             return epoch
         # Bypass the epoch check for adoption itself (self._epoch may be
         # stale by design here).
@@ -1578,17 +1588,47 @@ class MissionStore:
                 "parent_scope_id": "",
                 "lines": normalized["budgets"],
             })
+            steps = normalized.get("autonomy", {}).get("plan")
+            if steps:
+                self._append(conn, mid, "plan_recorded", {
+                    "plan_id": kernel_id("pln"), "plan_version": 1,
+                    "content": {"steps": steps},
+                })
             return mid
         return self._mutate(fn)
 
     def transition_mission(self, mission_id: str, target: str,
                            expected_version: Optional[int] = None,
                            reason: str = "", error: str = "") -> int:
-        return self._mutate(
-            lambda conn: self._transition(
-                conn, mission_id, target, expected_version, reason, error
-            )
-        )
+        def fn(conn):
+            if target in (MissionState.PAUSED, MissionState.CANCELLED):
+                row = self._mission_row(conn, mission_id)
+                if row[2] == MissionState.ACTIVE:
+                    # An external pause/abort fences the pending checkpoint;
+                    # do not strand its lease or reservation on a parked row.
+                    started = conn.execute(
+                        "SELECT data FROM mission_events WHERE mission_id=?"
+                        " AND kind='session_started' ORDER BY seq DESC LIMIT 1", (mission_id,),
+                    ).fetchone()
+                    if started:
+                        sid = _json.loads(started[0])["session_id"]
+                        if conn.execute(
+                            "SELECT 1 FROM budget_reservations WHERE reservation_id=?"
+                            " AND scope_id=? AND status='active'", (sid, row[5]),
+                        ).fetchone():
+                            self._release_budget(conn, mission_id, row[5], sid, note=reason)
+                        self._append(conn, mission_id, "session_abandoned", {
+                            "session_id": sid, "reason": reason,
+                        })
+                    conn.execute("DELETE FROM leases WHERE kind='mission_session' AND resource=?", (mission_id,))
+                if target == MissionState.CANCELLED:
+                    for (aid,) in conn.execute(
+                        "SELECT approval_id FROM approvals WHERE mission_id=?"
+                        " AND status='pending' AND action_kind='mission_completion'", (mission_id,),
+                    ).fetchall():
+                        self._append(conn, mission_id, "approval_expired", {"approval_id": aid})
+            return self._transition(conn, mission_id, target, expected_version, reason, error)
+        return self._mutate(fn)
 
     def update_spec(self, mission_id: str, spec: Dict[str, Any],
                     expected_version: Optional[int] = None) -> int:
@@ -1603,6 +1643,8 @@ class MissionStore:
                     f" expected {expected_version}"
                 )
             new_version = version + 1
+            if normalized.get("autonomy") or _json.loads(row[3]).get("autonomy"):
+                raise KernelError("autonomous mission authority is immutable; create a new goal")
             self._append(conn, mission_id, "mission_spec_updated", {
                 "spec": normalized, "version": new_version,
             })
@@ -1678,7 +1720,8 @@ class MissionStore:
         return self._mutate(fn)
 
     def transition_task(self, task_id: str, target: str,
-                        expected_version: Optional[int] = None) -> int:
+                        expected_version: Optional[int] = None, *,
+                        owner: Optional[str] = None) -> int:
         def fn(conn):
             row = conn.execute(
                 "SELECT mission_id, state, version FROM tasks WHERE"
@@ -1688,6 +1731,8 @@ class MissionStore:
             if row is None:
                 raise KernelError(f"unknown task {task_id!r}")
             mission_id, current, version = row[0], row[1], int(row[2])
+            if owner is not None and mission_id != owner:
+                raise KernelError("task belongs to another mission")
             if expected_version is not None and version != expected_version:
                 raise ConflictError(
                     f"task {task_id} version {version} !="
@@ -1980,34 +2025,43 @@ class MissionStore:
         """Create a pending approval bound to its origin. Returns
         ``{"approval_id", "nonce", "args_hash"}`` — the nonce is one-use and
         must accompany the decision."""
-        approval_id = kernel_id("apr")
-        import secrets as _secrets
-        nonce = _secrets.token_hex(8)
-        args_hash = hashlib.sha256(
-            _canonical(action_args).encode("ascii")
-        ).hexdigest()
-
         def fn(conn):
             self._mission_row(conn, mission_id)
-            expires_at = float(self.clock()) + float(ttl_seconds)
-            self._append(conn, mission_id, "approval_requested", {
-                "approval_id": approval_id, "action_kind": str(action_kind),
-                "action_args": action_args, "args_hash": args_hash,
-                "origin_channel": origin_channel,
-                "origin_thread": origin_thread,
-                "origin_sender": origin_sender,
-                "nonce": nonce, "expires_at": expires_at,
-            })
+            grant = self._request_approval(
+                conn, mission_id, action_kind, action_args,
+                origin_channel, origin_thread, origin_sender, ttl_seconds,
+            )
+            approval_id = grant["approval_id"]
             if notify_payload is not None:
                 self._enqueue_outbox(
                     conn, mission_id, "channel_notify", notify_payload,
                     notify_dedupe_key or f"approval:{approval_id}",
                 )
-            return {
-                "approval_id": approval_id, "nonce": nonce,
-                "args_hash": args_hash,
-            }
+            return grant
         return self._mutate(fn)
+
+    def _request_approval(self, conn, mission_id, action_kind, action_args,
+                          channel, thread, sender, ttl_seconds):
+        import secrets
+
+        grant = {
+            "approval_id": kernel_id("apr"), "nonce": secrets.token_hex(8),
+            "args_hash": hashlib.sha256(_canonical(action_args).encode("ascii")).hexdigest(),
+        }
+        self._append(conn, mission_id, "approval_requested", {
+            **grant, "action_kind": str(action_kind), "action_args": action_args,
+            "origin_channel": channel, "origin_thread": thread,
+            "origin_sender": sender, "expires_at": float(self.clock()) + ttl_seconds,
+        })
+        return grant
+
+    def _expire_approval(self, conn, mission_id, approval_id, action_kind):
+        self._append(conn, mission_id, "approval_expired", {"approval_id": approval_id})
+        if action_kind == "mission_completion" and (
+            self._mission_row(conn, mission_id)[2] == MissionState.WAITING_APPROVAL
+        ):
+            self._transition(conn, mission_id, MissionState.WAITING_INPUT, None,
+                             reason="completion approval expired", error="Approval expired; provide input.")
 
     def decide_approval(self, approval_id: str, verb: str, *, nonce: str,
                         origin_channel: str, origin_thread: str = "",
@@ -2045,9 +2099,7 @@ class MissionStore:
             if now > float(expires_at):
                 # Mark expiry as a committed fact, then reject: raising here
                 # would roll the expiry event back with the transaction.
-                self._append(conn, mission_id, "approval_expired", {
-                    "approval_id": approval_id,
-                })
+                self._expire_approval(conn, mission_id, approval_id, action_kind)
                 return {"__expired__": approval_id}
             decision_origin = (origin_channel, origin_thread, origin_sender)
             bound_origin = (o_channel, o_thread, o_sender)
@@ -2059,6 +2111,12 @@ class MissionStore:
                 raise ApprovalError(
                     f"approval {approval_id} nonce mismatch"
                 )
+            if action_kind == "mission_completion":
+                mission = self._mission_row(conn, mission_id)
+                if mission[2] != MissionState.WAITING_APPROVAL or mission[6]:
+                    raise ApprovalError("mission is not waiting for completion approval")
+                if hashlib.sha256(action_args.encode("ascii")).hexdigest() != args_hash:
+                    raise ApprovalError("approval details changed")
             final = (
                 ApprovalStatus.APPROVED if verb == "approve"
                 else ApprovalStatus.DENIED
@@ -2068,6 +2126,19 @@ class MissionStore:
                 "decided_by": decided_by,
                 "decision_origin": ":".join(decision_origin),
             })
+            if action_kind == "mission_completion":
+                approved = verb == "approve"
+                if approved and conn.execute(
+                    "SELECT 1 FROM inbox WHERE mission_id=? AND status='pending'", (mission_id,),
+                ).fetchone():
+                    raise ApprovalError("new input awaits review; deny and replan")
+                self._transition(
+                    conn, mission_id, MissionState.SUCCEEDED if approved else MissionState.WAITING_INPUT,
+                    None, reason=f"completion {approval_id} {final}",
+                    error="" if approved else "Completion denied; provide input.",
+                )
+                if approved:
+                    self._cancel_terminal_timers(conn, mission_id)
             return {
                 "approval_id": approval_id, "mission_id": mission_id,
                 "status": final, "action_kind": action_kind,
@@ -2082,14 +2153,12 @@ class MissionStore:
         def fn(conn):
             current = float(now if now is not None else self.clock())
             rows = conn.execute(
-                "SELECT approval_id, mission_id FROM approvals WHERE"
+                "SELECT approval_id, mission_id, action_kind FROM approvals WHERE"
                 " status=? AND expires_at < ? ORDER BY approval_id",
                 (ApprovalStatus.PENDING, current),
             ).fetchall()
-            for approval_id, mission_id in rows:
-                self._append(conn, mission_id, "approval_expired", {
-                    "approval_id": approval_id,
-                })
+            for approval_id, mission_id, kind in rows:
+                self._expire_approval(conn, mission_id, approval_id, kind)
             return len(rows)
         return self._mutate(fn)
 
@@ -2280,6 +2349,12 @@ class MissionStore:
             interval = int(interval)
             if current < due:
                 raise KernelError(f"timer {timer_id} is not due")
+            payload = _json.loads(payload_json or "{}")
+            if payload.get("network_retry"):
+                # Recover one interrupted session, even if its usual
+                # cadence would skip a missed tick or catch up many.
+                interval = 0
+                misfire_policy = MisfirePolicy.COALESCE
             late = (current - due) > MISFIRE_GRACE_SECONDS
             missed = 1
             if interval > 0:
@@ -2292,7 +2367,6 @@ class MissionStore:
                 fire_times = [due + i * interval for i in range(count)]
             else:  # coalesce (and on-time skip / one-shots)
                 fire_times = [due]
-            payload = _json.loads(payload_json or "{}")
             final = interval <= 0
             fires = []
             for index, scheduled_for in enumerate(fire_times):
@@ -2862,6 +2936,7 @@ class MissionStore:
     def record_binding(self, mission_id: str, kind: str,
                        resource: Dict[str, Any], *,
                        task_id: str = "",
+                       charge: Optional[Dict[str, int]] = None,
                        status: str = BindingStatus.ACTIVE,
                        cursor: int = 0,
                        detail: Optional[Dict[str, Any]] = None) -> str:
@@ -2881,7 +2956,14 @@ class MissionStore:
         binding_id = kernel_id("bnd")
 
         def fn(conn):
-            self._mission_row(conn, mission_id)
+            mission = self._mission_row(conn, mission_id)
+            if charge is not None:
+                if not task_id or not charge or any(amount <= 0 for amount in charge.values()):
+                    raise KernelError("a charged binding requires a task ID and positive budget")
+                if mission[6] or mission[2] != MissionState.ACTIVE:
+                    raise KernelError("mission is not active")
+                self._reserve(conn, mission_id, mission[5], charge, task_id, note=kind)
+                self._commit_budget(conn, mission_id, mission[5], task_id, charge, note=kind)
             self._append(conn, mission_id, "binding_recorded", {
                 "binding_id": binding_id, "binding_kind": str(kind),
                 "resource": resource,
@@ -4242,9 +4324,9 @@ class MissionStore:
                 ).fetchone()
                 fencing = int(lease_row[0]) + 1
                 conn.execute(
-                    "UPDATE leases SET holder=?, fencing_token=?,"
+                    "UPDATE leases SET holder=?, fencing_token=?, epoch=?,"
                     " granted_at=?, expires_at=? WHERE kind=? AND resource=?",
-                    (holder, fencing, current, current + lease_seconds,
+                    (holder, fencing, self._epoch or 0, current, current + lease_seconds,
                      "mission_session", mission_id),
                 )
             else:
@@ -4276,6 +4358,67 @@ class MissionStore:
             }
         return self._mutate(fn)
 
+    def _cancel_terminal_timers(self, conn, mission_id):
+        for (timer_id,) in conn.execute(
+            "SELECT timer_id FROM timers WHERE mission_id=? AND status='active'",
+            (mission_id,),
+        ).fetchall():
+            self._append(conn, mission_id, "timer_cancelled", {
+                "timer_id": timer_id, "reason": "mission terminal",
+            })
+
+    def _arm_wake(self, conn, mission_id, due_at, network_retry):
+        wake = conn.execute(
+            "SELECT timer_id, generation, interval_seconds FROM timers"
+            " WHERE mission_id=? AND logical_key='wake'", (mission_id,),
+        ).fetchone()
+        payload = {"effect": "mission_wake"}
+        if network_retry:
+            payload["network_retry"] = network_retry
+        if wake is None:
+            # No cadence: a one-shot still needs a persistent wake, including
+            # when its very first provider call fails.
+            self._append(conn, mission_id, "timer_created", {
+                "timer_id": kernel_id("tmr"), "logical_key": "wake",
+                "generation": 1, "due_at": due_at, "interval_seconds": 0,
+                "misfire_policy": MisfirePolicy.COALESCE, "catch_up_limit": 1,
+                "payload": payload,
+            })
+        else:
+            self._append(conn, mission_id, "timer_rescheduled", {
+                "timer_id": wake[0], "generation": int(wake[1]) + 1,
+                "due_at": due_at, "interval_seconds": int(wake[2]),
+                "payload": payload, "rearm": True,
+            })
+
+    def network_attempt(self, mission_id: str) -> int:
+        wake = self.find_timer(mission_id, "wake")
+        return int(_json.loads(wake["payload"]).get("network_retry", 0)) if wake else 0
+
+    def uncertain_actions(self, mission_id):
+        return [row[0] for row in self._read_conn().execute(
+            "SELECT action_id FROM external_actions WHERE mission_id=? AND status IN (?,?)",
+            (mission_id, ActionStatus.PENDING, ActionStatus.UNKNOWN),
+        )]
+
+    def _completion_request(self, conn, mission_id, checkpoint_id, summary, review):
+        dest = review["origin"]
+        args = {**review["evidence"], "checkpoint_id": checkpoint_id, "summary": summary}
+        grant = self._request_approval(
+            conn, mission_id, "mission_completion", args, dest["channel"],
+            dest["thread"], dest["sender"], dest["ttl_seconds"],
+        )
+        aid = grant["approval_id"]
+        if dest["channel"] != "local":
+            self._enqueue_outbox(conn, mission_id, "channel_notify", {
+                "channel": dest["channel"], "thread_id": dest["thread"],
+                "sender": dest["sender"], "approval_id": aid,
+                "text": (
+                    f"Review mission completion {mission_id} (not permission to run a command)."
+                    f"\n{_canonical(args)}\nReply: approve {aid} or deny {aid}"
+                ),
+            }, f"approval:{aid}")
+
     def checkpoint_session(self, mission_id: str, session_id: str,
                            holder: str, summary: str,
                            outcome: str,
@@ -4284,7 +4427,10 @@ class MissionStore:
                            next_wake_at: Optional[float] = None,
                            notify_payload: Optional[Dict[str, Any]] = None,
                            notify_dedupe_key: str = "",
-                           error: str = "") -> Dict[str, Any]:
+                           error: str = "", *,
+                           network_retry: int = 0,
+                           consumed_inputs=(),
+                           completion_review=None) -> Dict[str, Any]:
         """Session completion: checkpoint + budget commit + transition +
         next-wake timer + outbox notification — one transaction.
 
@@ -4299,7 +4445,7 @@ class MissionStore:
             raise KernelError(f"invalid session outcome {outcome!r}")
         checkpoint_id = kernel_id("ckpt")
 
-        def fn(conn):
+        def fn(conn, outcome=outcome, next_wake_at=next_wake_at, notify_payload=notify_payload):
             row = self._mission_row(conn, mission_id)
             status, scope_id = row[2], row[5]
             if status != MissionState.ACTIVE:
@@ -4322,10 +4468,44 @@ class MissionStore:
                     f"session lease for {mission_id} expired — the session"
                     " was abandoned; refusing a late checkpoint"
                 )
-            self._append(conn, mission_id, "checkpoint_recorded", {
-                "checkpoint_id": checkpoint_id, "session_id": session_id,
-                "summary": str(summary), "state": state or {},
-            })
+            started = conn.execute(
+                "SELECT data FROM mission_events WHERE mission_id=?"
+                " AND kind='session_started' ORDER BY seq DESC LIMIT 1", (mission_id,),
+            ).fetchone()
+            if not started or _json.loads(started[0])["session_id"] != session_id:
+                raise KernelError("stale work session; refusing checkpoint")
+            if network_retry:
+                if outcome != MissionState.WAITING_TIMER or next_wake_at is None:
+                    raise KernelError("interrupted sessions must have a recovery wake")
+                # An outage is not a completed run. Keep the last usable
+                # checkpoint, inbox and run counter intact across restarts.
+                self._append(conn, mission_id, "session_abandoned", {
+                    "session_id": session_id, "reason": error,
+                    "network_retry": network_retry,
+                })
+            else:
+                self._append(conn, mission_id, "checkpoint_recorded", {
+                    "checkpoint_id": checkpoint_id, "session_id": session_id,
+                    "summary": str(summary), "state": state or {},
+                })
+                for key in consumed_inputs:
+                    if conn.execute(
+                        "SELECT 1 FROM inbox WHERE mission_id=? AND idempotency_key=? AND status='pending'",
+                        (mission_id, key),
+                    ).fetchone():
+                        self._append(conn, mission_id, "inbox_processed", {
+                            "idempotency_key": key, "status": InboxStatus.PROCESSED, "detail": "",
+                        })
+                # An input may arrive while the session is active, when an
+                # ordinary wake is a no-op. Don't finish over unseen input.
+                if not error and outcome not in (MissionState.FAILED, MissionState.CANCELLED) and conn.execute(
+                    "SELECT 1 FROM inbox WHERE mission_id=? AND status='pending'", (mission_id,),
+                ).fetchone():
+                    outcome, next_wake_at, notify_payload = MissionState.WAITING_TIMER, current, None
+                elif completion_review is not None:
+                    if outcome != MissionState.WAITING_APPROVAL:
+                        raise KernelError("completion review must park on approval")
+                    self._completion_request(conn, mission_id, checkpoint_id, summary, completion_review)
             reservation = conn.execute(
                 "SELECT 1 FROM budget_reservations WHERE reservation_id=?"
                 " AND scope_id=? AND status='active' LIMIT 1",
@@ -4336,10 +4516,11 @@ class MissionStore:
                     conn, mission_id, scope_id, session_id, actuals or {},
                     note="session checkpoint",
                 )
-            self._append(conn, mission_id, "session_checkpointed", {
-                "session_id": session_id, "outcome": outcome,
-                "checkpoint_id": checkpoint_id,
-            })
+            if not network_retry:
+                self._append(conn, mission_id, "session_checkpointed", {
+                    "session_id": session_id, "outcome": outcome,
+                    "checkpoint_id": checkpoint_id,
+                })
             self._transition(
                 conn, mission_id, outcome, None,
                 reason=f"session {session_id} checkpoint", error=error,
@@ -4347,18 +4528,7 @@ class MissionStore:
             if outcome == MissionState.WAITING_TIMER and (
                 next_wake_at is not None
             ):
-                wake = conn.execute(
-                    "SELECT timer_id, generation, interval_seconds FROM"
-                    " timers WHERE mission_id=? AND logical_key='wake'",
-                    (mission_id,),
-                ).fetchone()
-                if wake is not None:
-                    self._append(conn, mission_id, "timer_rescheduled", {
-                        "timer_id": wake[0],
-                        "generation": int(wake[1]) + 1,
-                        "due_at": float(next_wake_at),
-                        "interval_seconds": int(wake[2]),
-                    })
+                self._arm_wake(conn, mission_id, float(next_wake_at), network_retry)
             if notify_payload is not None:
                 self._enqueue_outbox(
                     conn, mission_id, "channel_notify", notify_payload,
@@ -4370,16 +4540,8 @@ class MissionStore:
                 ("mission_session", mission_id, holder),
             )
             if outcome in MissionState.TERMINAL:
-                timers = conn.execute(
-                    "SELECT timer_id FROM timers WHERE mission_id=? AND"
-                    " status='active'",
-                    (mission_id,),
-                ).fetchall()
-                for (timer_id,) in timers:
-                    self._append(conn, mission_id, "timer_cancelled", {
-                        "timer_id": timer_id, "reason": "mission terminal",
-                    })
-            return {"checkpoint_id": checkpoint_id, "outcome": outcome}
+                self._cancel_terminal_timers(conn, mission_id)
+            return {"checkpoint_id": None if network_retry else checkpoint_id, "outcome": outcome}
         return self._mutate(fn)
 
     def record_review(self, mission_id: str, review_id: str, holder: str,
@@ -4628,8 +4790,7 @@ class MissionStore:
 
     def latest_checkpoint(self, mission_id: str) -> Optional[Dict[str, Any]]:
         row = self._read_conn().execute(
-            "SELECT * FROM checkpoints WHERE mission_id=? ORDER BY"
-            " created_at DESC, checkpoint_id DESC LIMIT 1",
+            "SELECT * FROM checkpoints WHERE mission_id=? ORDER BY rowid DESC LIMIT 1",
             (mission_id,),
         ).fetchone()
         if row is None:

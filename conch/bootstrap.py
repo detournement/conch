@@ -58,9 +58,10 @@ DEFAULT_MAX_TOOL_ROUNDS = 25
 class StartupError(Exception):
     """Startup cannot proceed. ``code`` is the process exit status for CLIs."""
 
-    def __init__(self, message: str, code: int = 1):
+    def __init__(self, message: str, code: int = 1, *, network_error: bool = False):
         super().__init__(message)
         self.code = code
+        self.network_error = network_error
 
 
 def apply_agent_mode_from_config(config: dict) -> bool:

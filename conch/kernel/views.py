@@ -6,6 +6,7 @@ rows never contain secret bytes)."""
 
 from __future__ import annotations
 
+import json
 from typing import Any, Dict, List, Optional
 
 from .model import MissionKind, MissionState
@@ -48,6 +49,11 @@ def mission_summary(store: MissionStore,
             timer["due_at"] if timer and timer["status"] == "active"
             else None
         ),
+        "network_retry": (
+            json.loads(timer["payload"]).get("network_retry", 0)
+            if timer and mission["status"] in (MissionState.WAITING_TIMER, MissionState.READY,
+                                                MissionState.ACTIVE, MissionState.PAUSED) else 0
+        ),
         "last_error": mission["last_error"],
         "created_at": mission["created_at"],
         "updated_at": mission["updated_at"],
@@ -66,6 +72,15 @@ def mission_detail(store: MissionStore,
          "created_at": checkpoint["created_at"]}
         if checkpoint else None
     )
+    detail["uncertain_actions"] = [
+        {"action_id": aid, "detail": json.loads(store.get_action(aid)["detail"])}
+        for aid in store.uncertain_actions(mission_id)
+    ]
+    if mission["spec"].get("autonomy"):
+        from .autonomy import dispatches
+
+        detail["verification"] = checkpoint["state"].get("verification") if checkpoint else None
+        detail["workers"] = dispatches(store, mission)
     detail["budgets"] = store.budget_status(mission["root_scope_id"])
     detail["open_tasks"] = [
         {"task_id": task["task_id"], "title": task["title"],

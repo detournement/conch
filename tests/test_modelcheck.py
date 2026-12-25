@@ -726,11 +726,12 @@ class TestDaemonSessions(ModelCheckCase):
         mission_id = self.mission(engine)
         result = engine.run_session(mission_id)
         self.assertEqual(result["outcome"], MissionState.WAITING_TIMER)
-        self.assertIn("model check failed", result["error"])
-        self.assertIn("unreachable", result["error"])
+        self.assertIn("connection interrupted", result["error"])
         self.assertEqual(self.inner_calls, [], "no session reaches a model known to be down")
         timer = self.store.find_timer(mission_id, "wake")
-        self.assertGreaterEqual(timer["due_at"], self.clock() + 300)
+        self.assertGreater(timer["due_at"], self.clock())
+        self.assertLessEqual(timer["due_at"], self.clock() + 15)
+        self.assertEqual(self.store.get_mission(mission_id)["runs"], 0)
 
     def test_fallback_entry_runs_the_session_without_changing_the_default(self):
         ollama = self.stub(["qwen2.5:7b"])

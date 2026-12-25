@@ -51,6 +51,7 @@ from ..swarm.protocol import (
     classification_rank,
     new_id,
 )
+from .mission import MISSION_KEY, coding_verified
 from .registry import FleetRegistry
 
 #: Failure classes that a retry may clear.
@@ -170,8 +171,6 @@ class TaskPlane:
         self.resource_group_caps: Dict[str, int] = dict(
             self.config.get("resource_group_caps", {}) or {}
         )
-        #: Per-task required-trust overrides (default from config).
-        self._required_trust: Dict[str, int] = {}
         #: worker_id -> (monotonic retry-at, consecutive failures).
         self._worker_backoff: Dict[str, Tuple[float, int]] = {}
         #: worker_id -> when it failed a transport call this round. Every
@@ -242,29 +241,47 @@ class TaskPlane:
     # -- submission -----------------------------------------------------------
 
     def submit(self, envelope: Any, max_attempts: Optional[int] = None,
-               required_trust: Optional[int] = None) -> str:
-        """Queue a task envelope for scheduling. Accepts a TaskEnvelope or
-        an envelope dict."""
-        if isinstance(envelope, TaskEnvelope):
-            payload = envelope.to_dict()
-        else:
-            payload = dict(envelope)
-        task_id = self.store.create_dispatch(
-            payload,
-            max_attempts=int(
-                max_attempts
-                if max_attempts is not None
-                else self.config["max_attempts"]
+               required_trust: Optional[int] = None,
+               allowed_workers: Optional[List[str]] = None) -> str:
+        """Persist placement before enqueue. A restarted scheduler must
+        never lose a caller's worker allowlist or trust floor."""
+        if not isinstance(envelope, TaskEnvelope):
+            envelope = TaskEnvelope.from_dict(envelope)
+        autonomous = envelope.idempotency_key.startswith(MISSION_KEY)
+        if autonomous:
+            if not allowed_workers or not envelope.token_budget or "delegate_task" in envelope.tools:
+                raise PlaneError("mission tasks require scoped workers and a finite, non-recursive budget")
+            required_trust = max(1, int(required_trust or 0))
+            max_attempts = 1
+            # The controller has its own kernel. Chain under the real mission
+            # ID without copying the edge mission's prompt, credentials or grants.
+            if not self.store.get_mission(envelope.mission_id):
+                self.store.create_mission({"goal": "Fleet mission dispatches"},
+                                          mission_id=envelope.mission_id)
+        worker_ids = None
+        if allowed_workers is not None:
+            worker_ids = [w["worker_id"] for w in self.registry.list() if w["name"] in allowed_workers]
+            if not worker_ids:
+                raise PlaneError("no enrolled worker matches the allowed workers")
+        if worker_ids is not None or required_trust is not None:
+            if self.store.get_dispatch(envelope.task_id):
+                raise PlaneError(f"dispatch {envelope.task_id} already exists")
+            self.store.record_binding(envelope.mission_id, f"fleet_placement:{envelope.task_id}", {
+                "worker_ids": worker_ids, "required_trust": int(required_trust or 0),
+            }, task_id=envelope.task_id)
+        return self.store.create_dispatch(
+            envelope.to_dict(), max_attempts=int(
+                max_attempts if max_attempts is not None else self.config["max_attempts"]
             ),
         )
-        if required_trust is not None:
-            self._required_trust[task_id] = int(required_trust)
-        return task_id
 
-    def _trust_for(self, task_id: str) -> int:
-        return self._required_trust.get(
-            task_id, int(self.config["default_required_trust"])
-        )
+    def _placement(self, mission_id, task_id):
+        # Kind is indexed; do not scan the history of the ad-hoc mission
+        # every time the scheduler considers one queued task.
+        rows = self.store.find_bindings(kind=f"fleet_placement:{task_id}", mission_id=mission_id)
+        if len(rows) > 1:
+            raise PlaneError(f"ambiguous placement for {task_id}")
+        return rows[0]["resource"] if rows else {}
 
     # -- scheduling -----------------------------------------------------------
 
@@ -306,10 +323,15 @@ class TaskPlane:
         )
 
     def _pick_worker(self, envelope: TaskEnvelope, required_trust: int,
-                     capacity: _Capacity) -> Optional[Dict[str, Any]]:
+                     capacity: _Capacity, worker_ids=None) -> Optional[Dict[str, Any]]:
+        autonomous = envelope.idempotency_key.startswith(MISSION_KEY)
+        if autonomous and not worker_ids:
+            return None
         candidates = (
             worker for worker in capacity.workers.values()
-            if capacity.available(worker)
+            if (worker_ids is None or worker["worker_id"] in worker_ids)
+            and (not autonomous or (worker["autonomy_capable"] and worker["trust_level"] >= 1))
+            and capacity.available(worker)
             and self.worker_available(worker["worker_id"])
             and self.registry.eligible(
                 worker, envelope, required_trust=required_trust
@@ -346,9 +368,19 @@ class TaskPlane:
             if capacity is None:
                 capacity = self._offer_capacity()
             task_id = dispatch["task_id"]
+            envelope = TaskEnvelope.from_dict(dispatch["envelope"])
+            if (envelope.idempotency_key.startswith(MISSION_KEY)
+                    and self.clock() >= envelope.issued_at + envelope.wall_clock_seconds):
+                self.store.transition_dispatch(
+                    task_id, DispatchState.FAILED, expected_version=dispatch["version"],
+                    failure_class=FailureClass.RESOURCE, error="mission dispatch expired in queue",
+                )
+                continue
+            placement = self._placement(envelope.mission_id, task_id)
             worker = self._pick_worker(
-                TaskEnvelope.from_dict(dispatch["envelope"]),
-                self._trust_for(task_id), capacity,
+                envelope, max(int(self.config["default_required_trust"]),
+                              placement.get("required_trust", 0)),
+                capacity, placement.get("worker_ids"),
             )
             if worker is None:
                 continue
@@ -387,11 +419,22 @@ class TaskPlane:
                 retry_after=offer.retry_after,
                 error_class=offer.error_class,
             )
+        autonomous = envelope["idempotency_key"].startswith(MISSION_KEY)
+        if autonomous and offer.result.get("mission_isolation") != 1:
+            return self._offer_failed(
+                dispatch, worker, "worker lacks mission isolation", error_class=FailureClass.POLICY,
+            )
         try:
             start = transport.call("task.start", {
                 "task_id": task_id, "attempt": attempt, "fence": fence,
             })
         except Exception as exc:
+            if autonomous:
+                # Start may have committed. Retain this worker and fence;
+                # task.status, never another offer, resolves the outcome.
+                self.store.transition_dispatch(task_id, DispatchState.RUNNING,
+                                               reason="start response lost; querying original worker")
+                return {"task_id": task_id, "state": DispatchState.RUNNING, "worker_id": worker_id}
             return self._offer_failed(
                 dispatch, worker, f"start transport error: {exc}",
                 mark_unreachable=True,
@@ -519,6 +562,15 @@ class TaskPlane:
         reported = (
             events_resp.result.get("state") if events_resp.ok else None
         )
+        if (dispatch["state"] == DispatchState.OFFERING
+                and dispatch["envelope"]["idempotency_key"].startswith(MISSION_KEY)
+                and reported in _WORKER_TERMINAL | {DispatchState.RUNNING}):
+            # Controller crashed between task.start and the local commit.
+            self.store.transition_dispatch(
+                task_id, DispatchState.RUNNING, expected_version=dispatch["version"],
+                reason="adopting previously started mission task",
+            )
+            dispatch = self.store.get_dispatch(task_id)
         if reported == DispatchState.WAITING_CHILD:
             self._handle_delegations(dispatch, transport, stats)
             return
@@ -577,6 +629,9 @@ class TaskPlane:
         entry: pending(child_id), or rejected(reason). Never raises past a
         subset violation (which is a fail-closed rejection)."""
         parent_env = TaskEnvelope.from_dict(parent["envelope"])
+        if parent_env.idempotency_key.startswith(MISSION_KEY):
+            return {"status": "rejected", "reason": "mission jobs cannot recursively delegate",
+                    "resumed": False}
         depth = self._depth(parent["task_id"])
         if depth >= int(self.config["max_delegation_depth"]):
             self._log(
@@ -596,11 +651,14 @@ class TaskPlane:
         except PlaneError as exc:
             return {"status": "rejected", "reason": str(exc),
                     "resumed": False}
+        placement = self._placement(parent_env.mission_id, parent_env.task_id)
+        if placement:
+            self.store.record_binding(parent_env.mission_id, f"fleet_placement:{child_env.task_id}",
+                                      placement, task_id=child_env.task_id)
         child_id = self.store.create_dispatch(
             child_env.to_dict(),
             max_attempts=int(self.config["max_attempts"]),
         )
-        self._required_trust[child_id] = self._trust_for(parent["task_id"])
         self._log(
             f"brokered child {child_id} for {parent['task_id']}"
             f" (depth {depth + 1})"
@@ -760,13 +818,8 @@ class TaskPlane:
             if envelope.get("role") == "coding" and not envelope.get("parent_task_id"):
                 # An older worker may know the wire shape but not the role.
                 # A prose-only success must not satisfy a coding dispatch.
-                payload = receipt.get("payload") or {}
-                proof = payload.get("verification") or {}
-                checks = proof.get("checks") if isinstance(proof, dict) else None
-                if (not isinstance(checks, list) or not checks
-                        or proof.get("status") != "verified"
-                        or not all(isinstance(c, dict) and c.get("command") and c.get("exit_code") == 0
-                                   for c in checks) or not payload.get("artifacts")):
+                if not coding_verified(receipt.get("payload"),
+                                       isolated=envelope["idempotency_key"].startswith(MISSION_KEY)):
                     self._handle_failure(dispatch, {
                         "failure_class": FailureClass.POLICY,
                         "error": "Worker returned no passing coding checks or deliverable",
@@ -909,6 +962,10 @@ class TaskPlane:
             for dispatch in self.store.list_dispatches(
                 state=state, worker_id=worker["worker_id"]
             ):
+                if dispatch["envelope"]["idempotency_key"].startswith(MISSION_KEY):
+                    # Polling continues against the original identity even
+                    # while the registry excludes it from new placements.
+                    continue
                 self.store.transition_dispatch(
                     dispatch["task_id"], DispatchState.QUEUED, worker_id="",
                     not_before=float(self.clock()),

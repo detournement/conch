@@ -1772,7 +1772,7 @@ def weak_model_config(config: Optional[dict]) -> Optional[dict]:
     """Config copy pointing at the configured weak model, or None."""
     config = config or {}
     weak = str(config.get("weak_model", "") or "").strip()
-    if not weak:
+    if not weak or config.get("_mission_isolated") is True:
         return None
     cfg = dict(config)
     provider = str(config.get("weak_provider", "") or config.get("provider", "") or "").lower()
@@ -1837,6 +1837,10 @@ def _graceful_exhaustion(
     except Exception:
         return fallback
     if is_error_response(response):
+        if response.get("network_error") is True:
+            total_usage["error"] = error_detail(response)
+            total_usage["network_error"] = True
+            total_usage.setdefault("tools_executed", False)
         return fallback
     usage = response.get("_usage", {})
     _add_cache_usage(total_usage, usage)
@@ -2298,7 +2302,8 @@ def chat_turn(
     route=None,
 ) -> tuple:
     """Returns (reply_text, usage_info) where usage_info is a dict with
-    input_tokens, output_tokens, and model.
+    input_tokens, output_tokens, and model. Failed requests report network_error
+    and whether any tools_executed (including dispatches that raised).
 
     ``max_tool_rounds=0`` continues until completion, cancellation or another
     safety limit. Positive values impose an explicit round cap. Context is
@@ -2618,7 +2623,8 @@ def chat_turn(
                 current_model = config.get("chat_model", config.get("model", ""))
                 # Routed turns have a closed set of authorized endpoints. Never
                 # escape it or change model halfway through a tool transaction.
-                fallback_chain = [] if route is not None else get_fallback_chain(provider, current_model, config)
+                pinned = route is not None or config.get("_mission_isolated") is True
+                fallback_chain = [] if pinned else get_fallback_chain(provider, current_model, config)
                 if _structural:
                     fallback_chain = [
                         (p, m, s) for p, m, s in fallback_chain if p != provider
@@ -2793,6 +2799,8 @@ def chat_turn(
                 # Let the caller know the turn failed so it can preflight the
                 # backend before the next one (plan 3.3).
                 total_usage["error"] = final_detail
+                total_usage["network_error"] = response.get("network_error") is True
+                total_usage.setdefault("tools_executed", False)
                 return "", total_usage
         if ui_stream is not None and not ui_stream._full_text:
             # A raw fallback answered without streaming. Put its prose on the
@@ -2803,6 +2811,12 @@ def chat_turn(
                 ui_stream.feed(unstreamed)
         guidance = take_steering()
         raw_tool_calls = response.get("tool_calls")
+        if (raw_tool_calls and config.get("_mission_isolated") is True and token_budget
+                and total_usage["input_tokens"] + total_usage["output_tokens"] >= token_budget):
+            # Once the provider reports exhaustion no proposed mutation or
+            # extra summary request may escape the work reservation.
+            total_usage["error"] = "Mission token budget exhausted before tool dispatch"
+            return "", total_usage
         too_many_tool_calls = (
             isinstance(raw_tool_calls, list)
             and len(raw_tool_calls) > max_parallel_tool_calls
@@ -3010,6 +3024,7 @@ def chat_turn(
                         owner = plugin_owner("session_tool", name) or plugin_owner("mission_tool", name)
                         if owner and not active_plugin(owner):
                             raise PermissionError(f"Plugin {owner} is no longer enabled")
+                        total_usage["tools_executed"] = True
                         raw_result = (
                             future.result() if future is not None
                             else builtin_clients[name].call_tool(name, arguments)
@@ -3037,6 +3052,7 @@ def chat_turn(
                     elif name in tool_map:
                         if evaluation is not None:
                             raise EvaluationError("harness", "Evaluation tools must be explicit fixture clients")
+                        total_usage["tools_executed"] = True
                         if audit and audit.gates:
                             execution = mcp_mod.execute_tool_result(tool_map, name, arguments)
                             result_text = execution.content

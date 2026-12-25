@@ -41,11 +41,22 @@ For a read-only launcher inventory, run the installer with `--check`.
 Existing shells retain aliases and command hashes: use the printed absolute
 launcher immediately, then open a new terminal for the repaired startup files.
 
-`conch-shell` is not published on PyPI at v1.5.0. GitHub releases include a
-source distribution, wheel, and SHA-256 sidecars; the website installer follows
-`edge` by default. Set `CONCH_INSTALL_REF=v1.5.0` on `sh` to install the release sdist.
+`conch-shell` v1.6.0 is on [GitHub](https://github.com/detournement/conch/releases/tag/v1.6.0), not PyPI.
+Releases include a source distribution, wheel, and SHA-256 sidecars. The
+website installer follows `edge` by default. Pin stable on `sh`, not `curl`:
+
+```sh
+curl -fsSL https://conch-site-gamma.vercel.app/install | CONCH_INSTALL_REF=v1.6.0 sh
+```
 
 ### Updating
+
+After upgrading, verify `conch --version` and `conch-ask --version`. Restart
+running Edge and Fleet services and upgrade workers before using
+[autonomous missions](AUTOMATION.md#autonomous-goals-and-reconnects).
+If rolling back to a version before 1.6, stop Edge first and do not run the
+older daemon against active autonomous missions: it lacks their tool limits
+and completion checks. Rolling back the program does not undo file edits.
 
 The interactive composer checks for updates once at startup in the background,
 without delaying input. An available update stays visible with **Option+U**

@@ -427,11 +427,17 @@ non-interactive run may switch models; it is your consent in advance.
 `custom/<model>` entries use the configured `custom_base_url`;
 `llamaidx/<box>/<model>` entries resolve through the registry; cloud entries
 still need their key variable and are skipped under `local_only`. The
-`conch-edge` daemon applies the same rule at every mission session: a down
-primary with no working fallback parks the mission on its usual error
-backoff (five minutes or more) instead of crash-looping, and the daemon log
-records the outcome. `CONCH_MODEL_CHECK`, `CONCH_MODEL_CHECK_TIMEOUT`, and
-`CONCH_FALLBACK_MODELS` override the three keys from the environment.
+`conch-edge` daemon checks the configured model at each ordinary session.
+`CONCH_MODEL_CHECK`, `CONCH_MODEL_CHECK_TIMEOUT`, and `CONCH_FALLBACK_MODELS`
+override the three keys from the environment.
+
+[Autonomous goals](AUTOMATION.md#autonomous-goals-and-reconnects) require an
+HTTP provider and stay on that route. They do not switch to a fallback, a
+subscription CLI, a plugin or a weak model. After a provider disconnect,
+Edge schedules a retry after 2, 5, 10, then 15 seconds between attempts.
+The timer survives a restart. Ordinary errors such as invalid credentials
+and HTTP status failures retain the longer backoff (at least five minutes).
+See [what resumes automatically](AUTOMATION.md#when-connectivity-drops).
 
 ### llama-idx
 

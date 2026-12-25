@@ -28,6 +28,7 @@ from typing import Any, Dict, Optional
 
 from ..kernel.model import DispatchState, KernelError
 from . import authority
+from .mission import MissionDispatch, mission_dispatch_status
 
 FLEET_DELEGATE_TOOL = {
     "type": "function",
@@ -94,6 +95,33 @@ FLEET_DELEGATE_TOOL = {
 }
 
 
+def _mission_tool() -> dict:
+    function = FLEET_DELEGATE_TOOL["function"]
+    params = function["parameters"]
+    return {"type": "function", "function": {
+        **function,
+        "parameters": {
+            **params,
+            "properties": {
+                **params["properties"],
+                "step_id": {
+                    "type": "string",
+                    "description": "Stable plan step ID. Retry the identical call with "
+                                   "the same ID after interruption to query the original task.",
+                },
+                "token_budget": {
+                    "type": "integer", "minimum": 1,
+                    "description": "Worker tokens charged to the mission once at enqueue.",
+                },
+            },
+            "required": ["task", "step_id"],
+        },
+    }}
+
+
+MISSION_DELEGATE_TOOL = _mission_tool()
+
+
 class FleetDelegateClient:
     """The model-callable fleet delegation surface for one local session.
 
@@ -109,7 +137,7 @@ class FleetDelegateClient:
                  principal: str = "user",
                  allowed_workers: Optional[list] = None,
                  allowed_skills: Optional[list] = None,
-                 attach=None):
+                 attach=None, *, mission=None, control=None):
         self._config = dict(config or {})
         self._caller = dict(
             caller or authority.DEFAULT_DELEGATE_AUTHORITY
@@ -124,12 +152,15 @@ class FleetDelegateClient:
             if allowed_skills is not None else None
         )
         self._attach = attach  # injectable for tests
+        self._mission = MissionDispatch(mission, control) if mission is not None else None
         self._lock = threading.Lock()
 
     def configure(self, *, caller: Optional[Dict[str, Any]] = None,
                   principal: str = "",
                   allowed_workers: Optional[list] = None,
                   allowed_skills: Optional[list] = None) -> None:
+        if self._mission:
+            raise KernelError("mission authority is fixed by its spec")
         if caller is not None:
             self._caller = dict(caller)
         if principal:
@@ -150,8 +181,8 @@ class FleetDelegateClient:
             return self._text("Error: 'task' is required")
         worker = str(arguments.get("worker") or "auto").strip() or "auto"
         skill = str(arguments.get("skill") or "").strip().lower()
-        if self._allowed_workers is not None and worker != "auto" and (
-            worker not in self._allowed_workers
+        if self._allowed_workers is not None and (
+            not self._allowed_workers or worker != "auto" and worker not in self._allowed_workers
         ):
             return self._text(
                 f"Error: worker {worker!r} is not in this session's "
@@ -176,6 +207,17 @@ class FleetDelegateClient:
 
     def _run(self, task: str, worker: str, skill: str,
              arguments: dict) -> dict:
+        if self._mission:
+            try:
+                return self._text(self._mission.run(
+                    self._config, self._attach, arguments, task, worker, skill,
+                    self._caller, self._principal, self._allowed_workers,
+                ))
+            except (KernelError, ValueError, TypeError) as exc:
+                return self._text(f"Fleet delegation refused: {exc}")
+            except OSError:
+                return self._text("Fleet unavailable. Retry the same step_id to query its outcome.")
+
         from .client import attach_fleet, run_fleet_task
 
         attach = self._attach or attach_fleet
@@ -194,6 +236,7 @@ class FleetDelegateClient:
                 context=str(arguments.get("context") or ""),
                 principal=self._principal,
                 caller=self._caller,
+                allowed_workers=self._allowed_workers,
                 wall_clock_seconds=wall,
                 token_budget=int(
                     self._caller.get("token_budget") or 0
@@ -260,4 +303,7 @@ class FleetDelegateClient:
         )
 
 
-__all__ = ["FLEET_DELEGATE_TOOL", "FleetDelegateClient"]
+__all__ = [
+    "FLEET_DELEGATE_TOOL", "MISSION_DELEGATE_TOOL", "FleetDelegateClient",
+    "mission_dispatch_status",
+]

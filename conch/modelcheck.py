@@ -54,6 +54,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .config import display_path, get_config_path, local_only_enabled, set_config_values
+from .connectivity import is_outage
 from .plugins import is_plugin_id
 from .render import Spinner
 
@@ -395,6 +396,8 @@ def _request(url: str, headers: Dict[str, str], timeout: float,
                     pass
         status = exc.code
     except Exception as exc:
+        if not is_outage(exc):
+            raise _Unreachable(ERROR, f"request failed ({type(exc).__name__})") from exc
         if _is_timeout(exc):
             raise _Unreachable(TIMEOUT, f"timed out after {timeout:g}s") from exc
         reason = getattr(exc, "reason", None) or exc
@@ -665,7 +668,7 @@ def _probe_cloud(provider: str, model: str, config: dict, timeout: float) -> Pro
             completions_url, headers, timeout, body=_minimal_completion_body(provider, model)
         )
     except _Unreachable as exc:
-        return ProbeResult(provider, model, exc.status, f"{exc.detail} ({completions_url})")
+        return ProbeResult(provider, model, exc.status, exc.detail)
     if status == 200:
         return ProbeResult(provider, model, OK, "answered a 1-token completion")
     klass, detail = _classify_http(status, payload, model)
@@ -808,7 +811,7 @@ def _probe_ollama(model: str, config: dict, timeout: float) -> ProbeResult:
         status, payload = _request(f"{base}/api/tags", {}, timeout)
     except _Unreachable as exc:
         return ProbeResult(
-            "ollama", model, exc.status, f"Ollama server {exc.detail} at {base}"
+            "ollama", model, exc.status, f"Ollama server {exc.detail}"
         )
     if status != 200:
         klass, detail = _classify_http(status, payload, model)
@@ -832,7 +835,10 @@ def _probe_ollama(model: str, config: dict, timeout: float) -> ProbeResult:
     resolved = model if model in names else next(
         (name for name in names if name.split(":", 1)[0] == model), model
     )
-    support = ollama_model_supports_tools(resolved, config, timeout=timeout)
+    try:
+        support = ollama_model_supports_tools(resolved, config, timeout=timeout, report_outage=True)
+    except ConnectionError:
+        return ProbeResult("ollama", model, UNREACHABLE, "Ollama capability endpoint unreachable")
     if support is True:
         return ProbeResult("ollama", model, OK, f"installed at {base}, tools capability advertised")
     if support is None:
@@ -877,7 +883,7 @@ def _probe_custom(model: str, config: dict, timeout: float) -> ProbeResult:
     try:
         status, payload = _request(f"{base}/models", headers, timeout)
     except _Unreachable as exc:
-        return ProbeResult("custom", model, exc.status, f"endpoint {exc.detail} at {base}")
+        return ProbeResult("custom", model, exc.status, f"endpoint {exc.detail}")
     if status != 200:
         klass, detail = _classify_http(status, payload, model)
         if klass == MODEL_NOT_FOUND:
@@ -903,9 +909,9 @@ def _probe_custom(model: str, config: dict, timeout: float) -> ProbeResult:
     if ok is True:
         return ProbeResult("custom", model, OK, f"native tool call verified at {base}")
     low = (reason or "").lower()
-    if "timed out" in low:
-        return ProbeResult("custom", model, TIMEOUT, "native tool-call probe timed out")
-    if "unreachable" in low:
+    if ok is None:
+        if "timed out" in low:
+            return ProbeResult("custom", model, TIMEOUT, "native tool-call probe timed out")
         return ProbeResult("custom", model, UNREACHABLE, "native tool-call endpoint unreachable")
     if any(marker in low for marker in ("authentication", "api key", "unauthorized", "forbidden")):
         return ProbeResult("custom", model, AUTH_FAILED,
@@ -1438,10 +1444,10 @@ _YES = ("y", "yes")
 _DECLINE = ("q", "quit", "n", "no", "exit", "abort")
 
 
-def _startup_error(message: str):
+def _startup_error(message: str, *, network_error: bool = False):
     from .bootstrap import StartupError
 
-    return StartupError(message, code=MODEL_CHECK_EXIT_CODE)
+    return StartupError(message, code=MODEL_CHECK_EXIT_CODE, network_error=network_error)
 
 
 # How long a background startup check is given to settle on its own: a
@@ -1590,7 +1596,11 @@ def _non_interactive_recovery(config: dict, failure: ProbeResult, *, timeout: fl
         "  fix: run `conch` in a terminal to pick and save a working model,"
         f" or set fallback_models = <provider/model, …> in {get_config_path()}"
     )
-    raise _startup_error("\n".join(lines))
+    # Only the configured route's HTTP probe can attest to a lost connection.
+    # The diagnostic can also mention unrelated, unavailable alternatives.
+    outage = (failure.provider in (*CLOUD_PROVIDERS, "ollama", "custom")
+              and failure.status in (UNREACHABLE, TIMEOUT))
+    raise _startup_error("\n".join(lines), network_error=outage)
 
 
 def _interactive_recovery(config: dict, failure: ProbeResult, *, timeout: float,

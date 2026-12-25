@@ -18,7 +18,7 @@ release wheel in an isolated environment. This downloads the Conch package
 without adding its launchers to your `PATH` or editing your shell startup files:
 
 ```bash
-uvx --from https://github.com/detournement/conch/releases/download/v1.5.0/conch_shell-1.5.0-py3-none-any.whl conch-ask "find files larger than 100 MB"
+uvx --from https://github.com/detournement/conch/releases/download/v1.6.0/conch_shell-1.6.0-py3-none-any.whl conch-ask "find files larger than 100 MB"
 ```
 
 For a separate, standard-library-only install, [conchshell](https://github.com/detournement/conchshell#install)
@@ -522,9 +522,10 @@ by Conch.
   no longer offers returns a clear tool error and leaves the list at the
   next refresh. A server with no cached tools yet (first run, or a changed
   entry) gets about 1.5s before the prompt, then is named as still loading
-  and attaches when ready. One-shots, scheduled tasks and missions use the
-  cache without starting or listing any server until one of its tools is
-  called. An unreachable server is reported once with the reason (`/tools`
+  and attaches when ready. One-shots, scheduled tasks and ordinary missions
+  use the cache without starting or listing any server until a tool is called.
+  [Autonomous goals](AUTOMATION.md#autonomous-goals-and-reconnects) do not
+  expose MCP tools. An unreachable server is reported once with the reason (`/tools`
   shows per-server status, `/reload` retries and waits for fresh lists).
 - **Executable tools:** an executable in `~/.config/conch/tools/` becomes a
   tool when `<name> --schema` returns its JSON schema; calls receive JSON on

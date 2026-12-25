@@ -198,8 +198,8 @@ SLASH_COMMANDS = [
     ("/tasks", "List scheduled tasks"),
     ("/cancel <id>", "Cancel a scheduled task"),
     ("/missions", "List durable missions (edge daemon)"),
-    ("/mission <show|new|pause|resume|abort|input|verify> ...",
-     "Manage a mission; verify checks the journal hash chain"),
+    ("/mission <show|new|auto|reuse|pause|resume|abort|input|resolve|verify> ...",
+     "Manage a mission; auto starts a bounded goal, reuse previews a verified plan"),
     ("/install [component]",
      "List Conch components or set one up"),
     ("/plugin [list|browse|inspect|install|enable|disable|update|rollback|uninstall|jobs]",
@@ -343,6 +343,8 @@ def _print_mission_line(mission: Dict[str, Any]):
         "ready", "waiting_timer", "active"
     ):
         wake = f"  wake {_format_eta(mission['next_wake_at'])}"
+    if mission.get("network_retry") and mission["status"] == "waiting_timer":
+        wake = f"  offline; retry #{mission['network_retry']} {_format_eta(mission['next_wake_at'])}"
     goal = mission.get("goal", "")
     if len(goal) > 60:
         goal = goal[:57] + "..."
@@ -466,7 +468,28 @@ def _handle_mission_command(command: str, arg: str, config: dict, sched):
                 f" ({scope}; replay {replay})\033[0m\n"
             )
             return
-        if sub == "new":
+        if sub == "reuse":
+            import hashlib
+            from .kernel.autonomy import workflow
+
+            args = rest.split()
+            if len(args) not in (1, 2):
+                raise KernelError("usage: /mission reuse <id> [review-code]")
+            source = _resolve_mission(client, args[0])
+            if not source:
+                raise KernelError("no matching mission")
+            preview = json.dumps(workflow(client.get_mission(source)), sort_keys=True)
+            code = hashlib.sha256(preview.encode()).hexdigest()[:12]
+            if len(args) == 1:
+                print(f"\n  Review copy (dry run, fresh budgets, local approval only):\n{preview}"
+                      f"\n  Confirm: /mission reuse {source} {code}\n")
+                return
+            if args[1] != code:
+                raise KernelError("review code does not match; preview the workflow again")
+            sub, rest = "new", preview
+        if sub in ("new", "auto"):
+            if sub == "auto" and not rest:
+                raise KernelError("usage: /mission auto <outcome> or /mission auto {JSON spec}")
             if not rest:
                 print(
                     "\n  \033[2mUsage: /mission new <goal>  (or a JSON "
@@ -483,6 +506,10 @@ def _handle_mission_command(command: str, arg: str, config: dict, sched):
             else:
                 spec = {"goal": rest, "budgets": {},
                         "cadence_seconds": 86400}
+            if sub == "auto":
+                if not rest.startswith("{"):
+                    spec = {"goal": rest, "success_criteria": [rest]}
+                spec.setdefault("autonomy", {})
             mission_id = client.new_mission(spec)
             mission = client.get_mission(mission_id)
             print(
@@ -493,8 +520,8 @@ def _handle_mission_command(command: str, arg: str, config: dict, sched):
                 "\033[0m\n"
             )
             return
-        if sub in ("show", "pause", "resume", "abort", "input"):
-            ref_parts = rest.split(None, 1) if sub == "input" else [rest]
+        if sub in ("show", "pause", "resume", "abort", "input", "resolve"):
+            ref_parts = rest.split(None, 1) if rest and sub in ("input", "resolve") else [rest]
             mission_id = _resolve_mission(client, ref_parts[0])
             if mission_id is None:
                 print(
@@ -502,12 +529,30 @@ def _handle_mission_command(command: str, arg: str, config: dict, sched):
                     f"{ref_parts[0]!r}.\033[0m\n"
                 )
                 return
+            if sub == "resolve":
+                decision = ref_parts[1].split() if len(ref_parts) > 1 else []
+                if len(decision) != 2 or decision[1] not in ("committed", "failed"):
+                    raise KernelError("usage: /mission resolve <id> <action-id> committed|failed")
+                client.resolve_action(mission_id, *decision)
+                print("  Action reconciled. Review the mission before resuming.")
+                return
             if sub == "show":
                 detail = client.get_mission(mission_id)
                 print(f"\n  \033[1;36mMission #{detail.get('task_seq')}"
                       f"\033[0m \033[2m{mission_id}\033[0m")
                 _print_mission_line(detail)
                 spec = detail.get("spec") or {}
+                if spec.get("autonomy"):
+                    mode = "dry run" if spec["dry_run"] else "live"
+                    gate = "human approval" if spec["autonomy"]["approval"] else "checks only"
+                    print(f"    autonomous: {mode}, {gate}")
+                    for check in (detail.get("verification") or {}).get("checks", []):
+                        print(f"    {check['check']}: {check['detail']}")
+                    for job in detail.get("workers", []):
+                        print(f"    worker {job['task_id']}: {job['state']}")
+                for action in detail.get("uncertain_actions", []):
+                    print(f"    inspect before /mission resolve: {action['action_id']} "
+                          f"{json.dumps(action['detail'])}")
                 if spec.get("success_criteria"):
                     print("    \033[2mcriteria: "
                           + "; ".join(spec["success_criteria"]) + "\033[0m")
@@ -601,8 +646,8 @@ def _handle_mission_command(command: str, arg: str, config: dict, sched):
                   f"{status}\033[0m\n")
             return
         print(
-            "\n  \033[2mUsage: /mission show|new|pause|resume|abort|input"
-            "|verify ...\033[0m\n"
+            "\n  \033[2mUsage: /mission show|new|auto|reuse|pause|resume|abort|input"
+            "|resolve|verify ...\033[0m\n"
         )
     except KernelError as exc:
         print(f"\n  \033[31mMission command failed: {exc}\033[0m\n")
@@ -1609,7 +1654,7 @@ def handle_slash_command(
             "  \033[1m/tasks\033[0m               List scheduled tasks\n"
             "  \033[1m/cancel <id>\033[0m         Cancel a scheduled task\n"
             "  \033[1m/missions\033[0m            List durable missions (edge daemon)\n"
-            "  \033[1m/mission show|new|pause|resume|abort|input|verify\033[0m  Manage a mission / verify the journal\n"
+            "  \033[1m/mission show|new|auto|reuse|pause|resume|abort|input|resolve|verify\033[0m  Manage a mission / verify the journal\n"
             "  \033[1m/install [component]\033[0m List or configure components\n"
             "  \033[1m/feedback [help]\033[0m      Correct a result or propose a runbook edit locally\n"
             "  \033[1m/plugin [--help]\033[0m       Manage plugins, approvals and jobs\n"

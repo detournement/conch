@@ -59,19 +59,28 @@ class FleetMissionToolProvider:
                                session_id: str, config: dict) -> None:
         return None
 
+    def mission_dispatch_status(self, store, mission_id: str):
+        from .delegate import mission_dispatch_status
+
+        return mission_dispatch_status(store, mission_id)
+
     def build_mission_tool(
         self, mission: Dict[str, Any], config: dict, control
     ) -> Optional[Tuple[dict, Any]]:
         spec = mission.get("spec") or {}
         fleet_spec = spec.get("fleet") or {}
-        if not fleet_spec:
+        autonomous = "autonomy" in spec
+        if not fleet_spec or spec.get("dry_run", True):
+            return None
+        if autonomous and (not isinstance(spec["autonomy"], dict)
+                           or not fleet_spec.get("workers")):
             return None
         from ..config import get_bool
 
         if not get_bool(config, "fleet_controller"):
             return None
         from .authority import mission_fleet_authority
-        from .delegate import FLEET_DELEGATE_TOOL, FleetDelegateClient
+        from .delegate import FLEET_DELEGATE_TOOL, MISSION_DELEGATE_TOOL, FleetDelegateClient
 
         client = FleetDelegateClient(
             config,
@@ -79,8 +88,10 @@ class FleetMissionToolProvider:
             principal=str(spec.get("principal") or "user"),
             allowed_workers=fleet_spec.get("workers"),
             allowed_skills=fleet_spec.get("skills"),
+            mission=mission if autonomous else None,
+            control=control if autonomous else None,
         )
-        return FLEET_DELEGATE_TOOL, client
+        return (MISSION_DELEGATE_TOOL if autonomous else FLEET_DELEGATE_TOOL), client
 
 
 # ---------------------------------------------------------------------------

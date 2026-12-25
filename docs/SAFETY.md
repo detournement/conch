@@ -2,6 +2,26 @@
 
 [Conch](../README.md) · [All guides](../README.md#guides)
 
+## Autonomous missions
+
+`/mission auto` does not inherit interactive shell permissions. It offers
+mission control, explicitly scoped workspace files and, only when granted,
+trusted fleet delegation. No MCP, host shell, CLI model, implicit fallback,
+project callbacks or unrestricted subagents. A configured pre-tool shell
+veto prevents the session from running. Use a dedicated workspace: readable
+files can be sent to the configured model. Hidden files, sensitive paths,
+links and non-regular files are refused. Existing files must be read before
+replacement; the size limit is 256 KiB per UTF-8 file.
+
+Dry runs still use inference and persist mission state, but cannot edit
+files, submit workers or run commands. Live missions may change files
+without another prompt. Operator-defined command checks see a filtered,
+read-only snapshot inside Docker without network access, never a host
+fallback. Choose trusted images and tests. Review is for **completion**,
+not a grant to run commands. Pausing or aborting prevents further work at
+safe boundaries; neither undoes a committed edit nor recalls an already
+submitted job. See [recovery and review](AUTOMATION.md#autonomous-goals-and-reconnects).
+
 ## Approval modes
 
 `permission_mode` controls whether a proposed shell command runs:

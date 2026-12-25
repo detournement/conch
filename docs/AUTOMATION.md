@@ -312,6 +312,81 @@ Important controls:
 `conch-edge status` reports supervisor and daemon health. `conch-edge
 uninstall` stops and removes the user service without deleting the kernel.
 
+## Autonomous goals and reconnects
+
+With `conch-edge` running, start a bounded goal, then close the terminal if
+you like. The short form is a dry run with no workspace or workers. The
+operator reviews the result; the model cannot sign off its own work.
+
+```text
+/mission auto Draft a release checklist with rollback steps
+/missions
+/mission show <id>
+/approvals
+/approve <approval-id>
+```
+
+For a file-producing mission, give `/mission auto` a JSON object on one line.
+Replace the workspace with a dedicated, existing absolute project directory.
+**`dry_run:false` allows writes immediately**; completion review is not a
+pre-write prompt. Use a disposable checkout and review the diff.
+
+```text
+/mission auto {"goal":"Write a rollback checklist in release.txt","success_criteria":["Checklist contains a rollback section"],"dry_run":false,"budgets":{"sessions":6,"tokens":60000},"autonomy":{"workspace":"/home/me/release-project","checks":[{"path":"release.txt","contains":"Rollback"}]}}
+```
+
+- Sessions record a plan, tasks and progress. Unless a different wake is
+  requested, work continues after two seconds. Defaults: eight sessions and
+  100,000 tokens total. A session uses at most the remaining reservation.
+  New goals use the configured HTTP model, not a fallback, secondary critic
+  or cross-mission memory. `/mission new` keeps its existing behavior unless
+  the spec includes `autonomy`.
+- Completion requires a recorded plan, no open tasks, verified linked
+  worker results, every declared check and, by default, human approval.
+  File checks require a readable file and optionally a literal substring.
+  A command check, e.g. `{"argv":["python","-B","-m","unittest","test_report"]}`,
+  needs a live mission and a preinstalled local Docker image (`verify_image`).
+  Set `autonomy.approval` to `false` only if the independent checks fully
+  define success. A failed check returns the reason to the next session.
+- For remote review set e.g.
+  `"approval":{"channel":"slack","sender":"U123","thread":"1710000000.000100","ttl_seconds":3600}`
+  inside `autonomy`. Configure daemon channel intake and allowlist the sender.
+  The exact destination receives the summary and check evidence. Use the
+  Slack root timestamp, Matrix room or `room|root-event`, or the sender's
+  phone/address for SMS/email. Reply `approve apr-…` or `deny apr-…` with
+  the full ID in that thread. A local decision is also possible. Approval
+  rechecks the proposal; if evidence changed, deny it and provide new input.
+  Denial or expiry waits for input rather than authorizing another action.
+- For trusted delegation add a top-level `fleet` envelope with explicit
+  `workers` names, enable `fleet_controller` and set `budgets.fleet_tokens`
+  (default 100,000). Use current, active, autonomy-capable workers with trust
+  at least 1. A stable `step_id` charges the requested allocation once;
+  repeating it queries the same task. A changed payload is refused.
+  Worker shell jobs require a local `sandbox_docker_image` with `sh` and
+  `timeout`; `fleet_coding_check` uses a fresh read-only container.
+- `/mission reuse <id>` previews a successful goal's plan, criteria and
+  checks. Confirm the displayed code to create a fresh, locally reviewed
+  dry run. No worker authority, remote identity, prior decisions or history
+  transfer. Review the workspace and commands before creating a live copy.
+
+### When connectivity drops
+
+The daemon retries a lost provider connection after 2, 5, 10, then at most
+15 seconds between attempts, plus request time and scheduling. It does not
+ping unrelated sites. The retry survives a reboot; missed retries coalesce
+into one. `/missions` shows the next retry. Offline attempts preserve input,
+the last checkpoint and the session allowance; reported tokens still count.
+Authentication, quota, HTTP and model errors are not connectivity signals.
+
+Pause, abort and STOP still apply. If a prior effect is uncertain, **inspect
+it first**. For a pending file receipt, use `/mission show <id>`, check the
+actual file, then `/mission resolve <id> <action-id> committed` (or `failed`)
+and `/mission resume <id>`. This records your observation, not a rollback.
+A worker submission without a confirmed record stays `needs_reconcile`;
+inspect the controller rather than submitting another job. Legacy sessions
+interrupted after tool activity require inspection and `/mission resume`. A stopped daemon
+does no work until it runs again.
+
 ## Remote channels
 
 With `remote_enabled=true`, Matrix, Slack, SMS, or email can carry a Conch

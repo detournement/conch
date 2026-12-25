@@ -85,8 +85,9 @@ asks which model to use. If the configured model fails its probe, the
 pre-approved `fallback_models` list is tried in order (the entry in use is
 announced on stderr); with no list, or no working entry, the run fails closed
 with exit status 69 and a message naming the problem and the alternatives that
-answered. `conch-ask` and the `conch-edge` daemon are always non-interactive
-in this sense.
+answered. This applies to `conch-ask` too. `conch-edge` never prompts or
+exits on a failed probe: it records the error and parks the session.
+[Autonomous missions](#autonomous-missions) never switch providers on failure.
 
 Before the probe, chat startup checks that an API-key provider's key is set; a
 missing key exits with status 2 without trying `fallback_models`.

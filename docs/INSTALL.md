@@ -24,18 +24,18 @@ The installer:
   or installation changes;
 - updates official checkouts tracking the selected `edge`/`main` upstream in
   place, including older versions without the `update` command;
-- offers a separate, consented managed-install migration for experimental
-  branches, forks, and different release lines; the checkout and local work
-  stay untouched rather than merging unrelated branches;
+- stops if the checkout does not track the selected official branch. Use
+  `./install.sh` in that checkout instead; the website installer does not
+  redirect a fork or switch branches;
 - installs from the GitHub `edge` branch tarball by default;
 - repairs recognized stale Conch aliases and PATH entries in zsh, bash, and
   fish startup files, including literal sourced files and `ZDOTDIR`, with
   private backups. Credentials, unrelated shell settings, and source helpers
   are preserved. Ambiguous functions, activated environments, and protected
   files are reported rather than silently called fixed;
-- verifies the configured model, not just the presence of keys. Interactive
-  failures reopen seat-first setup on the controlling terminal; headless
-  installs report unverified access and tell you to run `conch setup`.
+- verifies dependencies, imports and both command versions, not model
+  access. It neither signs you in nor calls a model. Use `conch setup`
+  explicitly to check your provider.
 
 For a read-only launcher inventory, run the installer with `--check`.
 Existing shells retain aliases and command hashes: use the printed absolute
@@ -88,14 +88,14 @@ unsafe file collisions are refused. Git integration runs in a temporary
 worktree. A failed install rolls back the checkout; recovery stops rather
 than overwriting later edits. No push is performed.
 
-The checkout installer and self-updater stage a separate environment, check
+The website installer, checkout installer and updater stage a separate environment, check
 dependencies, imports and both command versions, then swap it into place.
 They require a user-owned virtual environment and a filesystem supporting
 atomic directory exchange on macOS or Linux. Shared Python, `--user` and
 custom-prefix installs need their original installer. Official `edge` and
 `main` archives resolve to a commit; official release downloads require
-the published SHA-256. The separate website bootstrap and commands run
-directly through package managers do not provide these rollback guarantees.
+the published SHA-256. Commands run directly through package managers do
+not provide these rollback guarantees.
 
 **If the new command won't start**, run the absolute `python3 -I .../rollback.py`
 command printed before activation. It uses only Python's standard library

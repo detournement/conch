@@ -4,7 +4,8 @@
 
 ## Start a durable mission
 
-Setup marker: run `/install edge` once on the controller.
+Run `/install edge` once on the controller. For a bounded goal that starts
+as a dry run, see [autonomous goals and reconnects](#autonomous-goals-and-reconnects).
 
 ```text
 /install edge
@@ -289,21 +290,21 @@ artifacts, inbox/outbox records, and an immutable event journal in
 checkpointed sessions with fresh rehydrated context rather than an
 ever-growing transcript.
 
-The journal is hash-chained per mission. `conch-edge` recomputes every chain
-when it starts — it logs the event count and duration on success and refuses
-to start, with the failing position and recovery options, if any link does
-not verify. `/mission verify` runs the same check on demand (`/mission verify
-full` adds the SQLite integrity check and a replay-equivalence comparison);
-neither modifies the database.
+The journal is hash-chained per mission. At startup `conch-edge` checks
+the last verified checkpoint and verifies new events. It refuses to start
+if verification fails. To check older events too, run `/mission verify`.
+`/mission verify full` also checks SQLite integrity and compares the stored
+state with a replay of the journal. Successful checks advance the verification
+checkpoint without changing mission history.
 
 Important controls:
 
 - cadence missions default to operator-only completion;
 - success-criteria and run-once missions may complete when their criteria are
   met;
-- scheduled critic sessions detect deterministic stalls and can continue,
-  re-plan, or escalate;
-- optional consolidation shares bounded, non-secret lessons between missions;
+- ordinary missions can use scheduled critics to detect stalls and continue,
+  re-plan or escalate, and optional consolidation to share bounded lessons;
+  autonomous goals use neither;
 - `touch ~/.local/state/conch/kernel/STOP` halts mission work before the next
   session or tool round;
 - `/approvals`, `/approve <id>`, and `/deny <id>` decide exact, expiring,
@@ -384,8 +385,9 @@ actual file, then `/mission resolve <id> <action-id> committed` (or `failed`)
 and `/mission resume <id>`. This records your observation, not a rollback.
 A worker submission without a confirmed record stays `needs_reconcile`;
 inspect the controller rather than submitting another job. Legacy sessions
-interrupted after tool activity require inspection and `/mission resume`. A stopped daemon
-does no work until it runs again.
+interrupted after tool activity require inspection and `/mission resume`.
+A stopped daemon does no work until it runs again. A cloud model still
+needs a working connection; the daemon saves progress locally while it waits.
 
 ## Remote channels
 

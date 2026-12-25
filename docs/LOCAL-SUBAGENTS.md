@@ -140,7 +140,7 @@ but never widen them.
 
 ## Keep a seat parent and fan out to a local model
 
-[Fan-out](../README.md#fan-out) runs several independent subtasks at once in
+[Fan-out](TEAMS.md#fan-out) runs several independent subtasks at once in
 separate worker processes. With the custom endpoint above configured, keep the
 seat as your default and send the parallel work to the local model:
 
@@ -171,7 +171,7 @@ to your config. **Skill subagents** lists the skills `delegate_task` can run
 (`skill=<name>`) with their model, tools, and round budget. Tab to **Jobs** for
 inspection, diff, messaging, cancellation, retry and resume, or **Activity**
 for recent redacted previews. `x` stops all workers, even between turns.
-See [fan-out](../README.md#fan-out) for background jobs, isolated coding
+See [fan-out](TEAMS.md#fan-out) for background jobs, isolated coding
 tasks, verification commands, adaptive routing and opt-in warm starts.
 
 `subagent_model` takes `provider/model` (for example `custom/qwen3.8:27b`) or a

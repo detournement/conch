@@ -17,8 +17,9 @@ Releases before 0.6.0 predate this changelog.
   Agent teams, scoped memory, the plugin SDK and editor connections first
   shipped in [1.1.1]. No runtime behavior changes or configuration migration
   from that release. The plugin API remains at v1.
-- Documented how to run `conch-ask` in isolation and how to install the
-  standalone `conchshell` helper.
+- The [quick start](README.md) now separates the core shell, optional
+  components and plugins. [Topic guides](README.md#guides) cover setup,
+  `conch-ask`, the standalone `conchshell` helper and the full command reference.
 
 ## [1.1.1] - 2026-12-24
 

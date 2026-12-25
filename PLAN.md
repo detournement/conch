@@ -44,7 +44,7 @@ one model do not establish a general advantage.
 ### 1.2 — Model intelligence
 
 Interactive `/routing` is opt-in. Manual selection stays the default.
-[Modes and configuration](README.md#intelligent-routing-opt-in)
+[Modes and configuration](docs/MODELS.md#intelligent-routing-opt-in)
 cover private, economy, balanced, performance and custom profiles, the six
 roles, named registry endpoints, native providers, cached metadata, failure
 cooldowns and verified outcome counters. Local rules or an explicitly chosen
@@ -159,7 +159,7 @@ a plugin can supply, not another installation format.
 | Works plugin | Capitol sign-in and credential checks, `/capitol`, `/compile`, Architecture Cards, procedure and workflow planning, materialization, approval handlers and run supervision. Capture supplies evidence; Works turns it into a Capitol process. |
 | eBay plugin | `/ebay`, listing drafts, media and folder intake, the `ebay-listing` flow pack and publish rules. Declare the Works capabilities required by the current backend. Installing Works alone must not enable eBay or grant publish access. |
 
-The [plugin manager and compatibility table](README.md#plugins)
+The [plugin manager and compatibility table](docs/PLUGINS.md#plugins)
 cover both authoring paths. `conch.plugins` owns the registry; checkouts
 and wheels start without either integration. The optional sources live in
 `conch/capitol` and `conch/ebay`. `/install works` uses the same installer.
@@ -230,7 +230,7 @@ approved guidance on matching tasks. Project, personal and plugin preferences
 support review and undo. Named tool prerequisites gate execution. Text
 assertions measure replies, not real-world results; `/feedback stats`
 separates repeated corrections, passes, blocked attempts and regressions.
-See [the workflow](README.md#correcting-a-runbook).
+See [the workflow](docs/SHELL.md#correcting-a-runbook).
 
 Offline report export is local, not upstream submission. The following are
 launch criteria, not measured performance on a production replay corpus.
@@ -302,9 +302,9 @@ but collecting feedback must not require a plugin, an account or telemetry.
 
 The 1.3–1.5 workstreams first shipped together in v1.1.1. The v1.5.0 release
 aligns the version with the completed developer platform milestone. See
-[team controls](README.md#persistent-teams),
-[scoped memory](README.md#conversations-memory-and-context), the [typed SDK](README.md#author-a-native-plugin)
-and [editor protocol](README.md#editor-connections) for supported boundaries.
+[team controls](docs/TEAMS.md#persistent-teams),
+[scoped memory](docs/SHELL.md#conversations-memory-and-context), the [typed SDK](docs/PLUGINS.md#author-a-native-plugin)
+and [editor protocol](docs/PLUGINS.md#editor-connections) for supported boundaries.
 
 - **1.3 — Agent teams.** Persistent specialists, typed results, direct
   messaging, live steering, pause/reassign/resume and independent review.
@@ -314,7 +314,7 @@ and [editor protocol](README.md#editor-connections) for supported boundaries.
   separate session, project, personal and operational memory. Retrieve only
   relevant context. Keep provenance, detect conflicts, expire stale facts and
   allow correction, export, deletion and local embeddings. Reuse the
-  [feedback review and undo flow](README.md#correcting-a-runbook)
+  [feedback review and undo flow](docs/SHELL.md#correcting-a-runbook)
   for durable changes.
 - **1.5 — Developer platform.** Stabilize the public plugin SDK introduced
   before Show HN. Extend it to providers, themes and context strategies;

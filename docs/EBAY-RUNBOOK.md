@@ -6,7 +6,7 @@ publish) is code-complete and drilled. What only the operator can do is
 credential bundle (referenced by `ebay_account_ref`), not in conch, and
 the sandbox token expired in September with no refresh token stored.
 
-[Install and enable Works, then eBay](../README.md#works--install-works).
+[Install and enable Works, then eBay](PLUGINS.md#works--install-works).
 Restart the shell and daemon. The base shell and Works alone do not
 register listing intake, publication or status export.
 

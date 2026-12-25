@@ -1,3 +1,5 @@
 include CHANGELOG.md
+include config.example
+include docs/*.md
 prune conch/capitol
 prune conch/ebay

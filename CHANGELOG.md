@@ -9,6 +9,17 @@ Releases before 0.6.0 predate this changelog.
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-24
+
+### Changed
+
+- The release number now matches the 1.5 developer platform milestone.
+  Agent teams, scoped memory, the plugin SDK and editor connections first
+  shipped in [1.1.1]. No runtime behavior changes or configuration migration
+  from that release. The plugin API remains at v1.
+- Documented how to run `conch-ask` in isolation and how to install the
+  standalone `conchshell` helper.
+
 ## [1.1.1] - 2026-12-24
 
 ### Added
@@ -1012,6 +1023,7 @@ Releases before 0.6.0 predate this changelog.
   values in place of private deployment identifiers, and the live-test org
   id is now supplied by the environment rather than a hardcoded default.
 
+[1.5.0]: https://github.com/detournement/conch/releases/tag/v1.5.0
 [1.1.1]: https://github.com/detournement/conch/releases/tag/v1.1.1
 [1.1.0]: https://github.com/detournement/conch/releases/tag/v1.1.0
 [1.0.9]: https://github.com/detournement/conch/releases/tag/v1.0.9

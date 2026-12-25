@@ -531,7 +531,8 @@ api_key_env=
 # conch plugin browse searches detournement/conch-plugins on demand.
 # For offline browsing: conch plugin browse --source /path/to/marketplace
 # Inspect a plugin before enabling it: conch plugin inspect SOURCE
-# Trusted SDK v1 example: install ./examples/desk, restart, then select in
+# Conch 1.5 uses plugin API v1. Install and enable the trusted ./examples/desk
+# plugin, restart, then select its provider, theme or context strategy in
 # user config only. Providers need routing_mode=off and local_only=false.
 # This example is an offline word counter, not an inference backend.
 #provider=plugin:desk:words

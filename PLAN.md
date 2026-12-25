@@ -300,7 +300,9 @@ but collecting feedback must not require a plugin, an account or telemetry.
 
 ### Subsequent milestones
 
-The 1.3–1.5 workstreams shipped together in v1.1.1. See [team controls](README.md#persistent-teams),
+The 1.3–1.5 workstreams first shipped together in v1.1.1. The v1.5.0 release
+aligns the version with the completed developer platform milestone. See
+[team controls](README.md#persistent-teams),
 [scoped memory](README.md#conversations-memory-and-context), the [typed SDK](README.md#author-a-native-plugin)
 and [editor protocol](README.md#editor-connections) for supported boundaries.
 

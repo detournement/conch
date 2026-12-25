@@ -8,11 +8,11 @@ one-off commands to durable missions running across your machines.
 **Capture → compile → operate.**
 
 [Official website](https://conch-site-gamma.vercel.app/) ·
-[Current release: v1.1.1][release] ·
+[Current release: v1.5.0][release] ·
 [Plugin directory](https://github.com/detournement/conch-plugins) ·
 [Changelog](CHANGELOG.md) · [MIT License](LICENSE)
 
-[release]: https://github.com/detournement/conch/releases/tag/v1.1.1
+[release]: https://github.com/detournement/conch/releases/tag/v1.5.0
 
 ```bash
 curl -fsSL https://conch-site-gamma.vercel.app/install | sh
@@ -42,7 +42,19 @@ conch-ask "compress this folder but skip node_modules"
 # tar --exclude=node_modules -czf archive.tgz .
 ```
 
-It reads the same provider authentication as `conch` — Claude/ChatGPT seats,
+To use just `conch-ask` with [uv](https://docs.astral.sh/uv/), run the
+release wheel in an isolated environment. This downloads the Conch package
+without adding its launchers to your `PATH` or editing your shell startup files:
+
+```bash
+uvx --from https://github.com/detournement/conch/releases/download/v1.5.0/conch_shell-1.5.0-py3-none-any.whl conch-ask "find files larger than 100 MB"
+```
+
+For a separate, standard-library-only install, [conchshell](https://github.com/detournement/conchshell#install)
+provides `ask --command` and editable command suggestions. It has its own
+provider setup. Avoid loading both projects' `ask` shell functions at once.
+
+`conch-ask` reads the same provider authentication as `conch` — Claude/ChatGPT seats,
 API providers, Ollama, and custom OpenAI-compatible endpoints (llama.cpp, vLLM,
 LM Studio) — runs the same startup model check, and never prompts: a model
 that fails its probe is replaced only by a pre-approved `fallback_models`
@@ -1313,9 +1325,9 @@ For a read-only launcher inventory, run the installer with `--check`.
 Existing shells retain aliases and command hashes: use the printed absolute
 launcher immediately, then open a new terminal for the repaired startup files.
 
-`conch-shell` is not published on PyPI at v1.1.1. GitHub releases include a
+`conch-shell` is not published on PyPI at v1.5.0. GitHub releases include a
 source distribution, wheel, and SHA-256 sidecars; the website installer follows
-`edge` by default. Set `CONCH_INSTALL_REF=v1.1.1` on `sh` to install the release sdist.
+`edge` by default. Set `CONCH_INSTALL_REF=v1.5.0` on `sh` to install the release sdist.
 
 ### Updating
 

@@ -2033,6 +2033,9 @@ def parse_and_validate_tool_arguments(
             )
         except (json.JSONDecodeError, ValueError, RecursionError) as exc:
             detail = getattr(exc, "msg", str(exc))
+            if isinstance(exc, json.JSONDecodeError):
+                detail += (f" at character {exc.pos} of "
+                           f"{len(raw_arguments)}")
             return None, f"arguments are not valid JSON: {detail}"
     elif isinstance(raw_arguments, dict):
         arguments = raw_arguments

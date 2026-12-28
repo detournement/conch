@@ -408,6 +408,11 @@ class TestGuardsAndSchemas(FileToolsCase):
         os.symlink(target, self.path("innocent.txt"))
         self.assertTrue(sensitive_path_reason(self.path("innocent.txt")))
 
+    def test_invalid_json_arguments_report_the_position(self):
+        _, error = parse_and_validate_tool_arguments(
+            {"function": {"name": "t", "arguments": '{"a": 1} extra'}}, {})
+        self.assertIn("at character 9 of 14", error)
+
     def test_schemas_fit_strict_seats_and_validate(self):
         for tool in FILE_TOOL_DEFS:
             self.assertIsNotNone(_strict_parameters(tool["function"]["parameters"]))

@@ -41,12 +41,12 @@ For a read-only launcher inventory, run the installer with `--check`.
 Existing shells retain aliases and command hashes: use the printed absolute
 launcher immediately, then open a new terminal for the repaired startup files.
 
-`conch-shell` v1.6.0 is on [GitHub](https://github.com/detournement/conch/releases/tag/v1.6.0), not PyPI.
+`conch-shell` v1.6.1 is on [GitHub](https://github.com/detournement/conch/releases/tag/v1.6.1), not PyPI.
 Releases include a source distribution, wheel, and SHA-256 sidecars. The
 website installer follows `edge` by default. Pin stable on `sh`, not `curl`:
 
 ```sh
-curl -fsSL https://conch-site-gamma.vercel.app/install | CONCH_INSTALL_REF=v1.6.0 sh
+curl -fsSL https://conch-site-gamma.vercel.app/install | CONCH_INSTALL_REF=v1.6.1 sh
 ```
 
 ### Updating

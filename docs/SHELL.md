@@ -18,7 +18,7 @@ release wheel in an isolated environment. This downloads the Conch package
 without adding its launchers to your `PATH` or editing your shell startup files:
 
 ```bash
-uvx --from https://github.com/detournement/conch/releases/download/v1.6.0/conch_shell-1.6.0-py3-none-any.whl conch-ask "find files larger than 100 MB"
+uvx --from https://github.com/detournement/conch/releases/download/v1.6.1/conch_shell-1.6.1-py3-none-any.whl conch-ask "find files larger than 100 MB"
 ```
 
 For a separate, standard-library-only install, [conchshell](https://github.com/detournement/conchshell#install)

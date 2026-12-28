@@ -52,6 +52,16 @@ def _wait_until(predicate, timeout=5.0):
     return predicate()
 
 
+class TestCapturedEnvironment(unittest.TestCase):
+    def test_background_commands_get_no_pager(self):
+        registry = bgproc.ProcessRegistry()
+        self.addCleanup(registry.kill_all, 0.2)
+        proc = registry.start('echo "pager=$PAGER git=$GIT_PAGER"')
+        self.assertTrue(_wait_until(lambda: not proc.running()))
+        self.assertTrue(_wait_until(
+            lambda: "pager=cat git=cat" in str(proc.read(0))))
+
+
 class _Base(unittest.TestCase):
     def setUp(self):
         patch = mock.patch.object(bgproc, "STARTUP_WAIT", 0.3)

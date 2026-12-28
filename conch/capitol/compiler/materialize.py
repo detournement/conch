@@ -35,7 +35,7 @@ from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlparse
 
 from ...kernel.model import CompilationStatus, KernelError
-from ..admin import CapitolAdmin
+from ..admin import CapitolAdmin, default_agent_model
 from .. import credentials as _credentials
 from ..errors import CapitolError
 from . import drill as drill_mod
@@ -277,7 +277,10 @@ def materialize_compilation(
         )
 
     def run_step(step_name: str, fn) -> Dict[str, Any]:
-        receipt = fn()
+        return record_step(step_name, fn())
+
+    def record_step(step_name: str,
+                    receipt: Dict[str, Any]) -> Dict[str, Any]:
         row = {
             "step": step_name,
             "receipt": receipt,
@@ -386,16 +389,23 @@ def materialize_compilation(
                     workflow_id, version_id,
                 )
                 live_digest = str(live_version["payload_digest"])
-                legacy_payload = build_workflow_payload(
-                    catalog, workflow,
-                    collection_ids=_collection_map(
-                        workflow, collection_ids
-                    ),
-                )
+                # Older Conch versions sent no lineage, and later ones no
+                # explicit primary output; accept exactly those.
+                candidates = [payload] + [
+                    build_workflow_payload(
+                        catalog, workflow,
+                        collection_ids=_collection_map(
+                            workflow, collection_ids
+                        ),
+                        lineage=candidate_lineage,
+                        catalog_defaults=True,
+                    )
+                    for candidate_lineage in (lineage, None)
+                ]
                 stored_payload = live_version.get("payload")
-                if (
-                    payload_divergences(payload, stored_payload)
-                    and payload_divergences(legacy_payload, stored_payload)
+                if all(
+                    payload_divergences(candidate, stored_payload)
+                    for candidate in candidates
                 ):
                     raise CapitolError(
                         f"existing {step_name} payload cannot be proven "
@@ -423,7 +433,7 @@ def materialize_compilation(
                 identity=identity,
                 digest=digest,
             ):
-                receipt = admin.persist_workflow(
+                return admin.persist_workflow(
                     payload,
                     idempotency_key=_step_key(
                         compilation_id,
@@ -432,22 +442,21 @@ def materialize_compilation(
                     ),
                     create_only=True,
                 )
-                # The pin's digest is the *stored* version's: the API
-                # normalizes on save, so hashing what we sent would fail
-                # every later exact-version check. Prove the stored
-                # payload is ours first, then record its digest.
-                live = _prove_stored_version(
-                    procedure_client, receipt, payload,
-                    what=f"workflow:{identity}",
-                )
-                receipt["payload_digest"] = str(live["payload_digest"])
-                receipt["version_number"] = int(live["version_number"])
-                return receipt
 
-            receipt = run_step(
-                step_name,
-                persist_created,
+            # Record the receipt before proving it: the workflow exists
+            # from here on, so a failed proof must stay revertible.
+            receipt = run_step(step_name, persist_created)
+            # The pin's digest is the *stored* version's: the API
+            # normalizes on save, so hashing what we sent would fail
+            # every later exact-version check. Prove the stored payload
+            # is ours first, then record its digest.
+            live = _prove_stored_version(
+                procedure_client, receipt, payload,
+                what=f"workflow:{identity}",
             )
+            receipt["payload_digest"] = str(live["payload_digest"])
+            receipt["version_number"] = int(live["version_number"])
+            record_step(step_name, receipt)
             workflow_ids.append(str(receipt.get("workflow_id") or ""))
             outcome = reconcile(receipt)
             log(f"  workflow {identity}: {receipt.get('workflow_id')} "
@@ -458,10 +467,12 @@ def materialize_compilation(
         # 3. Agent + exact allowlist.
         agent_spec = create.get("agent")
         if agent_spec:
+            provider, model = default_agent_model(catalog)
             receipt = run_step(
                 f"agent:{agent_spec['identity']}",
                 lambda a=agent_spec: admin.create_orchestrator_agent(
                     a["name"], list(a["workflows"]),
+                    model_provider=provider, model_name=model,
                     idempotency_key=_step_key(
                         compilation_id, f"agent:{a['identity']}"
                     ),
@@ -472,7 +483,7 @@ def materialize_compilation(
             log(f"  agent {agent_spec['identity']}: "
                 f"{receipt.get('agent_id')}"
                 + (" (adopted)" if receipt.get("adopted_existing")
-                   else ""))
+                   else f" (model {model})"))
             if receipt.get("adopted_existing"):
                 run_step(
                     f"allowlist:{agent_spec['identity']}",
@@ -522,6 +533,11 @@ def materialize_compilation(
         lock_ref = write_lock(Path(pack_dir), lock)
         state["lock_path"] = lock_ref["path"]
         state["lock_digest"] = lock_ref["digest"]
+        if not agent_spec and create.get("workflows"):
+            log("  note: no agent was created, so Conch cannot run "
+                "the new workflow(s) yet. To allow it: /capitol admin "
+                f"allowlist {config.get('capitol_agent') or '<agent>'} "
+                + ",".join(w for w in workflow_ids if w) + " --add")
         log(f"  pack: {pack_dir}")
         log(f"  lock: {lock_ref['digest']}")
         record(complete=True)
@@ -665,6 +681,42 @@ def verify_compilation(
 # recorded rollback refs
 # ---------------------------------------------------------------------------
 
+def _unrecorded_steps(store, compilation_id: str,
+                      steps: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Committed ledger effects of this compilation with no recorded step.
+
+    Conch 1.6.0 and earlier could create a workflow, fail its read-back
+    check, and never record the step. The external-action ledger still
+    has the result and its rollback reference.
+    """
+    known = [step.get("rollback_ref") or {} for step in steps]
+    found: List[Dict[str, Any]] = []
+    marker = _step_key(compilation_id, "")
+    for op in ("create_collection", "persist_workflow", "create_agent",
+               "create_schedule"):
+        for action in store.find_actions_by_prefix(
+            f"capitol-admin:{op}:{marker}"
+        ):
+            if action.get("status") != "committed":
+                continue
+            try:
+                detail = json.loads(action.get("detail") or "{}")
+            except ValueError:
+                continue
+            result = detail.get("result") or {}
+            ref = result.get("rollback_ref") or {}
+            if not ref or ref in known:
+                continue
+            known.append(ref)
+            found.append({
+                "step": action["idempotency_key"].split(marker, 1)[1],
+                "receipt": result,
+                "rollback_ref": ref,
+                "adopted": bool(result.get("adopted_existing")),
+            })
+    return found
+
+
 def rollback_compilation(
     store,
     config: dict,
@@ -687,6 +739,11 @@ def rollback_compilation(
         )
     state = dict(compilation.get("materialization") or {})
     steps = list(state.get("steps") or [])
+    recovered = _unrecorded_steps(store, compilation_id, steps)
+    if recovered:
+        steps.extend(recovered)
+        log(f"  recovered {len(recovered)} unrecorded step(s) from the "
+            "action ledger")
     if not steps and not state.get("pack_dir"):
         raise CapitolError(
             f"compilation {compilation_id} has no recorded "

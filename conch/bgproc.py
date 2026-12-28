@@ -336,10 +336,12 @@ class ProcessRegistry:
             if len(running) >= self.max_running:
                 raise RegistryFull(self.full_message())
             self._prune_locked()
+            from .tooling import captured_env
+
             master_fd, slave_fd = pty.openpty()
             try:
                 proc = subprocess.Popen(
-                    command, shell=shell, cwd=cwd,
+                    command, shell=shell, cwd=cwd, env=captured_env(),
                     stdin=subprocess.DEVNULL, stdout=slave_fd, stderr=slave_fd,
                     close_fds=True, start_new_session=True,
                 )

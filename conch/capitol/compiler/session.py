@@ -154,6 +154,20 @@ def conch_capabilities() -> List[str]:
     return capabilities
 
 
+def _warn_rejected_token(exc: CapitolError, service: str, url: str) -> None:
+    """Tell the user, not just the model: materialize will fail later."""
+    if exc.http_status not in (401, 403):
+        return
+    print(
+        f"\n  \033[33m{service} ({url}) refused your Capitol admin token "
+        f"(HTTP {exc.http_status}).\033[0m\n  The design will be missing "
+        "information, and /compile materialize will fail. The token may "
+        "have expired, or it may be a personal access token (pat_…), which "
+        "workflow-api does not accept.\n  Save a current sign-in token "
+        "and restart Conch."
+    )
+
+
 def build_discovery(config: dict) -> Dict[str, Any]:
     """Enumerate what exists: org workflows/agents (runtime card),
     collections + node catalog (admin-token reads when a token resolves),
@@ -210,6 +224,7 @@ def build_discovery(config: dict) -> Dict[str, Any]:
                 })
         except CapitolError as exc:
             notes.append(f"collection listing unavailable: {exc}"[:200])
+            _warn_rejected_token(exc, "platform-api", platform_url)
     if token and workflow_url:
         try:
             from ..together_funding import fetch_node_catalog
@@ -218,6 +233,7 @@ def build_discovery(config: dict) -> Dict[str, Any]:
             discovery["node_catalog"] = sorted(catalog)
         except CapitolError as exc:
             notes.append(f"node catalog unavailable: {exc}"[:200])
+            _warn_rejected_token(exc, "workflow-api", workflow_url)
     try:
         from ..packs import list_packs
 

@@ -349,6 +349,11 @@ def _search_collection(value: Any) -> Dict[str, Any]:
 
 
 def _workflow_version(value: Any) -> Dict[str, Any]:
+    # Capitol keeps adding descriptive fields here (editors, save_number,
+    # restored_from_*, ...). They carry no proof, so drop them. Required
+    # fields, the schema id, and the payload digest still fail closed.
+    if isinstance(value, dict):
+        value = {key: value[key] for key in value if key in _VERSION_KEYS}
     row = _strict_object(
         value,
         where="Workflow version",

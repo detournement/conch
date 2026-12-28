@@ -1032,6 +1032,16 @@ def _truthy_flag(value) -> bool:
     return bool(value)
 
 
+def captured_env() -> Dict[str, str]:
+    """Environment for commands whose output Conch captures.
+
+    They write to a TTY with no input, so git and friends would open a
+    pager that nobody can see or quit.
+    """
+    return {**os.environ, "PAGER": "cat", "GIT_PAGER": "cat",
+            "MANPAGER": "cat", "SYSTEMD_PAGER": "cat"}
+
+
 class LocalShellClient:
     name = "local_shell"
 
@@ -1280,7 +1290,7 @@ class LocalShellClient:
 
         try:
             proc = subprocess.Popen(
-                command, shell=shell, cwd=self._cwd,
+                command, shell=shell, cwd=self._cwd, env=captured_env(),
                 stdin=subprocess.DEVNULL, stdout=slave_fd, stderr=slave_fd,
                 close_fds=True,
                 start_new_session=not self.worker_process_group,

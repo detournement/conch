@@ -100,6 +100,8 @@ def describe_missing_skill_tools(skill_name: str, missing: List[str]) -> str:
     hints.setdefault("personal_items", "personal items: enable personal_items in the conch config")
     for tool in missing:
         hint = hints.get(tool, "not loaded here — /tools lists what this session has")
+        if callable(hint):
+            hint = hint()
         lines.append(f"  {tool} — {hint}")
     return "\n".join(lines)
 

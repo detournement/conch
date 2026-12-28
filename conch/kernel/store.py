@@ -2612,6 +2612,16 @@ class MissionStore:
         ).fetchone()
         return dict(row) if row else None
 
+    def find_actions_by_prefix(self, prefix: str) -> List[Dict[str, Any]]:
+        """Actions whose idempotency key starts with *prefix*, oldest
+        first (rowid order)."""
+        rows = self._read_conn().execute(
+            "SELECT * FROM external_actions WHERE"
+            " substr(idempotency_key, 1, ?)=? ORDER BY rowid",
+            (len(prefix), prefix),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
     # ------------------------------------------------------------------
     # Inbox / outbox
     # ------------------------------------------------------------------

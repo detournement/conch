@@ -37,11 +37,24 @@ for key in (
     register_extension("config_env", f"CONCH_{key.upper()}", key)
 
 register_skill_directory("works", lambda: Path(__file__).parent / "skills_data")
-register_extension(
-    "tool_hint", "capitol_control",
-    "the Capitol runtime tool: `/install works`, then set capitol_base_url "
-    "(+ capitol_org, capitol_agent) in the conch config and restart conch",
-)
+
+
+def _tool_hint() -> str:
+    """Tools load at startup, so settings saved since then need only a
+    restart."""
+    from ..config import load_config
+
+    config = load_config()
+    if all(str(config.get(key) or "").strip() for key in
+           ("capitol_base_url", "capitol_org", "capitol_agent")):
+        return ("the Capitol runtime tool: it is installed and configured, "
+                "but this session did not load it. Exit and restart conch")
+    return ("the Capitol runtime tool: `/install works`, then set "
+            "capitol_base_url (+ capitol_org, capitol_agent) in the conch "
+            "config and restart conch")
+
+
+register_extension("tool_hint", "capitol_control", _tool_hint)
 
 
 def _configured(config: dict) -> bool:

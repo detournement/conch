@@ -50,6 +50,7 @@ API; today's app surfaces are read-only here.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Callable, Dict, List, Optional
 
 import urllib.error
@@ -92,6 +93,37 @@ _ACTION_CLASSES = {
 #: Response keys that may carry secret bytes; stripped before anything is
 #: returned, ledgered, or logged.
 _SECRET_KEYS = ("a2a_bearer_token", "bearer_token", "token", "jwt")
+
+
+DEFAULT_AGENT_MODEL = ("anthropic", "claude-opus-4-7")
+
+
+def default_agent_model(catalog: Dict[str, Dict[str, Any]]):
+    """``(provider, model)`` for a new agent on this stack.
+
+    Keeps the usual default unless the live node catalog lists the
+    stack's models and it is not one of them (an offline stack); then
+    uses the default model the stack itself declares.
+    """
+    for param in (catalog.get("agent_node") or {}).get("params") or []:
+        if param.get("field_id") != "model":
+            continue
+        options = [str(o) for o in param.get("options") or []
+                   if isinstance(o, str)]
+        model = str(param.get("default") or "")
+        if (options and DEFAULT_AGENT_MODEL[1] not in options
+                and model in options and model != "auto"):
+            return agent_model_provider(model), model
+    return DEFAULT_AGENT_MODEL
+
+
+def agent_model_provider(model: str) -> str:
+    """The platform's provider name for a model id."""
+    if model.startswith("claude-"):
+        return "anthropic"
+    if re.match(r"(gpt-|o\d)", model) and "oss" not in model:
+        return "openai"
+    return "openai-compatible"
 
 
 def _scrub(payload: Any) -> Any:
@@ -347,8 +379,8 @@ class CapitolAdmin:
         idempotency_key: str,
         description: str = "",
         system_prompt: str = "",
-        model_provider: str = "anthropic",
-        model_name: str = "claude-opus-4-7",
+        model_provider: str = DEFAULT_AGENT_MODEL[0],
+        model_name: str = DEFAULT_AGENT_MODEL[1],
         registry_alias: str = "",
     ) -> Dict[str, Any]:
         """Create an A2A orchestrator bound to *workflow_ids*.

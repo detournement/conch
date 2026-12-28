@@ -1,6 +1,8 @@
-# capitol cookbook — worked recipes for this machine
+# capitol cookbook — worked example recipes
 
-Recipes against the assets actually deployed here: the local Capitol
+**Examples from one reference setup. These workflows may not exist in
+the connected org:** use a recipe only after `op='workflows'` lists its
+workflow. The reference setup is a local Capitol
 stack (workflow-api on `:8300`, org/agent pinned in the conch config),
 the **together-funding** pipeline (`together-funding-ingest` on a
 5-minute schedule, `together-funding-packet` launched per funding

@@ -42,7 +42,9 @@ Every "run X for me" request follows one arc. Do not skip steps.
    without telling the user what's happening.
 5. **Report outputs.** On terminal success, `op='outputs'` (and
    `op='evals'` when the user cares about quality gates). Read machine
-   facts from outputs, never out of assistant prose.
+   facts from outputs, never out of assistant prose. Empty `outputs` on
+   a successful run means no step is marked `primary_output`, not that
+   nothing was stored: say so, and never claim the result is missing.
 
 ## Platform questions: answer from the docs, not from memory
 

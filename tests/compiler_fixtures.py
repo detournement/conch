@@ -77,16 +77,19 @@ def fake_catalog() -> Dict[str, Dict[str, Any]]:
             [("name", False), ("system_prompt", False),
              ("temperature", False), ("timeout", False),
              ("tool_choice", False), ("model", False),
-             ("max_tokens", False), ("user_prompt", True)],
+             ("max_tokens", False), ("primary_output", False),
+             ("user_prompt", True)],
             ["text"], in_ports=1,
         ),
         "docx_chat_node": catalog_struct(
             "docx_chat_node",
-            [("ground_with_provided_info", False), ("request", True)],
+            [("ground_with_provided_info", False), ("primary_output", False),
+             ("request", True)],
             ["docx_output"],
         ),
         "markdown_output_node": catalog_struct(
-            "markdown_output_node", [("markdown_content", True)], [],
+            "markdown_output_node",
+            [("markdown_content", True), ("primary_output", False)], [],
         ),
         "notify_node": catalog_struct(
             "notify_node",

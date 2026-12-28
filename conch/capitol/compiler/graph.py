@@ -362,6 +362,28 @@ def _substitute_collections(text: str,
     return _COLLECTION_PLACEHOLDER_RE.sub(replace, str(text or ""))
 
 
+def _set_optional_param(struct: Dict[str, Any], field_id: str,
+                        value: Any) -> None:
+    """Set a param that older Capitol catalogs may not have."""
+    for param in struct.get("params", []):
+        if param.get("field_id") == field_id:
+            param["value"] = value
+
+
+def deliverable_roles(stages: List[Dict[str, Any]]) -> Set[str]:
+    """Roles whose output is the workflow's result.
+
+    Document stages nothing else consumes; else any document stage; else
+    the last agent.
+    """
+    consumed = {stage.get("from") for stage in stages}
+    documents = [stage["role"] for stage in stages
+                 if stage["kind"] in ("markdown_output", "docx")]
+    final = [role for role in documents if role not in consumed]
+    agents = [stage["role"] for stage in stages if stage["kind"] == "agent"]
+    return set(final or documents or agents[-1:])
+
+
 def build_workflow_payload(
     catalog: Dict[str, Dict[str, Any]],
     workflow: Dict[str, Any],
@@ -369,8 +391,12 @@ def build_workflow_payload(
     collection_ids: Optional[Dict[str, str]] = None,
     lineage: Optional[Dict[str, Any]] = None,
     set_param: Optional[Callable] = None,
+    catalog_defaults: bool = False,
 ) -> Dict[str, Any]:
     """Assemble the full workflow payload for one created workflow.
+
+    ``catalog_defaults`` rebuilds the payload Conch 1.6.0 and earlier
+    sent, which left the primary output at its catalog default.
 
     ``workflow`` is the normalized card entry (identity, name,
     description, stages, workflow_id). ``collection_ids`` maps
@@ -380,6 +406,7 @@ def build_workflow_payload(
     collection_ids = collection_ids or {}
     identity = str(workflow["identity"])
     stages: List[Dict[str, Any]] = workflow["stages"]
+    deliverables = deliverable_roles(stages)
     nodes: List[Dict[str, Any]] = []
     edges: List[Dict[str, Any]] = []
     #: role → (react node id, {port name: port id}, kind)
@@ -433,6 +460,10 @@ def build_workflow_payload(
             _find_param(struct, "event_subtype")["value"] = stage[
                 "event_subtype"
             ]
+        if not catalog_defaults and stage["role"] in deliverables:
+            # Off by default in Capitol; without it the run's outputs
+            # come back empty over A2A.
+            _set_optional_param(struct, "primary_output", True)
         if set_param is not None:
             set_param(stage, struct)
 

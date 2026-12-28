@@ -406,11 +406,16 @@ def resolve_prompt_override(kind: str, provider: str, model: str, config: dict =
         return ""
 
 
+#: Subscription providers share the prompt of the model family they run.
+_PROMPT_FAMILY = {"claude-code": "anthropic", "codex": "openai"}
+
+
 def get_ask_prompt(provider: str, model: str = "", config: dict = None) -> str:
     """Return the ask-mode system prompt for the given provider/model."""
     override = resolve_prompt_override("ask", provider, model, config)
     if override:
         return override
+    provider = _PROMPT_FAMILY.get(provider, provider)
     return ASK_PROMPTS.get(provider, ASK_PROMPTS.get("openai", _ASK_BASE))
 
 
@@ -419,4 +424,5 @@ def get_chat_prompt(provider: str, model: str = "", config: dict = None) -> str:
     override = resolve_prompt_override("chat", provider, model, config)
     if override:
         return override
+    provider = _PROMPT_FAMILY.get(provider, provider)
     return CHAT_PROMPTS.get(provider, CHAT_PROMPTS.get("openai", _CHAT_BASE))

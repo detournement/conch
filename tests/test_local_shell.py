@@ -3,6 +3,7 @@
 import contextlib
 import io
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -538,6 +539,25 @@ class TestLocalShellExecution(_QuietStdout, unittest.TestCase):
         self.assertTrue(text.endswith("200000"))
         self.assertIn("truncated", text)
         self.assertLessEqual(len(text), 4200)
+
+    def test_git_log_never_waits_for_a_pager(self):
+        # A real repository: git opens the pager only for long output.
+        with tempfile.TemporaryDirectory() as tmp:
+            def git(*args):
+                subprocess.run(
+                    ["git", "-c", "user.name=t", "-c",
+                     "user.email=t@example.com", *args],
+                    cwd=tmp, check=True, capture_output=True)
+            git("init", "-q")
+            for number in range(3):
+                git("commit", "-q", "--allow-empty", "-m",
+                    f"commit-{number}\n\n" + "line\n" * 60)
+            with contextlib.redirect_stderr(io.StringIO()):
+                result = LocalShellClient()._run_process(
+                    ["git", "-C", tmp, "log"], 20, shell=False)
+        text = result["content"][0]["text"]
+        self.assertIn("commit-0", text)
+        self.assertNotIn("timed out", text)
 
     def test_nonzero_exit_appended(self):
         client = LocalShellClient()

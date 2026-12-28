@@ -93,5 +93,13 @@ class TestGetPromptWithOverrides(PromptOverrideTestCase):
         self.assertTrue(get_ask_prompt("anthropic"))
 
 
+class TestSubscriptionProviderPrompts(unittest.TestCase):
+    def test_seats_use_the_prompt_of_the_model_they_run(self):
+        for get in (get_chat_prompt, get_ask_prompt):
+            self.assertEqual(get("claude-code"), get("anthropic"))
+            self.assertEqual(get("codex"), get("openai"))
+        self.assertNotIn("GPT", get_chat_prompt("claude-code"))
+
+
 if __name__ == "__main__":
     unittest.main()

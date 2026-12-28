@@ -550,7 +550,7 @@ Runtime operations are available through plain chat and `/capitol`:
 
 The runtime surface discovers agent cards and workflow identifiers rather than
 inventing them. Starts use idempotency keys, resumable watches persist their
-cursor, HITL questions are shown as bounded, control-stripped text, and
+cursor and explain a failed run, HITL questions are shown as bounded, control-stripped text, and
 downloads are digest-reported: chat-tool downloads go into quarantine, while
 `/capitol down` writes to the destination you give. Procedure discovery/read uses the
 authenticated workflow REST API, is side-effect-free, validates strict schema

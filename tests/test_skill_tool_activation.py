@@ -86,6 +86,14 @@ class TestMissingSkillTools(SkillsDirCase):
         self.assertIn("/install works", text)
         self.assertIn("capitol_base_url", text)
 
+    def test_saved_settings_need_only_a_restart(self):
+        config = {"capitol_base_url": "http://localhost:8300",
+                  "capitol_org": "o", "capitol_agent": "a"}
+        with patch("conch.config.load_config", return_value=config):
+            text = describe_missing_skill_tools("s", ["capitol_control"])
+        self.assertIn("restart conch", text)
+        self.assertNotIn("/install works", text)
+
 
 class TestSlashSkillFailsClosed(SkillsDirCase):
     def _run(self, cmd, tool_map):

@@ -9,6 +9,16 @@ Releases before 0.6.0 predate this changelog.
 
 ## [Unreleased]
 
+## [1.6.3] - 2026-12-28
+
+### Fixed
+
+- `/capitol watch` shows failures in red with the reason, folds thinking
+  updates into one line, and names events that Capitol sends as `unknown`.
+- `/capitol card` keeps a space after long capability names.
+- The missing-Capitol-tool hint says to restart when that is all it needs.
+- The Capitol cookbook presents its workflows as examples, not as deployed.
+
 ## [1.6.0] - 2026-12-24
 
 ### Added
@@ -1044,6 +1054,7 @@ Releases before 0.6.0 predate this changelog.
   values in place of private deployment identifiers, and the live-test org
   id is now supplied by the environment rather than a hardcoded default.
 
+[1.6.3]: https://github.com/detournement/conch/releases/tag/v1.6.3
 [1.6.0]: https://github.com/detournement/conch/releases/tag/v1.6.0
 [1.5.0]: https://github.com/detournement/conch/releases/tag/v1.5.0
 [1.1.1]: https://github.com/detournement/conch/releases/tag/v1.1.1

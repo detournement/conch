@@ -34,6 +34,7 @@ import hashlib
 import json
 import os
 import shlex
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -237,8 +238,10 @@ def _cmd_card(runtime: CapitolRuntime, tokens: List[str]):
     _print(f"\n  \033[1;36m{clean_text(card.get('name'), 80)}\033[0m")
     wire = card.get("wireSchemaVersion") or card.get("version") or "?"
     _print(f"    wire schema:  {clean_text(wire, 20)}")
-    for key, value in sorted(runtime.capability_flags().items()):
-        _print(f"    {key + ':':<14}{value}")
+    flags = sorted(runtime.capability_flags().items())
+    width = max([14] + [len(key) + 2 for key, _value in flags])
+    for key, value in flags:
+        _print(f"    {key + ':':<{width}}{value}")
     _print(f"    skills ({len(skills)}):")
     for skill in skills:
         _print(f"      · {skill}")
@@ -381,11 +384,19 @@ def _cmd_events(runtime: CapitolRuntime, tokens: List[str]):
 def _print_event(event: Dict[str, Any]):
     sequence = event.get("sequence", "-")
     kind = clean_text(event.get("event_type"), 40)
+    message = ""
+    if kind in ("", "unknown"):
+        # Capitol leaves some types unmapped and puts the older name and
+        # a readable message alongside.
+        kind = clean_text(event.get("legacy_type"), 40) or "unknown"
+        extra = (event.get("data") or {}).get("extra")
+        if isinstance(extra, dict):
+            message = clean_text(extra.get("message"), 160)
     node = clean_text(
         (event.get("node") or {}).get("display_name")
         or (event.get("node") or {}).get("node_id"), 60,
     )
-    detail = ""
+    detail = f"  {message}" if message else ""
     data = event.get("data") or {}
     if event.get("event_type") == "node.input_required":
         prompt = clean_text(
@@ -421,16 +432,43 @@ def _cmd_watch(runtime: CapitolRuntime, tokens: List[str],
         _print(f"\n  \033[2mwatching run {run_id} (SSE; degrades to "
                "polling when streaming is not advertised)\033[0m")
     final_state = ""
+    thinking = 0
+    live = sys.stdout.isatty()
+
+    def end_thinking():
+        if live:
+            print()
+        else:
+            _print(f"    agent thinking ({thinking:,} updates)")
+
     for event in runtime.watch_run(run_id, since_sequence=since):
-        _print_event(event)
+        if event.get("event_type") == "node.thinking":
+            thinking += 1
+            if live:
+                print(f"\r    agent thinking ({thinking:,} updates)",
+                      end="", flush=True)
+        else:
+            if thinking:
+                end_thinking()
+                thinking = 0
+            _print_event(event)
         sequence = event.get("sequence")
         if isinstance(sequence, (int, float)):
             _store_watch_cursor(run_id, int(sequence))
         if event.get("event_type") == FINAL_STATUS_EVENT:
             final_state = str((event.get("data") or {}).get("state") or "")
-    _print(f"\n  \033[1;32mrun {run_id} ended: "
+    if thinking:
+        end_thinking()
+    # The stream says TASK_STATE_FAILED; the polling path says "failed".
+    outcome = final_state.lower()
+    if outcome.startswith("task_state_"):
+        outcome = outcome[len("task_state_"):]
+    failed = outcome in ("failed", "rejected")
+    color = ("1;31" if failed
+             else "1;32" if outcome in ("completed", "success") else "1;33")
+    _print(f"\n  \033[{color}mrun {run_id} ended: "
            f"{final_state or 'unknown'}\033[0m")
-    if str(final_state).lower() == "failed":
+    if failed:
         status = runtime.run_status(run_id)
         error = clean_text((status or {}).get("error_message"), 400)
         if error:

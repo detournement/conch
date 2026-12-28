@@ -32,7 +32,8 @@
 # capitol_platform_url to enable. The admin token (a platform user JWT) is
 # resolved per call from the env var named by capitol_admin_token_env
 # (default CAPITOL_ADMIN_TOKEN) or an x_user_token in the registry entry for
-# the org — never stored in conch config.
+# the org — never stored in conch config. Use a sign-in token: workflow-api
+# refuses personal access tokens (pat_...), and sign-in tokens expire.
 #capitol_admin=false
 #capitol_platform_url=http://localhost:8811
 #capitol_admin_token_env=CAPITOL_ADMIN_TOKEN

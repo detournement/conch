@@ -87,6 +87,22 @@ TERMINAL_EVENT_TYPES = frozenset({
 KEEPALIVE_EVENT = "a2a.stream_keepalive"
 FINAL_STATUS_EVENT = "_final_status"
 
+
+def empty_outputs_note(output: Any) -> str:
+    """Why a successful run can show no outputs ("" when it has some)."""
+    if not isinstance(output, dict) or output.get("outputs") != {}:
+        return ""
+    if str(output.get("status") or "").lower() not in (
+        "success", "completed"
+    ):
+        return ""
+    return (
+        "The run succeeded but exposes no outputs: no step is marked as "
+        "its primary output. The result may still be stored in Capitol, "
+        "so do not report it as missing. Turn on primary_output for the "
+        "final step to see it here."
+    )
+
 # (base_url, org, agent, bearer_source) -> (fetched_at_monotonic, card)
 _CARD_CACHE: Dict[Tuple[str, str, str, str], Tuple[float, Dict[str, Any]]] = {}
 _CARD_CACHE_LOCK = threading.Lock()

@@ -178,6 +178,7 @@ class TestMaterializationOrder(MaterializeCase):
             self.catalog,
             workflow,
             collection_ids={"col-ledger": "col-ledger"},
+            catalog_defaults=True,  # what those Conch versions sent
         )
         admin = FakeAdmin()
         client = FakeProcedureClient(admin)

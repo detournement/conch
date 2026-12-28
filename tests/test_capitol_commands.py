@@ -504,6 +504,18 @@ class CapitolAdminCommandTests(unittest.TestCase):
         out = _run(f"admin allowlist {agent_id} wf-1,wf-2 --key k-b",
                    self.config)
         self.assertIn('"rollback_ref"', out)
+
+        def allowed():
+            return json.loads(
+                _run(f"admin agent {agent_id}", self.config)
+            )["workflow_allowlist"]
+
+        # The same relative edit twice is two changes, not a replay.
+        for _ in range(2):
+            _run(f"admin allowlist {agent_id} wf-3 --add", self.config)
+            self.assertEqual(allowed(), ["wf-1", "wf-2", "wf-3"])
+            _run(f"admin allowlist {agent_id} wf-3 --remove", self.config)
+            self.assertEqual(allowed(), ["wf-1", "wf-2"])
         out = _run(
             "admin schedule-add wf-1 nightly '0 3 * * *' --tz UTC "
             "--key k-c",

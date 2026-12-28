@@ -39,7 +39,12 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .client import FINAL_STATUS_EVENT, CapitolRuntime
+from .admin import agent_model_provider, default_agent_model
+from .client import (
+    FINAL_STATUS_EVENT,
+    CapitolRuntime,
+    empty_outputs_note,
+)
 from .errors import (
     CapitolAuthError,
     CapitolCapabilityError,
@@ -86,7 +91,9 @@ USAGE = """
     /capitol pack verify <name>            validate + run the acceptance drill
   Admin (requires capitol_admin=true; policy-gated, ledgered):
     /capitol admin agents|agent <id>|create-agent <name> --workflows a,b
-                   [--alias R]|delete-agent <id>|allowlist <agent> <wf,…>
+                   [--alias R] [--model M] [--provider P]
+                   |delete-agent <id>
+                   |allowlist <agent> <wf,…> [--add|--remove]
                    |bind-collections <agent> <id,…>
     /capitol admin persist @payload.json | publish <wf> | rollback <wf>
                    | delete-workflow <wf> | versions <wf>
@@ -441,7 +448,11 @@ def _cmd_watch(runtime: CapitolRuntime, tokens: List[str],
 def _cmd_output(runtime: CapitolRuntime, tokens: List[str]):
     if not tokens:
         raise CapitolError("usage: /capitol output <run>")
-    _print_json(runtime.workflow_output(tokens[0]))
+    output = runtime.workflow_output(tokens[0])
+    _print_json(output)
+    note = empty_outputs_note(output)
+    if note:
+        _print(f"  \033[33m{note}\033[0m\n")
 
 
 def _cmd_evals(runtime: CapitolRuntime, tokens: List[str]):
@@ -929,11 +940,25 @@ def _cmd_admin(tokens: List[str], config: dict):
         store.close()
 
 
+def _stack_agent_model(admin):
+    from .together_funding import fetch_node_catalog
+
+    try:
+        catalog = fetch_node_catalog(
+            admin.workflow_url, admin.org_id, admin._token
+        )
+    except CapitolError:
+        catalog = {}
+    return default_agent_model(catalog)
+
+
 def _dispatch_admin(admin, sub: str, rest: List[str]):
     positional, flags = _split_flags(rest, {
         "--workflows": True, "--alias": True, "--description": True,
         "--key": True, "--tz": True, "--input-overrides": True,
         "--disabled": False, "--destination": True,
+        "--model": True, "--provider": True,
+        "--add": False, "--remove": False,
     })
 
     if sub == "agents":
@@ -948,17 +973,30 @@ def _dispatch_admin(admin, sub: str, rest: List[str]):
         if not positional or not flags.get("workflows"):
             raise CapitolError(
                 "usage: /capitol admin create-agent <name> "
-                "--workflows a,b [--alias R] [--description …]"
+                "--workflows a,b [--alias R] [--description …] "
+                "[--model M] [--provider P]"
             )
         name = positional[0]
         workflows = [w for w in str(flags["workflows"]).split(",") if w]
-        key = _admin_key(flags, "create-agent",
-                         {"name": name, "workflows": workflows})
+        payload = {"name": name, "workflows": workflows}
+        model = str(flags.get("model") or "")
+        if model:
+            provider = (str(flags.get("provider") or "")
+                        or agent_model_provider(model))
+            payload.update(model=model, provider=provider)
+        elif flags.get("provider"):
+            raise CapitolError("--provider needs --model")
+        else:
+            provider, model = _stack_agent_model(admin)
+        key = _admin_key(flags, "create-agent", payload)
+        _print(f"  \033[2mmodel: {clean_text(model, 80)} "
+               f"({clean_text(provider, 40)})\033[0m")
         result = admin.create_orchestrator_agent(
             name, workflows,
             idempotency_key=key,
             description=str(flags.get("description") or ""),
             registry_alias=str(flags.get("alias") or ""),
+            model_provider=provider, model_name=model,
         )
         _print_json(result)
         _print("\n  \033[2mthe minted bearer went straight to the "
@@ -974,11 +1012,32 @@ def _dispatch_admin(admin, sub: str, rest: List[str]):
     if sub == "allowlist":
         if len(positional) < 2:
             raise CapitolError(
-                "usage: /capitol admin allowlist <agent> <wf,…>"
+                "usage: /capitol admin allowlist <agent> <wf,…> "
+                "[--add|--remove]"
             )
         workflows = [w for w in positional[1].split(",") if w]
-        key = _admin_key(flags, "allowlist",
-                         {"agent": positional[0], "workflows": workflows})
+        payload = {"agent": positional[0], "workflows": workflows}
+        if flags.get("add") and flags.get("remove"):
+            raise CapitolError("use --add or --remove, not both")
+        if flags.get("add") or flags.get("remove"):
+            # The API replaces the whole list, so edit the current one.
+            current = admin.get_agent(positional[0]).get(
+                "workflow_allowlist")
+            if not isinstance(current, list):
+                raise CapitolError(
+                    "could not read the agent's current allowlist; "
+                    "nothing changed"
+                )
+            current = [str(w) for w in current]
+            workflows = (
+                current + [w for w in workflows if w not in current]
+                if flags.get("add")
+                else [w for w in current if w not in workflows]
+            )
+            # Relative edits depend on the list right now, so a repeat
+            # is a new change and must never replay an old receipt.
+            payload.update(workflows=workflows, nonce=uuid.uuid4().hex)
+        key = _admin_key(flags, "allowlist", payload)
         _print_json(admin.set_workflow_allowlist(
             positional[0], workflows, idempotency_key=key,
         ))

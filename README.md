@@ -2,17 +2,17 @@
 
 A local-first AI shell for getting a command, working through a code change, or coordinating a team of agents. Use a local model or connect your own provider.
 
-[Website](https://conch-site-gamma.vercel.app/) · [Current release: v1.6.0](https://github.com/detournement/conch/releases/tag/v1.6.0) · [Plugin directory](https://github.com/detournement/conch-plugins) · [Changelog](CHANGELOG.md)
+[Website](https://conch-site-gamma.vercel.app/) · [Current release: v1.6.2](https://github.com/detournement/conch/releases/tag/v1.6.2) · [Plugin directory](https://github.com/detournement/conch-plugins) · [Changelog](CHANGELOG.md)
 
 ## Install
 
 **macOS, Linux or WSL2 · Python 3.9+ · no sudo**
 
 ```sh
-curl -fsSL https://conch-site-gamma.vercel.app/install | CONCH_INSTALL_REF=v1.6.0 sh
+curl -fsSL https://conch-site-gamma.vercel.app/install | CONCH_INSTALL_REF=v1.6.2 sh
 ```
 
-The [installer](https://conch-site-gamma.vercel.app/install) verifies the release checksum, uses `uv`, `pipx` or a private virtual environment, and asks before upgrading an existing installation. Omit `CONCH_INSTALL_REF` for the latest `edge` commit. `conch-shell` v1.6.0 is distributed on GitHub, not PyPI.
+The [installer](https://conch-site-gamma.vercel.app/install) verifies the release checksum, uses `uv`, `pipx` or a private virtual environment, and asks before upgrading an existing installation. Omit `CONCH_INSTALL_REF` for the latest `edge` commit. `conch-shell` v1.6.2 is distributed on GitHub, not PyPI.
 
 [Install from source, update or roll back →](docs/INSTALL.md)
 

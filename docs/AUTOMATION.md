@@ -160,7 +160,10 @@ serving stack, and an approved card. It provisions in dependency order, runs
 the generated acceptance drill, and creates the supervising mission only after
 verification. Receipts and rollback references make retries idempotent and
 allow `/compile rollback` to revert created assets without deleting adopted
-ones. Capitol compiles the human-readable Procedure; Conch reconciles the exact
+ones, including after a build that stops partway. The drill checks its markers
+against what the run produced, never its input. A Card without an agent leaves
+the workflow off every allowlist, and the build prints the command that allows
+it. Capitol compiles the human-readable Procedure; Conch reconciles the exact
 workflow version, appends a replayable `compilation_procedure_linked` event,
 and writes a separate materialization lock covering the Card, pack, workflow,
 Procedure, and schedules. A missing projection is
@@ -561,6 +564,11 @@ Administrative provisioning is separate and off by default. It requires
 reference, and a fail-closed policy check. Mutations are ledgered before the
 wire call, carry idempotency keys and rollback references, and reconcile
 uncertain transport outcomes by query rather than blind retry.
+
+`/capitol admin allowlist <agent> <workflows>` replaces the agent's list. Add
+`--add` or `--remove` to edit it instead. `create-agent` uses the stack's own
+default model when Capitol does not serve the usual one; choose another with
+`--model` and `--provider`.
 
 The ProcessCompiler described above uses that admin surface only after local
 Architecture Card approval.

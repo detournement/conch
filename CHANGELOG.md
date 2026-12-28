@@ -9,6 +9,32 @@ Releases before 0.6.0 predate this changelog.
 
 ## [Unreleased]
 
+## [1.6.2] - 2026-12-28
+
+### Added
+
+- `/capitol admin allowlist … --add` and `--remove` edit an agent's list
+  instead of replacing it. `create-agent` takes `--model` and `--provider`.
+
+### Changed
+
+- New agents use the stack's own default model when it does not serve
+  `claude-opus-4-7`, as on an offline Capitol.
+
+### Fixed
+
+- `/compile materialize` works with Capitol versions that return extra
+  descriptive workflow-version fields.
+- A build that fails after creating a workflow records it, so
+  `/compile rollback` can remove it. Rollback also finds workflows that
+  earlier versions left unrecorded.
+- Compiled workflows mark their result as the primary output, and an empty
+  `outputs` on a successful run is explained.
+- The acceptance drill looks for its markers only in what the run produced,
+  not in the input or the workflow definition.
+- `/compile` warns when Capitol refuses the admin token.
+- A build that creates no agent says how to allow its workflow.
+
 ## [1.6.0] - 2026-12-24
 
 ### Added
@@ -1044,6 +1070,7 @@ Releases before 0.6.0 predate this changelog.
   values in place of private deployment identifiers, and the live-test org
   id is now supplied by the environment rather than a hardcoded default.
 
+[1.6.2]: https://github.com/detournement/conch/releases/tag/v1.6.2
 [1.6.0]: https://github.com/detournement/conch/releases/tag/v1.6.0
 [1.5.0]: https://github.com/detournement/conch/releases/tag/v1.5.0
 [1.1.1]: https://github.com/detournement/conch/releases/tag/v1.1.1

@@ -58,6 +58,7 @@ from .client import (
     TERMINAL_EVENT_TYPES,
     TERMINAL_RUN_STATUSES,
     CapitolRuntime,
+    empty_outputs_note,
 )
 from .errors import (
     CapitolAuthError,
@@ -705,9 +706,11 @@ class CapitolSessionClient:
 
     def _op_outputs(self, arguments: dict) -> Dict[str, Any]:
         run_id = self._require(arguments, "run_id", "outputs")
-        return self._text(_bounded_json(
-            self._runtime().workflow_output(run_id)
-        ))
+        output = self._runtime().workflow_output(run_id)
+        note = empty_outputs_note(output)
+        return self._text(
+            (note + "\n" if note else "") + _bounded_json(output)
+        )
 
     def _op_evals(self, arguments: dict) -> Dict[str, Any]:
         run_id = self._require(arguments, "run_id", "evals")

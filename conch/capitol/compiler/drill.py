@@ -83,6 +83,31 @@ def load_fixtures(pack) -> List[Dict[str, Any]]:
     return fixtures
 
 
+def _produced_output(detail: Dict[str, Any], input_node: str) -> str:
+    """Text the run produced: every step's result except the input step's.
+
+    The run row also holds the workflow definition and echoes the input,
+    so searching all of it would match a marker the workflow never wrote.
+    """
+    parts: List[str] = []
+
+    def walk(value: Any) -> None:
+        if isinstance(value, dict):
+            for item in value.values():
+                walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+        elif value is not None:
+            parts.append(value if isinstance(value, str)
+                         else json.dumps(value, default=str))
+
+    for node in detail.get("node_results") or []:
+        if str(node.get("node_instance_id") or "") != input_node:
+            walk(node.get("output_data"))
+    return "\n".join(parts)
+
+
 def run_fixtures(
     fixtures: List[Dict[str, Any]],
     config: dict,
@@ -141,10 +166,10 @@ def run_fixtures(
                 f"{wanted!r}: "
                 + str(detail.get("error_message") or "")[:300]
             )
-        blob = json.dumps(detail, default=str)
+        produced = _produced_output(detail, override_key.partition(".")[0])
         missing = [
             marker for marker in expect.get("output_contains") or []
-            if str(marker) not in blob
+            if str(marker) not in produced
         ]
         if missing:
             raise CapitolError(
